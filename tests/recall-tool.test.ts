@@ -43,6 +43,7 @@ describe("V3 recall tool", () => {
 		expect(recallObservationTool.label).toBe("Recall memory evidence");
 		expect(formatRecallCallForTui("aaaaaaaaaaaa")).toBe("recall aaaaaaaaaaaa");
 		expect(pi.registerTool).toHaveBeenCalledWith(recallObservationTool);
+		expect(recallObservationTool.parameters.properties).toHaveProperty("grep");
 	});
 
 	it("renders active observation source evidence", async () => {
@@ -107,12 +108,11 @@ describe("V3 recall tool", () => {
 		expect(text).toContain("missing: missing-raw");
 	});
 
-	it("reports invalid ids without reading the branch", async () => {
-		const { result, text, getBranch } = await execute("not-valid", []);
+	it("reports an id that is neither a memory, context nor entry id", async () => {
+		const { result, text } = await execute("not-valid", []);
 
-		expect(result.details?.status).toBe("invalid_id");
-		expect(text).toContain("Memory id must be 12 lowercase hex characters");
-		expect(getBranch).not.toHaveBeenCalled();
+		expect(result.details).toBeUndefined();
+		expect(text).toContain("is not a memory id (12 hex chars), a context id (10) or an entry id (8)");
 	});
 
 	it("reports not found and ignores old V2 memory", async () => {

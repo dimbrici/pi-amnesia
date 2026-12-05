@@ -12,6 +12,9 @@ import {
 import type { Observation, Reflection } from "../session-ledger/index.js";
 import { renderRecallSourceEntries, renderRecallSourceEntry } from "../serialize.js";
 import { estimateEntryTokens } from "../tokens.js";
+import { normalizeId } from "../guard/retrieve.js";
+import { Store } from "../guard/store.js";
+import { recallText } from "./recall-text.js";
 
 export const RECALL_OBSERVATION_TOOL_NAME = "recall";
 
@@ -435,49 +438,65 @@ export function formatRecallRenderedResultForTui(result: AgentToolResult<RecallO
 	return body ? `\n${body}` : "";
 }
 
-export const recallObservationTool = defineTool({
-	name: RECALL_OBSERVATION_TOOL_NAME,
-	label: "Recall memory evidence",
-	description:
-		"Recover exact evidence and source context behind a compacted observational-memory observation or reflection id on the current branch. " +
-		"Use when compressed memory is important and original source context is needed before acting.",
-	promptSnippet: "Use recall(<id>) to recover exact source context behind compacted memory observations/reflections when precision matters.",
-	promptGuidelines: [
-		"Use recall before making an important decision that depends on a compacted observation or reflection whose details are unclear.",
-		"Use recall when you need exact wording, rationale, file paths, commands, errors, commits, user constraints, or provenance behind a remembered claim.",
-		"Use recall when a broad reflection is relevant but you need its supporting observations or raw sources to continue safely.",
-		"Use recall when the user asks why you believe something, what supports a memory, or what was decided earlier.",
-		"Do not use recall as semantic search or transcript browsing; you must already have a specific 12-character memory id.",
-		"Do not recall every id preemptively. Recall only when exact source context will materially improve the next action.",
-	],
-	parameters: Type.Object({
-		id: Type.String({
-			pattern: "^[a-f0-9]{12}$",
-			description: "12-character lowercase hex observation or reflection id shown in compacted memory, /amnesia:view, or a previous recall result. Must be a specific id; this tool does not search by topic.",
+/**
+ * The one recall tool. A 12-char id is a memory id (observation or reflection) and returns its
+ * evidence as before. An 8-char id is a session entry named by an eviction marker and a 10-char id
+ * is a context-guard cut: both return the original text, with lines, grep and offset to read it in
+ * parts. `store` is the guard's store, shared with the request-time hook.
+ */
+export function createRecallTool(store: Store) {
+	return defineTool({
+		name: RECALL_OBSERVATION_TOOL_NAME,
+		label: "Recall memory evidence",
+		description:
+			"Recover what memory or context trimming hid, by id. A 12-character id (observation or reflection in compacted memory) returns its evidence and sources. " +
+			"An 8-character id from an [amnesia …] marker returns that tool output in full; a 10-character id from a [compressed …], [old … output …] or [… hidden …] marker returns the text that was cut. " +
+			"For the 8- and 10-character ids, pass lines (\"120-200\", \"120-\") or grep to fetch only the part you need; a long text comes back in pages of about 20000 chars, and a page ending with \"offset=N\" is continued by calling again with that offset.",
+		promptSnippet: "Use recall(<id>) to recover exact source context behind compacted memory, evicted tool output, or trimmed text when precision matters.",
+		promptGuidelines: [
+			"Use recall before making an important decision that depends on a compacted observation or reflection whose details are unclear.",
+			"Use recall when you need exact wording, rationale, file paths, commands, errors, commits, user constraints, or provenance behind a remembered claim.",
+			"Use recall when a broad reflection is relevant but you need its supporting observations or raw sources to continue safely.",
+			"Use recall when the user asks why you believe something, what supports a memory, or what was decided earlier.",
+			"An [amnesia …] marker already lists what the evicted output showed; recall its id only when you need the exact output, and prefer grep or lines over the whole text.",
+			"If a summary or marker says text is hidden and the user asks about something you don't see, search it with recall (grep) before answering that you don't know.",
+			"Do not use recall as semantic search or transcript browsing; you must already have a specific id from memory or a marker.",
+		],
+		parameters: Type.Object({
+			id: Type.String({
+				description: "An id shown in compacted memory, /amnesia:view, an [amnesia …] marker, a trimming marker, or a previous recall result. Must be a specific id; this tool does not search by topic.",
+			}),
+			lines: Type.Optional(Type.String({ description: "Line range of an evicted or trimmed text, e.g. \"120-200\" or \"120-\". Not used for memory ids." })),
+			grep: Type.Optional(Type.String({ description: "Regex (case-insensitive) to keep matching lines of an evicted or trimmed text, with context. Not used for memory ids." })),
+			offset: Type.Optional(Type.Number({ description: "Character offset of the next page, from a previous result's trailer." })),
 		}),
-	}),
-	renderCall(args) {
-		return new Text(formatRecallCallForTui(args.id), 0, 0);
-	},
-	renderResult(result, options) {
-		return new Text(formatRecallRenderedResultForTui(result as AgentToolResult<RecallObservationToolDetails>, options.expanded), 0, 0);
-	},
-	async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-		const memoryId = params.id;
-		if (!MEMORY_ID_PATTERN.test(memoryId)) {
-			const message = `Memory id must be 12 lowercase hex characters. Received: ${memoryId}`;
-			return textResult(message, emptyDetails("invalid_id", memoryId, message));
-		}
-		const branchEntries = ctx.sessionManager.getBranch() as Entry[];
-		const result = recallMemorySources(branchEntries, memoryId);
-		if (result.status === "not_found") {
-			const message = `No observation or reflection with id ${memoryId} was found on the current branch.`;
-			return textResult(message, emptyDetails("not_found", memoryId, message));
-		}
-		return renderFoundResult(result);
-	},
-});
+		renderCall(args) {
+			return new Text(formatRecallCallForTui(args.id), 0, 0);
+		},
+		renderResult(result, options) {
+			return new Text(formatRecallRenderedResultForTui(result as AgentToolResult<RecallObservationToolDetails>, options.expanded), 0, 0);
+		},
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const memoryId = normalizeId(params.id);
+			const branchEntries = ctx.sessionManager.getBranch() as Entry[];
+			if (!MEMORY_ID_PATTERN.test(memoryId)) {
+				// Text ids carry no memory details: the TUI then shows the text itself.
+				const text = recallText({ ...params, id: memoryId }, branchEntries, store);
+				return { content: [{ type: "text" as const, text }], details: undefined as unknown as RecallObservationToolDetails };
+			}
+			const result = recallMemorySources(branchEntries, memoryId);
+			if (result.status === "not_found") {
+				const message = `No observation or reflection with id ${memoryId} was found on the current branch.`;
+				return textResult(message, emptyDetails("not_found", memoryId, message));
+			}
+			return renderFoundResult(result);
+		},
+	});
+}
 
-export function registerRecallTool(pi: ExtensionAPI): void {
-	pi.registerTool(recallObservationTool);
+/** A recall tool with a store of its own, for callers that run without the guard. */
+export const recallObservationTool = createRecallTool(new Store());
+
+export function registerRecallTool(pi: ExtensionAPI, store?: Store): void {
+	pi.registerTool(store ? createRecallTool(store) : recallObservationTool);
 }

@@ -107,6 +107,21 @@ export interface Config {
 	fallbackModel?: ConfiguredModel;
 	showWorkerNotifications: boolean;
 	passive: boolean;
+	/** Replace observed tool output in context with recall markers (MemGPT-style eviction). */
+	evict: boolean;
+	/** High watermark: evict when in-context source passes this many estimated tokens. */
+	evictAboveTokens: number;
+	/** Low watermark: evict down to this many estimated tokens. Must be below evictAboveTokens. */
+	evictTargetTokens: number;
+	/** Tool results under this many estimated tokens are never evicted. */
+	evictMinTokens: number;
+	/** The newest user turns left untouched by eviction. */
+	evictProtectTurns: number;
+	/**
+	 * Request-time safety net (the context guard): serialized message characters each request is
+	 * shrunk to. 0 turns it off. PI_REQUEST_GUARD_TARGET_CHARS overrides it.
+	 */
+	guardTargetChars: number;
 	debugLog: boolean;
 	/**
 	 * Pi's own `compaction.enabled` setting, read from the same settings files
@@ -131,6 +146,12 @@ export const DEFAULTS: Config = {
 	consolidateWhenIdle: false,
 	showWorkerNotifications: true,
 	passive: false,
+	evict: true,
+	evictAboveTokens: 60_000,
+	evictTargetTokens: 45_000,
+	evictMinTokens: 500,
+	evictProtectTurns: 2,
+	guardTargetChars: 0,
 	debugLog: false,
 	piAutoCompactionEnabled: true,
 };
@@ -340,6 +361,9 @@ function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config
 		"observationsPoolTargetTokens",
 		"agentMaxTurns",
 		"agentMaxTokens",
+		"evictAboveTokens",
+		"evictTargetTokens",
+		"evictMinTokens",
 	] as const;
 	for (const key of numberKeys) {
 		const normalizedValue = positiveIntegerOrUndefined(value[key]);
@@ -356,6 +380,11 @@ function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config
 	if (typeof value.consolidateWhenIdle === "boolean") normalized.consolidateWhenIdle = value.consolidateWhenIdle;
 	if (typeof value.showWorkerNotifications === "boolean") normalized.showWorkerNotifications = value.showWorkerNotifications;
 	if (typeof value.passive === "boolean") normalized.passive = value.passive;
+	if (typeof value.evict === "boolean") normalized.evict = value.evict;
+	for (const key of ["evictProtectTurns", "guardTargetChars"] as const) {
+		const n = value[key];
+		if (Number.isInteger(n) && (n as number) >= 0) normalized[key] = n as number;
+	}
 	if (typeof value.debugLog === "boolean") normalized.debugLog = value.debugLog;
 	const model = normalizeModel(value.model);
 	if (model) normalized.model = model;
@@ -364,13 +393,22 @@ function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config
 	return normalized;
 }
 
+const GUARD_TARGET_ENV = "PI_REQUEST_GUARD_TARGET_CHARS";
+
 export function readEnvConfig(env: NodeJS.ProcessEnv = process.env): Partial<Config> {
+	const config: Partial<Config> = {};
 	const rawPassive = env[PASSIVE_ENV] ?? env[LEGACY_PASSIVE_ENV];
-	if (rawPassive === undefined) return {};
-	const passive = rawPassive.trim().toLowerCase();
-	if (["1", "true", "yes", "on"].includes(passive)) return { passive: true };
-	if (["0", "false", "no", "off"].includes(passive)) return { passive: false };
-	return {};
+	if (rawPassive !== undefined) {
+		const passive = rawPassive.trim().toLowerCase();
+		if (["1", "true", "yes", "on"].includes(passive)) config.passive = true;
+		if (["0", "false", "no", "off"].includes(passive)) config.passive = false;
+	}
+	const rawGuard = env[GUARD_TARGET_ENV]?.trim();
+	if (rawGuard) {
+		const n = Number(rawGuard);
+		if (Number.isInteger(n) && n >= 0) config.guardTargetChars = n;
+	}
+	return config;
 }
 
 /** Pi's `compaction.enabled` from one settings file, if present and boolean. */
@@ -418,8 +456,12 @@ export function loadConfig(cwd: string, env: NodeJS.ProcessEnv = process.env): C
 		?? readPiCompactionEnabled(globalPath)
 		?? DEFAULTS.piAutoCompactionEnabled;
 
+	// An inverted watermark pair would evict on every turn: fall back to the defaults.
+	const watermarksValid = merged.evictTargetTokens < merged.evictAboveTokens;
 	return {
 		...merged,
+		evictAboveTokens: watermarksValid ? merged.evictAboveTokens : DEFAULTS.evictAboveTokens,
+		evictTargetTokens: watermarksValid ? merged.evictTargetTokens : DEFAULTS.evictTargetTokens,
 		observationsPoolTargetTokens: target,
 		piAutoCompactionEnabled,
 	};

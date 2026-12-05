@@ -94,6 +94,12 @@ var DEFAULTS = {
   consolidateWhenIdle: false,
   showWorkerNotifications: true,
   passive: false,
+  evict: true,
+  evictAboveTokens: 6e4,
+  evictTargetTokens: 45e3,
+  evictMinTokens: 500,
+  evictProtectTurns: 2,
+  guardTargetChars: 0,
   debugLog: false,
   piAutoCompactionEnabled: true
 };
@@ -151,8 +157,10 @@ function resolveObserverChunkMaxTokens(config, contextWindow) {
   }
   return OBSERVER_CHUNK_FALLBACK_MAX_TOKENS;
 }
-var SETTINGS_KEY = "observational-memory";
-var PASSIVE_ENV = "PI_OBSERVATIONAL_MEMORY_PASSIVE";
+var SETTINGS_KEY = "pi-amnesia";
+var LEGACY_SETTINGS_KEY = "observational-memory";
+var PASSIVE_ENV = "PI_AMNESIA_PASSIVE";
+var LEGACY_PASSIVE_ENV = "PI_OBSERVATIONAL_MEMORY_PASSIVE";
 function positiveIntegerOrUndefined(value) {
   return Number.isInteger(value) && typeof value === "number" && value > 0 ? value : void 0;
 }
@@ -200,7 +208,10 @@ function normalizeSettingsConfig(value) {
     "observationsPoolMaxTokens",
     "observationsPoolTargetTokens",
     "agentMaxTurns",
-    "agentMaxTokens"
+    "agentMaxTokens",
+    "evictAboveTokens",
+    "evictTargetTokens",
+    "evictMinTokens"
   ];
   for (const key of numberKeys) {
     const normalizedValue = positiveIntegerOrUndefined(value[key]);
@@ -217,6 +228,11 @@ function normalizeSettingsConfig(value) {
   if (typeof value.consolidateWhenIdle === "boolean") normalized.consolidateWhenIdle = value.consolidateWhenIdle;
   if (typeof value.showWorkerNotifications === "boolean") normalized.showWorkerNotifications = value.showWorkerNotifications;
   if (typeof value.passive === "boolean") normalized.passive = value.passive;
+  if (typeof value.evict === "boolean") normalized.evict = value.evict;
+  for (const key of ["evictProtectTurns", "guardTargetChars"]) {
+    const n = value[key];
+    if (Number.isInteger(n) && n >= 0) normalized[key] = n;
+  }
   if (typeof value.debugLog === "boolean") normalized.debugLog = value.debugLog;
   const model = normalizeModel(value.model);
   if (model) normalized.model = model;
@@ -224,13 +240,21 @@ function normalizeSettingsConfig(value) {
   if (fallbackModel) normalized.fallbackModel = fallbackModel;
   return normalized;
 }
+var GUARD_TARGET_ENV = "PI_REQUEST_GUARD_TARGET_CHARS";
 function readEnvConfig(env = process.env) {
-  const rawPassive = env[PASSIVE_ENV];
-  if (rawPassive === void 0) return {};
-  const passive = rawPassive.trim().toLowerCase();
-  if (["1", "true", "yes", "on"].includes(passive)) return { passive: true };
-  if (["0", "false", "no", "off"].includes(passive)) return { passive: false };
-  return {};
+  const config = {};
+  const rawPassive = env[PASSIVE_ENV] ?? env[LEGACY_PASSIVE_ENV];
+  if (rawPassive !== void 0) {
+    const passive = rawPassive.trim().toLowerCase();
+    if (["1", "true", "yes", "on"].includes(passive)) config.passive = true;
+    if (["0", "false", "no", "off"].includes(passive)) config.passive = false;
+  }
+  const rawGuard = env[GUARD_TARGET_ENV]?.trim();
+  if (rawGuard) {
+    const n = Number(rawGuard);
+    if (Number.isInteger(n) && n >= 0) config.guardTargetChars = n;
+  }
+  return config;
 }
 function readPiCompactionEnabled(path) {
   if (!existsSync(path)) return void 0;
@@ -246,7 +270,7 @@ function readNamespacedConfig(path) {
   if (!existsSync(path)) return {};
   try {
     const raw = JSON.parse(readFileSync(path, "utf-8"));
-    const nested = raw[SETTINGS_KEY];
+    const nested = raw[SETTINGS_KEY] ?? raw[LEGACY_SETTINGS_KEY];
     return isRecord(nested) ? normalizeSettingsConfig(nested) : {};
   } catch {
     return {};
@@ -270,8 +294,11 @@ function loadConfig(cwd, env = process.env) {
     merged.observationsPoolMaxTokens
   ) ?? derivedObservationPoolTarget(merged.observationsPoolMaxTokens);
   const piAutoCompactionEnabled = readPiCompactionEnabled(projectPath) ?? readPiCompactionEnabled(globalPath) ?? DEFAULTS.piAutoCompactionEnabled;
+  const watermarksValid = merged.evictTargetTokens < merged.evictAboveTokens;
   return {
     ...merged,
+    evictAboveTokens: watermarksValid ? merged.evictAboveTokens : DEFAULTS.evictAboveTokens,
+    evictTargetTokens: watermarksValid ? merged.evictTargetTokens : DEFAULTS.evictTargetTokens,
     observationsPoolTargetTokens: target,
     piAutoCompactionEnabled
   };
@@ -933,7 +960,7 @@ ${keptObservations.map(observationToSummaryLine).join("\n")}`);
     const omitted = [];
     if (omittedReflections > 0) omitted.push(`${omittedReflections} older reflection${omittedReflections === 1 ? "" : "s"}`);
     if (omittedObservations > 0) omitted.push(`${omittedObservations} older observation${omittedObservations === 1 ? "" : "s"}`);
-    parts.push(`(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /om:view full.)`);
+    parts.push(`(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`);
   }
   return {
     text: parts.join("\n\n"),
@@ -977,9 +1004,65 @@ function boundWorkerMemory(reflections, observations, maxTokens, options = {}) {
   };
 }
 
+// src/evict/edits.ts
+function latestEdits(entries) {
+  const edits = /* @__PURE__ */ new Map();
+  for (const entry of entries) {
+    if (entry.type !== "context_edit") continue;
+    const raw = entry;
+    if (typeof raw.targetId !== "string") continue;
+    edits.set(raw.targetId, raw.replacement ?? null);
+  }
+  return edits;
+}
+function messageOf(entry) {
+  return entry.type === "message" && entry.message && typeof entry.message === "object" ? entry.message : void 0;
+}
+function textOfContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text).join("\n");
+}
+function toolOutputOf(entry) {
+  const message = messageOf(entry);
+  if (!message) return void 0;
+  if (message.role === "toolResult") {
+    return { toolName: typeof message.toolName === "string" ? message.toolName : "tool", text: textOfContent(message.content) };
+  }
+  if (message.role === "bashExecution" && typeof message.output === "string") {
+    return { toolName: "bash", text: message.output };
+  }
+  return void 0;
+}
+function originalTextOf(entry) {
+  const output = toolOutputOf(entry);
+  if (output) return output.text;
+  const message = messageOf(entry);
+  if (message) return textOfContent(message.content);
+  if (entry.type === "custom_message") return textOfContent(entry.content);
+  return void 0;
+}
+function editedEntryTokens(entry, edits) {
+  if (!edits.has(entry.id)) return estimateEntryTokens(entry);
+  const replacement = edits.get(entry.id);
+  return replacement ? estimateStringTokens(textOfContent(replacement.content)) : 0;
+}
+function observedContextTokensSinceLastCompaction(entries) {
+  const start = compactionRangeStartIndex(entries);
+  const coverageIndex2 = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+  if (coverageIndex2 < start) return 0;
+  const edits = latestEdits(entries);
+  let total = 0;
+  for (let i = start; i <= coverageIndex2; i++) {
+    if (isSourceEntry(entries[i])) total += editedEntryTokens(entries[i], edits);
+  }
+  return total;
+}
+
 // src/hooks/compaction-trigger.ts
 function compactionProgress(runtime, entries) {
-  return runtime.config.piAutoCompactionEnabled === false ? rawTokensSinceLastCompaction(entries) : observedTokensSinceLastCompaction(entries);
+  if (runtime.config.piAutoCompactionEnabled === false) return rawTokensSinceLastCompaction(entries);
+  return runtime.config.evict ? observedContextTokensSinceLastCompaction(entries) : observedTokensSinceLastCompaction(entries);
 }
 function progressLabel(runtime) {
   return runtime.config.piAutoCompactionEnabled === false ? "estimated" : "observed";
@@ -1069,7 +1152,7 @@ function appendSuffixes(line, suffixes) {
   return rendered.length > 0 ? `${line} ${rendered.join(" ")}` : line;
 }
 function registerStatusCommand(pi, runtime) {
-  pi.registerCommand("om:status", {
+  pi.registerCommand("amnesia:status", {
     description: "Show observational memory status",
     handler: async (_args, ctx) => {
       runtime.ensureConfig(ctx.cwd);
@@ -1195,8 +1278,8 @@ function firstArg(args) {
   }
   return void 0;
 }
-function renderList(items, render, empty) {
-  return items.length > 0 ? items.map(render).join("\n") : empty;
+function renderList(items, render2, empty) {
+  return items.length > 0 ? items.map(render2).join("\n") : empty;
 }
 function renderContentOnlyProjection(projection, emptyScope) {
   return [
@@ -1209,7 +1292,7 @@ function renderContentOnlyProjection(projection, emptyScope) {
 }
 function registerViewCommand(pi, runtime, options = {}) {
   const copyToClipboard = options.copyToClipboard ?? copyTextToClipboard;
-  pi.registerCommand("om:view", {
+  pi.registerCommand("amnesia:view", {
     description: "Print and copy observational memory content (visible by default, full for recorded memory)",
     handler: async (args, ctx) => {
       runtime.ensureConfig(ctx.cwd);
@@ -1220,9 +1303,9 @@ function registerViewCommand(pi, runtime, options = {}) {
         ctx.ui.notify(
           copied ? `${output}
 
-Copied /om:view output to clipboard.` : `${output}
+Copied /amnesia:view output to clipboard.` : `${output}
 
-Warning: failed to copy /om:view output to clipboard.`,
+Warning: failed to copy /amnesia:view output to clipboard.`,
           "info"
         );
       };
@@ -1231,13 +1314,65 @@ Warning: failed to copy /om:view output to clipboard.`,
         return;
       }
       if (mode && mode !== "visible") {
-        ctx.ui.notify("Usage: /om:view [full]", "info");
+        ctx.ui.notify("Usage: /amnesia:view [full]", "info");
         return;
       }
       await notifyWithCopy(renderContentOnlyProjection(visibleProjection(entries), "visible"));
     }
   });
 }
+
+// src/guard/store.ts
+import { createHash } from "node:crypto";
+function hashId(text) {
+  return createHash("sha1").update(text).digest("hex").slice(0, 10);
+}
+var DEFAULT_MAX_ORIGINALS = 2e3;
+var Store = class {
+  #originals = /* @__PURE__ */ new Map();
+  #forms = /* @__PURE__ */ new Map();
+  /** scope -> texts that are a form in that scope, to recognise an already-applied form. */
+  #formTexts = /* @__PURE__ */ new Map();
+  #maxOriginals;
+  /** Successful recall calls, for the request-guard log. */
+  retrievals = 0;
+  constructor({ maxOriginals = DEFAULT_MAX_ORIGINALS } = {}) {
+    this.#maxOriginals = maxOriginals;
+  }
+  /** The original text for an id, or undefined once it was dropped (or never stored). */
+  original(id) {
+    return this.#originals.get(id);
+  }
+  /** The form stored for an id in a scope: `{ compressed, collapsed }`, or undefined. */
+  form(scope, id) {
+    return this.#forms.get(`${scope}:${id}`);
+  }
+  /** True when `text` is itself a form stored in `scope`, so it must not be compressed again. */
+  isForm(scope, text) {
+    return this.#formTexts.get(scope)?.has(text) ?? false;
+  }
+  /**
+   * Records `original` and its form for `scope`. Forms are kept forever, so the sticky form
+   * survives. Only the `maxOriginals` most recent originals are kept; the oldest lose their
+   * original and retrieval falls back to the session's branch texts.
+   */
+  remember(scope, original, compressed, collapsed = false) {
+    const id = hashId(original);
+    this.#originals.delete(id);
+    this.#originals.set(id, original);
+    while (this.#originals.size > this.#maxOriginals) {
+      const [oldest] = this.#originals.keys();
+      this.#originals.delete(oldest);
+    }
+    this.#forms.set(`${scope}:${id}`, { compressed, collapsed });
+    let texts = this.#formTexts.get(scope);
+    if (!texts) {
+      texts = /* @__PURE__ */ new Set();
+      this.#formTexts.set(scope, texts);
+    }
+    texts.add(compressed);
+  }
+};
 
 // src/hooks/compaction-hook.ts
 import {
@@ -1250,8 +1385,8 @@ import { existsSync as existsSync2, mkdirSync, renameSync, statSync, unlinkSync,
 import { dirname, join as join2 } from "node:path";
 import { getAgentDir as getAgentDir2 } from "@earendil-works/pi-coding-agent";
 var DEBUG_LOG_MAX_BYTES = 10 * 1024 * 1024;
-var DEBUG_LOG_RELATIVE_PATH = join2("observational-memory", "debug.ndjson");
-var DEBUG_LOG_SESSION_DIR_RELATIVE_PATH = join2("observational-memory", "debug");
+var DEBUG_LOG_RELATIVE_PATH = join2("pi-amnesia", "debug.ndjson");
+var DEBUG_LOG_SESSION_DIR_RELATIVE_PATH = join2("pi-amnesia", "debug");
 var storage = new AsyncLocalStorage();
 function withDebugLogContext(context, fn) {
   const parent = storage.getStore();
@@ -1302,9 +1437,9 @@ import { agentLoop } from "@earendil-works/pi-agent-core";
 import { Type } from "@earendil-works/pi-ai";
 
 // src/ids.ts
-import { createHash } from "node:crypto";
-function hashId(content) {
-  return createHash("sha256").update(content).digest("hex").slice(0, 12);
+import { createHash as createHash2 } from "node:crypto";
+function hashId2(content) {
+  return createHash2("sha256").update(content).digest("hex").slice(0, 12);
 }
 
 // src/agents/stream-errors.ts
@@ -1736,7 +1871,7 @@ async function runObserver(args) {
           continue;
         }
         const content = truncateRecordContent(obs.content);
-        const id = hashId(content);
+        const id = hashId2(content);
         if (accumulated.has(id)) {
           duplicates++;
           continue;
@@ -2644,7 +2779,7 @@ async function runReflector(args) {
           rejected++;
           continue;
         }
-        const id = hashId(content);
+        const id = hashId2(content);
         if (existingReflectionIds.has(id) || accumulated.has(id)) {
           duplicates++;
           continue;
@@ -3242,6 +3377,1146 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
   return "continue";
 }
 
+// src/evict/markers.ts
+var AMNESIA_PREFIX = "[amnesia ";
+var MARKER_MAX_QUOTED_OBSERVATIONS = 3;
+var MARKER_MAX_OBSERVATION_CHARS = 400;
+function isAmnesiaText(text) {
+  return typeof text === "string" && text.startsWith(AMNESIA_PREFIX);
+}
+function clip(text, max) {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}\u2026` : flat;
+}
+function buildMarker(source, observations, alreadyQuoted) {
+  const head = `${AMNESIA_PREFIX}${source.toolName} output evicted: ${source.lines} lines, ${source.chars} chars \xB7 recall id=${source.entryId}]`;
+  if (observations.length === 0) {
+    return `${head}
+No observation recorded for this output. Recall the id if you need it.`;
+  }
+  const quoted = [];
+  const referenced = [];
+  for (const observation of observations) {
+    if (alreadyQuoted.has(observation.id) || quoted.length >= MARKER_MAX_QUOTED_OBSERVATIONS) {
+      referenced.push(observation.id);
+      continue;
+    }
+    quoted.push(`- [${observation.id}] ${clip(observation.content, MARKER_MAX_OBSERVATION_CHARS)}`);
+  }
+  const lines = [head];
+  if (quoted.length > 0) lines.push("What it showed:", ...quoted);
+  if (referenced.length > 0) lines.push(`Also covered by: ${referenced.join(", ")}`);
+  return lines.join("\n");
+}
+function quotedObservationIds(marker2) {
+  const ids = [];
+  for (const match of marker2.matchAll(/^- \[([a-f0-9]{12})\] /gm)) ids.push(match[1]);
+  return ids;
+}
+
+// src/evict/plan.ts
+function isUserMessage(entry) {
+  return entry.type === "message" && entry.message?.role === "user";
+}
+function protectedFrom(entries, turns) {
+  if (turns <= 0) return entries.length;
+  let seen = 0;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (isUserMessage(entries[i]) && ++seen === turns) return i;
+  }
+  return 0;
+}
+function observationsBySource(entries) {
+  const bySource = /* @__PURE__ */ new Map();
+  for (const observation of fullProjection(entries).observations) {
+    for (const sourceId of observation.sourceEntryIds) {
+      const list = bySource.get(sourceId);
+      if (list) list.push(observation);
+      else bySource.set(sourceId, [observation]);
+    }
+  }
+  return bySource;
+}
+function textOf(content) {
+  if (!Array.isArray(content)) return typeof content === "string" ? content : "";
+  return content.map((block) => typeof block?.text === "string" ? block.text : "").join("\n");
+}
+function planEvictions(entries, options) {
+  const start = compactionRangeStartIndex(entries);
+  const edits = latestEdits(entries);
+  let total = 0;
+  for (let i = start; i < entries.length; i++) {
+    if (isSourceEntry(entries[i])) total += editedEntryTokens(entries[i], edits);
+  }
+  const beforeTokens = total;
+  if (total <= options.aboveTokens) return { drafts: [], beforeTokens, afterTokens: total, reason: "under-watermark" };
+  const limit = Math.min(latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) + 1, protectedFrom(entries, options.protectTurns));
+  const bySource = observationsBySource(entries);
+  const quoted = /* @__PURE__ */ new Set();
+  for (const replacement of edits.values()) {
+    if (replacement) for (const id of quotedObservationIds(textOf(replacement.content))) quoted.add(id);
+  }
+  const drafts = [];
+  for (let i = start; i < limit && total > options.targetTokens; i++) {
+    const entry = entries[i];
+    if (edits.has(entry.id)) continue;
+    if (entry.message?.role !== "toolResult") continue;
+    const output = toolOutputOf(entry);
+    if (!output) continue;
+    const tokens = estimateEntryTokens(entry);
+    if (tokens < options.minTokens) continue;
+    const marker2 = buildMarker(
+      { entryId: entry.id, toolName: output.toolName, lines: output.text.split("\n").length, chars: output.text.length },
+      bySource.get(entry.id) ?? [],
+      quoted
+    );
+    const saved = tokens - estimateStringTokens(marker2);
+    if (saved <= 0) continue;
+    for (const id of quotedObservationIds(marker2)) quoted.add(id);
+    drafts.push({ type: "context_edit", targetId: entry.id, replacement: { content: [{ type: "text", text: marker2 }] } });
+    total -= saved;
+  }
+  return drafts.length > 0 ? { drafts, beforeTokens, afterTokens: total } : { drafts, beforeTokens, afterTokens: total, reason: "nothing-evictable" };
+}
+
+// src/hooks/eviction-hook.ts
+function registerEvictionHook(pi, runtime) {
+  pi.on("agent_before_settle", (event, ctx) => {
+    runtime.ensureConfig(ctx.cwd);
+    const config = runtime.config;
+    if (config.passive || !config.evict || event.outcome !== "completed") return void 0;
+    const entries = ctx.sessionManager.getBranch();
+    const plan = planEvictions(entries, {
+      aboveTokens: config.evictAboveTokens,
+      targetTokens: config.evictTargetTokens,
+      minTokens: config.evictMinTokens,
+      protectTurns: config.evictProtectTurns
+    });
+    debugLog("eviction.plan", {
+      evicted: plan.drafts.length,
+      beforeTokens: plan.beforeTokens,
+      afterTokens: plan.afterTokens,
+      reason: plan.reason
+    });
+    if (plan.drafts.length === 0) return void 0;
+    return { entries: [...event.entries, ...plan.drafts] };
+  });
+}
+
+// src/hooks/guard-hook.ts
+import { appendFileSync as appendFileSync2, mkdirSync as mkdirSync2 } from "node:fs";
+import { join as join3 } from "node:path";
+import { getAgentDir as getAgentDir3 } from "@earendil-works/pi-coding-agent";
+
+// src/guard/guard.ts
+import { createHash as createHash3 } from "node:crypto";
+
+// src/guard/compress/code.ts
+var MIN_LINES = 80;
+var MAX_WIDTH = 160;
+var HEAD_LINES = 40;
+var TAIL_LINES = 20;
+var MAX_SIGNATURES = 300;
+var KEEP_FIRST = 200;
+var KEEP_LAST = 50;
+var PREFIX_THRESHOLD = 0.8;
+var NUMBER_PREFIX = /^\s*(\d+)(\t|: |\| )/;
+var SIGNATURE = /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\b\*?|class\s|interface\s|type\s+[A-Za-z_$]|enum\s|const\s+\w+\s*=\s*(?:async\s*)?\(|def\s|fn\s|pub\s+(?:fn|struct|enum|trait)\s|struct\s|impl\b|trait\s|func\s|module\s|namespace\s)/;
+var METHOD = /^\s{2,}(?:async\s+)?(?:static\s+)?(?:get\s+|set\s+)?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{\s*$/;
+var METHOD_KEYWORDS = /* @__PURE__ */ new Set(["if", "for", "while", "switch", "catch", "with", "function"]);
+var DECORATOR = /^\s*@\w+/;
+var IMPORT = /^\s*(?:import\s|from\s+\S+\s+import\s|use\s|require\(|#include\s)/;
+var TAG_COMMENT = /(?:\/\/|#|\/\*|^\s*\*|--|<!--).*\b(?:TODO|FIXME|HACK|XXX)\b/;
+var SHEBANG = /^#!/;
+function isMethod(body) {
+  const match = METHOD.exec(body);
+  return match !== null && !METHOD_KEYWORDS.has(match[1]);
+}
+function numberLines(lines) {
+  let nonEmpty = 0;
+  let prefixed = 0;
+  for (const line of lines) {
+    if (line.trim() === "") continue;
+    nonEmpty += 1;
+    if (NUMBER_PREFIX.test(line)) prefixed += 1;
+  }
+  const usePrefix = nonEmpty > 0 && prefixed >= PREFIX_THRESHOLD * nonEmpty;
+  return lines.map((line, index) => {
+    if (usePrefix) {
+      const match = NUMBER_PREFIX.exec(line);
+      if (match) return { n: Number(match[1]), body: line.slice(match[0].length) };
+    }
+    return { n: index + 1, body: line };
+  });
+}
+function render(entry) {
+  return `L${entry.n}: ${entry.body.trimEnd().slice(0, MAX_WIDTH)}`;
+}
+function withGaps(entries) {
+  const out = [];
+  let previous = null;
+  for (const entry of entries) {
+    if (previous !== null && entry.n - previous.n > 1) {
+      out.push(`  \u2026 ${entry.n - previous.n - 1} lines`);
+    }
+    out.push(render(entry));
+    previous = entry;
+  }
+  return out;
+}
+function compress(text) {
+  const lines = text.split("\n");
+  if (lines.length < MIN_LINES) return text;
+  const parsed = numberLines(lines);
+  const kept = [];
+  const importNumbers = [];
+  let pendingDecorators = [];
+  let signatureCount = 0;
+  parsed.forEach((entry, index) => {
+    const { n, body } = entry;
+    if (index === 0 && SHEBANG.test(body)) {
+      kept.push(entry);
+      pendingDecorators = [];
+    } else if (IMPORT.test(body)) {
+      importNumbers.push(n);
+      pendingDecorators = [];
+    } else if (DECORATOR.test(body)) {
+      pendingDecorators.push(entry);
+    } else if (SIGNATURE.test(body) || isMethod(body)) {
+      signatureCount += 1;
+      kept.push(...pendingDecorators, entry);
+      pendingDecorators = [];
+    } else if (TAG_COMMENT.test(body)) {
+      kept.push(entry);
+      pendingDecorators = [];
+    } else {
+      pendingDecorators = [];
+    }
+  });
+  if (signatureCount === 0) {
+    const head = parsed.slice(0, HEAD_LINES);
+    const tail = parsed.slice(-TAIL_LINES);
+    return withGaps([...head, ...tail]).join("\n");
+  }
+  const shown = signatureCount > MAX_SIGNATURES ? [...kept.slice(0, KEEP_FIRST), ...kept.slice(-KEEP_LAST)] : kept;
+  const out = [`outline of ${lines.length} lines (kept ${signatureCount} signature lines)`];
+  if (importNumbers.length > 0) {
+    const first = importNumbers[0];
+    const last = importNumbers[importNumbers.length - 1];
+    out.push(`imports: ${importNumbers.length} (L${first}-L${last})`);
+  }
+  out.push(...withGaps(shown));
+  return out.join("\n");
+}
+
+// src/guard/compress/json.ts
+var ERROR_KEYS = /* @__PURE__ */ new Set(["error", "errors", "exception", "failure"]);
+var STATUS_KEYS = /* @__PURE__ */ new Set(["status", "state", "level"]);
+var HTTP_CODE_KEYS = /* @__PURE__ */ new Set(["code", "status", "status_code", "statusCode", "http_status", "httpStatus"]);
+var OK_KEYS = /* @__PURE__ */ new Set(["ok", "success", "passed"]);
+var EXIT_CODE_KEYS = /* @__PURE__ */ new Set(["exit_code", "exitCode", "returncode", "return_code", "rc"]);
+var BAD_STATUS = /err|fail|fatal|crit|warn|denied|invalid|timeout/i;
+var MAX_ODD = 20;
+function isPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+function isIdOrTimeKey(key) {
+  return key === "id" || key === "uuid" || key.endsWith("_id") || key.endsWith("Id") || key.endsWith("ID") || key === "ts" || key === "time" || key === "timestamp" || key.endsWith("_at") || key.endsWith("At");
+}
+function isErrorSignal(key, v) {
+  if (ERROR_KEYS.has(key)) return Boolean(v);
+  if (STATUS_KEYS.has(key) && typeof v === "string" && BAD_STATUS.test(v)) return true;
+  if (HTTP_CODE_KEYS.has(key) && typeof v === "number" && v >= 400) return true;
+  if (OK_KEYS.has(key) && v === false) return true;
+  if (EXIT_CODE_KEYS.has(key) && typeof v === "number" && v !== 0) return true;
+  return false;
+}
+function typeName(v) {
+  if (v === null) return "null";
+  if (Array.isArray(v)) return "array";
+  return typeof v;
+}
+function valueOf(obj, key) {
+  return Object.hasOwn(obj, key) ? obj[key] : void 0;
+}
+function percentile(sorted, q) {
+  return sorted[Math.floor(q * (sorted.length - 1))];
+}
+function round3(x) {
+  return Math.round(x * 1e3) / 1e3;
+}
+function compressRecords(arr) {
+  const n = arr.length;
+  const items = arr.map((item, i) => [i, item]).filter(([, item]) => isPlainObject(item));
+  const typeSets = /* @__PURE__ */ new Map();
+  const nonNull = /* @__PURE__ */ new Map();
+  const numeric = /* @__PURE__ */ new Map();
+  for (const [, item] of items) {
+    for (const key of Object.keys(item)) {
+      const v = item[key];
+      if (!typeSets.has(key)) {
+        typeSets.set(key, /* @__PURE__ */ new Set());
+        nonNull.set(key, 0);
+        numeric.set(key, []);
+      }
+      typeSets.get(key).add(typeName(v));
+      if (v !== null) nonNull.set(key, nonNull.get(key) + 1);
+      if (typeof v === "number") numeric.get(key).push(v);
+    }
+  }
+  const schema = /* @__PURE__ */ Object.create(null);
+  for (const [key, types] of typeSets) {
+    schema[key] = [...types].sort();
+  }
+  const bounds = /* @__PURE__ */ new Map();
+  if (n >= 20) {
+    for (const [key, nums] of numeric) {
+      if (isIdOrTimeKey(key)) continue;
+      if (nums.length / n >= 0.9) {
+        const sorted = [...nums].sort((a, b) => a - b);
+        bounds.set(key, [percentile(sorted, 0.01), percentile(sorted, 0.99)]);
+      }
+    }
+  }
+  const errorItems = [];
+  const nullItems = [];
+  const outlierItems = [];
+  for (const [i, item] of items) {
+    let errorish = false;
+    let outlier = false;
+    for (const key of Object.keys(item)) {
+      const v = item[key];
+      if (isErrorSignal(key, v)) errorish = true;
+      if (bounds.has(key) && typeof v === "number") {
+        const [lo, hi] = bounds.get(key);
+        if (v < lo || v > hi) outlier = true;
+      }
+    }
+    let nullish = false;
+    for (const key of nonNull.keys()) {
+      const present = valueOf(item, key);
+      if (nonNull.get(key) / items.length >= 0.9 && (present === void 0 || present === null)) {
+        nullish = true;
+      }
+    }
+    if (errorish) errorItems.push(i);
+    else if (nullish) nullItems.push(i);
+    else if (outlier) outlierItems.push(i);
+  }
+  const edges = new Set([0, 1, 2, n - 2, n - 1].filter((i) => i >= 0 && i < n));
+  const keep = new Set(edges);
+  let oddKept = 0;
+  for (const i of [...errorItems, ...nullItems, ...outlierItems]) {
+    if (edges.has(i)) continue;
+    if (oddKept >= MAX_ODD) break;
+    keep.add(i);
+    oddKept++;
+  }
+  const indices = [...keep].sort((a, b) => a - b);
+  const numericStats = /* @__PURE__ */ Object.create(null);
+  const top = /* @__PURE__ */ Object.create(null);
+  for (const [key, nums] of numeric) {
+    if (nums.length === 0) continue;
+    let sum = 0;
+    let min = Infinity;
+    let max = -Infinity;
+    for (const x of nums) {
+      sum += x;
+      if (x < min) min = x;
+      if (x > max) max = x;
+    }
+    numericStats[key] = { min, max, mean: round3(sum / nums.length) };
+  }
+  for (const key of typeSets.keys()) {
+    const counts = /* @__PURE__ */ new Map();
+    for (const [, item] of items) {
+      const v = valueOf(item, key);
+      if (typeof v === "string") counts.set(v, (counts.get(v) ?? 0) + 1);
+    }
+    if (counts.size === 0 || counts.size > 20) continue;
+    top[key] = [...counts].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).slice(0, 5);
+  }
+  const kept = indices.map((i) => {
+    const item = arr[i];
+    const walked = walk(item);
+    return isPlainObject(item) ? { __index: i, ...walked } : { __index: i, __value: walked };
+  });
+  return {
+    __compressed_array: true,
+    __schema: schema,
+    __stats: { count: n, numeric: numericStats, top },
+    __kept: kept,
+    __omitted: n - kept.length
+  };
+}
+function walk(value) {
+  if (Array.isArray(value)) {
+    const n = value.length;
+    if (n > 10 && value.filter(isPlainObject).length / n >= 0.8) {
+      return compressRecords(value);
+    }
+    if (n > 30) {
+      return [
+        ...value.slice(0, 10).map(walk),
+        `\u2026 ${n - 15} more items \u2026`,
+        ...value.slice(-5).map(walk)
+      ];
+    }
+    return value.map(walk);
+  }
+  if (isPlainObject(value)) {
+    return Object.fromEntries(Object.keys(value).map((k) => [k, walk(value[k])]));
+  }
+  if (typeof value === "string" && value.length > 500) {
+    return value.slice(0, 300) + `\u2026[${value.length} chars]\u2026` + value.slice(-100);
+  }
+  return value;
+}
+function compress2(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  const out = JSON.stringify(walk(parsed));
+  return out.length < text.length ? out : text;
+}
+
+// src/guard/compress/listing.ts
+var MIN_LINES2 = 40;
+var GREP_RE = /^(.+?):(\d+)[:\-](.*)$/;
+var PATH_LINE_RE = /^\S+$/;
+var DIR_MAX = 60;
+var DIR_HEAD = 40;
+var DIR_TAIL = 10;
+var NAMES_SHOWN = 5;
+var OTHER_CAP = 20;
+var FILE_MAX = 60;
+var FILE_HEAD = 40;
+var FILE_TAIL = 10;
+var LINE_NUMS_SHOWN = 10;
+var HITS_SHOWN = 3;
+var CONTENT_MAX = 200;
+var NOTICES_SHOWN = 10;
+function compress3(text) {
+  const lines = text.split(/\r?\n/).filter((line) => line.trim() !== "");
+  if (lines.length < MIN_LINES2) return text;
+  const matchFiles = /* @__PURE__ */ new Set();
+  for (const line of lines) {
+    const match = GREP_RE.exec(line);
+    if (match) matchFiles.add(match[1]);
+  }
+  let grepLike = 0;
+  for (const line of lines) {
+    if (GREP_RE.test(line) || contextFile(line, matchFiles) !== null) grepLike += 1;
+  }
+  const body = grepLike * 10 >= lines.length * 6 ? compressGrep(lines, matchFiles) : compressPaths(lines);
+  body.push(`(${lines.length} lines summarised)`);
+  return body.join("\n");
+}
+function contextFile(line, matchFiles) {
+  for (const m of line.matchAll(/(?=-(\d+)-)/g)) {
+    const file = line.slice(0, m.index);
+    if (matchFiles.has(file)) return file;
+  }
+  return null;
+}
+function compressPaths(lines) {
+  const groups = /* @__PURE__ */ new Map();
+  const other = [];
+  for (const line of lines) {
+    if (!PATH_LINE_RE.test(line)) {
+      other.push(line);
+      continue;
+    }
+    const isDir = line.endsWith("/");
+    const trimmed = isDir ? line.slice(0, -1) : line;
+    const slash = trimmed.lastIndexOf("/");
+    const parent = slash === -1 ? "." : trimmed.slice(0, slash);
+    const name = trimmed.slice(slash + 1);
+    let group = groups.get(parent);
+    if (!group) {
+      group = { files: [], dirs: [] };
+      groups.set(parent, group);
+    }
+    if (isDir) group.dirs.push(`${name}/`);
+    else group.files.push(name);
+  }
+  let dirLines = [];
+  for (const [parent, group] of groups) {
+    if (group.files.length > 0) dirLines.push(fileLine(parent, group.files));
+    if (group.dirs.length > 0) dirLines.push(dirsLine(parent, group.dirs));
+  }
+  if (dirLines.length > DIR_MAX) {
+    const omitted = dirLines.length - DIR_HEAD - DIR_TAIL;
+    dirLines = [
+      ...dirLines.slice(0, DIR_HEAD),
+      `\u2026 ${omitted} more directories \u2026`,
+      ...dirLines.slice(-DIR_TAIL)
+    ];
+  }
+  const out = [...dirLines];
+  if (other.length > OTHER_CAP) {
+    out.push(...other.slice(0, OTHER_CAP), `\u2026 ${other.length - OTHER_CAP} more lines \u2026`);
+  } else {
+    out.push(...other);
+  }
+  return out;
+}
+function nameList(names) {
+  const shown = names.slice(0, NAMES_SHOWN).join(", ");
+  const more = names.length > NAMES_SHOWN ? `, +${names.length - NAMES_SHOWN}` : "";
+  return `${shown}${more}`;
+}
+function fileLine(parent, names) {
+  return `${parent}/ (${names.length} files: ${nameList(names)})`;
+}
+function dirsLine(parent, names) {
+  return `${parent}/ (dirs: ${nameList(names)})`;
+}
+function compressGrep(lines, matchFiles) {
+  const files = /* @__PURE__ */ new Map();
+  const notices = [];
+  let total = 0;
+  const entryFor = (file) => {
+    let entry = files.get(file);
+    if (!entry) {
+      entry = { count: 0, context: 0, nums: [], hits: [] };
+      files.set(file, entry);
+    }
+    return entry;
+  };
+  for (const line of lines) {
+    const match = GREP_RE.exec(line);
+    if (match) {
+      total += 1;
+      const [, file2, num, content] = match;
+      const entry = entryFor(file2);
+      entry.count += 1;
+      if (entry.nums.length < LINE_NUMS_SHOWN) entry.nums.push(num);
+      if (entry.hits.length < HITS_SHOWN) {
+        entry.hits.push(`  L${num}: ${content.slice(0, CONTENT_MAX)}`);
+      }
+      continue;
+    }
+    const file = contextFile(line, matchFiles);
+    if (file !== null) {
+      entryFor(file).context += 1;
+      continue;
+    }
+    if (line === "--") continue;
+    notices.push(line);
+  }
+  let blocks = [...files].map(([file, entry]) => [grepHeader(file, entry), ...entry.hits]);
+  if (blocks.length > FILE_MAX) {
+    const omitted = blocks.length - FILE_HEAD - FILE_TAIL;
+    blocks = [
+      ...blocks.slice(0, FILE_HEAD),
+      [`\u2026 ${omitted} more files \u2026`],
+      ...blocks.slice(-FILE_TAIL)
+    ];
+  }
+  const out = blocks.flat();
+  out.push(`${total} matches in ${files.size} files`);
+  if (notices.length > NOTICES_SHOWN) {
+    out.push(...notices.slice(0, NOTICES_SHOWN), `\u2026 ${notices.length - NOTICES_SHOWN} more lines \u2026`);
+  } else {
+    out.push(...notices);
+  }
+  return out;
+}
+function grepHeader(file, entry) {
+  const nums = entry.nums.map((num) => `L${num}`).join(", ");
+  const more = entry.count > LINE_NUMS_SHOWN ? ", \u2026" : "";
+  const context = entry.context > 0 ? `, ${entry.context} context lines` : "";
+  return `${file}: ${entry.count} matches (${nums}${more})${context}`;
+}
+
+// src/guard/compress/log.ts
+var MIN_LINES3 = 60;
+var HEAD_LINES2 = 15;
+var TAIL_LINES2 = 30;
+var CONTEXT_LINES = 2;
+var ERROR_CAP = 400;
+var ERROR_KEEP = 150;
+var ERROR_RE = /\b(error|errors|fail|failed|failure|failing|warn|warning|exception|panic|fatal|traceback|assert(ion)?)\b|^\s+at |✖|✗|not ok|exit code [1-9]/i;
+var normalise = (line) => line.replace(/\d+/g, "#").trim();
+var gapLine = (n) => `\u2026 ${n} lines \u2026`;
+var collapseKey = (line) => ERROR_RE.test(line) ? `E\0${line.replace(/\s+$/, "")}` : `N\0${normalise(line)}`;
+function emitCollapsed(lines, from, to, out) {
+  let i = from;
+  while (i <= to) {
+    const key = collapseKey(lines[i]);
+    let j = i;
+    while (j + 1 <= to && collapseKey(lines[j + 1]) === key) j++;
+    const count = j - i + 1;
+    out.push(count >= 2 ? `${lines[i]}  (\xD7${count})` : lines[i]);
+    i = j + 1;
+  }
+}
+function compress4(text) {
+  const lines = text.split("\n");
+  const n = lines.length;
+  if (n < MIN_LINES3) return text;
+  const errorSet = /* @__PURE__ */ new Set();
+  for (let i = 0; i < n; i++) {
+    if (!ERROR_RE.test(lines[i])) continue;
+    const from = Math.max(0, i - CONTEXT_LINES);
+    const to = Math.min(n - 1, i + CONTEXT_LINES);
+    for (let j = from; j <= to; j++) errorSet.add(j);
+  }
+  let errorIdx = [...errorSet].sort((a, b) => a - b);
+  if (errorIdx.length > ERROR_CAP) {
+    errorIdx = [...errorIdx.slice(0, ERROR_KEEP), ...errorIdx.slice(-ERROR_KEEP)];
+  }
+  const keep = new Set(errorIdx);
+  for (let i = 0; i < Math.min(HEAD_LINES2, n); i++) keep.add(i);
+  for (let i = Math.max(0, n - TAIL_LINES2); i < n; i++) keep.add(i);
+  const order = [...keep].sort((a, b) => a - b);
+  const out = [];
+  let prevEnd = null;
+  let k = 0;
+  while (k < order.length) {
+    const start = order[k];
+    if (prevEnd !== null) out.push(gapLine(start - prevEnd - 1));
+    let end = start;
+    k++;
+    while (k < order.length && order[k] === end + 1) {
+      end = order[k];
+      k++;
+    }
+    emitCollapsed(lines, start, end, out);
+    prevEnd = end;
+  }
+  return out.join("\n");
+}
+
+// src/guard/compress/index.ts
+var COMPRESSORS = { code: compress, json: compress2, listing: compress3, log: compress4 };
+
+// src/guard/trim.ts
+var DEFAULT_TARGET_CHARS = 15e4;
+var PROTECTED_TAIL = 6;
+var MIN_TRIM_CHARS = 1500;
+var UNSENT_KEYS = /* @__PURE__ */ new Set(["details", "usage", "responseId", "timestamp", "model", "api", "provider", "stopReason", "errorMessage"]);
+function sentPart(message) {
+  if (!message || typeof message !== "object" || Array.isArray(message)) return message;
+  const out = {};
+  for (const [k, v] of Object.entries(message)) if (!UNSENT_KEYS.has(k)) out[k] = v;
+  return out;
+}
+var requestSize = (value) => JSON.stringify(Array.isArray(value) ? value.map(sentPart) : sentPart(value)).length;
+var size = requestSize;
+var REASONING_TRIMMED = "[earlier reasoning trimmed to fit the request size limit]";
+var MARKER_PRE = "[... ";
+var MARKER_POST = " chars hidden here by a client-side trim to fit the request size limit; the full text is still in the session. Re-read the source or ask if you need it ...]";
+function trimMarker(chars) {
+  return `${MARKER_PRE}${chars}${MARKER_POST}`;
+}
+var escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+var MARKER_RE = new RegExp(`\\n${escapeRegExp(MARKER_PRE)}(\\d+)${escapeRegExp(MARKER_POST)}\\n`);
+function trimText(text, keep) {
+  const found = MARKER_RE.exec(text);
+  const head = found ? text.slice(0, found.index) : "";
+  const tail = found ? text.slice(found.index + found[0].length) : "";
+  const visible = found ? head.length + tail.length : text.length;
+  if (visible <= keep + 200) return text;
+  const headKeep = Math.ceil(keep * 0.7);
+  const tailKeep = keep - headKeep;
+  if (!found) {
+    return `${text.slice(0, headKeep)}
+${trimMarker(text.length - keep)}
+${text.slice(text.length - tailKeep)}`;
+  }
+  const prevHidden = Number(found[1]);
+  const newHead = head.slice(0, headKeep);
+  const newTail = tail.slice(Math.max(0, tail.length - tailKeep));
+  const removed = visible - newHead.length - newTail.length;
+  return `${newHead}
+${trimMarker(prevHidden + removed)}
+${newTail}`;
+}
+function trimBlock(block, keep) {
+  if (block?.type === "text" && typeof block.text === "string" && block.text.length >= MIN_TRIM_CHARS) {
+    const text = trimText(block.text, keep);
+    return text === block.text ? block : { ...block, text };
+  }
+  if (block?.type === "thinking" && typeof block.thinking === "string" && block.thinking.length >= MIN_TRIM_CHARS) {
+    if (block.thinkingSignature || block.signature) return block;
+    const thinking = trimText(block.thinking, keep);
+    return thinking === block.thinking ? block : { ...block, thinking };
+  }
+  return block;
+}
+function dropReasoning(message) {
+  if (message.role !== "assistant" || !Array.isArray(message.content)) return message;
+  let changed = false;
+  let content = message.content.flatMap((block) => {
+    if (block?.type === "thinking") {
+      changed = true;
+      return [];
+    }
+    return [block];
+  });
+  if (!changed) return message;
+  if (content.length === 0) content = [{ type: "text", text: REASONING_TRIMMED }];
+  return { ...message, content };
+}
+var TEXT_FIELD = /* @__PURE__ */ new Map([
+  ["bashExecution", "output"],
+  ["compactionSummary", "summary"],
+  ["branchSummary", "summary"]
+]);
+function trimMessage(message, keep) {
+  const field = TEXT_FIELD.get(message.role);
+  if (field) {
+    const text = message[field];
+    if (typeof text !== "string" || text.length < MIN_TRIM_CHARS) return message;
+    const next = trimText(text, keep);
+    return next === text ? message : { ...message, [field]: next };
+  }
+  if (typeof message.content === "string") {
+    return message.content.length >= MIN_TRIM_CHARS ? { ...message, content: trimText(message.content, keep) } : message;
+  }
+  if (!Array.isArray(message.content)) return message;
+  let changed = false;
+  const content = message.content.map((block) => {
+    const next = trimBlock(block, keep);
+    if (next !== block) changed = true;
+    return next;
+  });
+  return changed ? { ...message, content } : message;
+}
+var TOOL_OUTPUT_ROLES = /* @__PURE__ */ new Set(["toolResult", "bashExecution"]);
+var isToolOutput = (m) => TOOL_OUTPUT_ROLES.has(m?.role);
+var isAssistant = (m) => m?.role === "assistant";
+var SUMMARY_ROLES = /* @__PURE__ */ new Set(["compactionSummary", "branchSummary"]);
+var isSummary = (m) => SUMMARY_ROLES.has(m?.role);
+var isUser = (m) => !isToolOutput(m) && !isAssistant(m) && !isSummary(m);
+var PASSES = [
+  { applies: isToolOutput, keep: 4e3, trim: trimMessage },
+  { applies: isToolOutput, keep: 1500, trim: trimMessage },
+  { applies: isToolOutput, keep: 600, trim: trimMessage },
+  { applies: isAssistant, keep: 4e3, trim: trimMessage },
+  { applies: isAssistant, keep: 600, trim: dropReasoning },
+  { applies: isAssistant, keep: 1500, trim: trimMessage },
+  { applies: isAssistant, keep: 600, trim: trimMessage }
+];
+var BAND = 0.7;
+var MIN_KEEP = 2e3;
+var MARKER_ROOM = 200;
+var HEAD_SHARE = 0.7;
+var REFLECTION_LINE = /^\[[0-9a-f]{12}\] /;
+var OM_HEADER = "## Reflections";
+function cutMarker(lines, chars, id) {
+  return `[\u2026 ${lines} lines, ${chars} chars hidden; search them with recall id=${id} grep="<word>" or lines="a-b"]`;
+}
+function omMarker(count, id) {
+  return `[${count} older reflections hidden; they may hold facts, decisions or codes you need. Search them with recall id=${id} grep="<word>" before saying something is unknown]`;
+}
+function charCut(text, kept, id) {
+  const headLen = Math.floor(kept * HEAD_SHARE);
+  const tailLen = kept - headLen;
+  const hidden = text.slice(headLen, text.length - tailLen);
+  return `${text.slice(0, headLen)}
+${cutMarker(hidden.split("\n").length, hidden.length, id)}
+${text.slice(text.length - tailLen)}`;
+}
+function keptFor(length, need) {
+  return Math.max(MIN_KEEP, length - need - MARKER_ROOM);
+}
+function cutLines(text, need, id) {
+  const cut = cutLinesRaw(text, need, id);
+  return cut.length < text.length ? cut : text;
+}
+function cutLinesRaw(text, need, id) {
+  if (!(need > 0)) return text;
+  const kept = keptFor(text.length, need);
+  if (kept >= text.length) return text;
+  const lines = text.split("\n");
+  const headBudget = Math.floor(kept * HEAD_SHARE);
+  const tailBudget = kept - headBudget;
+  let headN = 0;
+  let headLen = 0;
+  while (headN < lines.length && headLen + lines[headN].length + 1 <= headBudget) headLen += lines[headN++].length + 1;
+  let tailN = 0;
+  let tailLen = 0;
+  while (tailN < lines.length - headN && tailLen + lines[lines.length - 1 - tailN].length + 1 <= tailBudget) {
+    tailLen += lines[lines.length - 1 - tailN].length + 1;
+    tailN++;
+  }
+  if (headN === 0 && tailN === 0) return charCut(text, kept, id);
+  const hiddenN = lines.length - headN - tailN;
+  if (hiddenN <= 0) return charCut(text, kept, id);
+  const hidden = lines.slice(headN, lines.length - tailN).join("\n");
+  const marker2 = cutMarker(hiddenN, hidden.length, id);
+  return [...lines.slice(0, headN), marker2, ...lines.slice(lines.length - tailN)].join("\n");
+}
+function cutOmSummary(text, need, id) {
+  const cut = cutOmSummaryRaw(text, need, id);
+  return cut.length < text.length ? cut : text;
+}
+function cutOmSummaryRaw(text, need, id) {
+  if (!(need > 0)) return text;
+  const lines = text.split("\n");
+  const header = lines.indexOf(OM_HEADER);
+  if (header < 0) return cutLines(text, need, id);
+  let end = header + 1;
+  while (end < lines.length && !lines[end].startsWith("## ")) end++;
+  let first = header + 1;
+  if (first < end && lines[first].startsWith("(")) first++;
+  const reflections = [];
+  for (let k = first; k < end; k++) if (REFLECTION_LINE.test(lines[k])) reflections.push(k);
+  if (reflections.length < 2) return cutLines(text, need, id);
+  let dropped = 0;
+  let removed = 0;
+  let enough = false;
+  while (dropped < reflections.length - 1) {
+    removed += lines[reflections[dropped]].length + 1;
+    dropped++;
+    if (removed - omMarker(dropped, id).length - 1 >= need) {
+      enough = true;
+      break;
+    }
+  }
+  const gone = new Set(reflections.slice(0, dropped));
+  const marker2 = omMarker(dropped, id);
+  const out = [];
+  lines.forEach((line, k) => {
+    if (k === first) out.push(marker2);
+    if (!gone.has(k)) out.push(line);
+  });
+  const result = out.join("\n");
+  if (enough) return result;
+  const saved = removed - marker2.length - 1;
+  return cutLines(result, need - saved, id);
+}
+function budgetCut(message, need, store, targetChars, total) {
+  let text;
+  let withText;
+  if (isSummary(message)) {
+    text = message.summary;
+    withText = (t) => ({ ...message, summary: t });
+  } else if (typeof message.content === "string") {
+    text = message.content;
+    withText = (t) => ({ ...message, content: t });
+  } else if (Array.isArray(message.content)) {
+    let best = -1;
+    message.content.forEach((b, k) => {
+      if (b?.type === "text" && typeof b.text === "string" && (best < 0 || b.text.length > message.content[best].text.length)) best = k;
+    });
+    if (best < 0) return message;
+    text = message.content[best].text;
+    withText = (t) => ({ ...message, content: message.content.map((b, k) => k === best ? { ...b, text: t } : b) });
+  } else {
+    return message;
+  }
+  if (typeof text !== "string" || text.length < MIN_TRIM_CHARS) return message;
+  const id = hashId(text);
+  const sticky = store?.form("trim", id);
+  if (sticky) {
+    const candidate = withText(sticky.compressed);
+    if (total - size(message) + size(candidate) <= targetChars) {
+      store.remember("trim", text, sticky.compressed);
+      return candidate;
+    }
+  }
+  const cut = isSummary(message) ? cutOmSummary(text, need, id) : cutLines(text, need, id);
+  if (cut.length >= text.length) return message;
+  store?.remember("trim", text, cut);
+  return withText(cut);
+}
+function guardMessages(messages, targetChars = DEFAULT_TARGET_CHARS, store, pinned = () => false) {
+  if (!Number.isFinite(targetChars) || targetChars <= 0) return messages;
+  let total = size(messages);
+  if (total <= targetChars) return messages;
+  const out = messages.slice();
+  const limit = Math.max(0, out.length - PROTECTED_TAIL);
+  for (const pass of PASSES) {
+    for (let i = 0; i < limit && total > targetChars; i++) {
+      if (!pass.applies(out[i]) || pinned(out[i], i)) continue;
+      const next = pass.trim(out[i], pass.keep);
+      if (next === out[i]) continue;
+      total += size(next) - size(out[i]);
+      out[i] = next;
+    }
+    if (total <= targetChars) break;
+  }
+  const goal = BAND * targetChars;
+  for (const applies of [isUser, isSummary]) {
+    for (let i = 0; i < limit && total > targetChars; i++) {
+      if (!applies(out[i])) continue;
+      const next = budgetCut(out[i], total - goal, store, targetChars, total);
+      if (next === out[i]) continue;
+      total += size(next) - size(out[i]);
+      out[i] = next;
+    }
+  }
+  return out;
+}
+
+// src/guard/router.ts
+var CODE_LINE = /^\s*(export |async |def |class |function |interface |type |const |let |fn |pub |struct |impl |import |from )/;
+var PATH_LINE = /^[\w.\-\/]+(:\d+)?(:|$)/;
+var LISTING_TOOLS = /* @__PURE__ */ new Set(["grep", "find", "ls", "glob"]);
+var LOG_LINE = /\b(error|fail(ed|ure)?|warn(ing)?|exception|panic)\b|^\s+at |✖|not ok/i;
+var nonEmptyLines = (text) => text.split("\n").filter((line) => line.trim() !== "");
+function isJson(text) {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("[") && !trimmed.startsWith("{")) return false;
+  try {
+    JSON.parse(trimmed);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function looksLikeCode(lines) {
+  const matches = lines.filter((line) => CODE_LINE.test(line)).length;
+  return matches >= 3 && matches >= 0.2 * lines.length;
+}
+function looksLikePaths(lines) {
+  if (lines.length === 0) return false;
+  const matches = lines.filter((line) => PATH_LINE.test(line) && line.includes("/")).length;
+  return matches >= 0.7 * lines.length;
+}
+function hasLogSignal(lines) {
+  if (lines.some((line) => LOG_LINE.test(line))) return true;
+  const counts = /* @__PURE__ */ new Map();
+  for (const line of lines) {
+    const n = (counts.get(line) ?? 0) + 1;
+    if (n >= 3) return true;
+    counts.set(line, n);
+  }
+  return false;
+}
+function route(text, toolName) {
+  if (isJson(text)) return "json";
+  const lines = nonEmptyLines(text);
+  if (toolName === "read") return lines.some((line) => LOG_LINE.test(line)) ? "log" : "code";
+  if (looksLikeCode(lines)) return "code";
+  if (LISTING_TOOLS.has(toolName) || looksLikePaths(lines)) return "listing";
+  if (toolName === "bash" || hasLogSignal(lines)) return "log";
+  return "plain";
+}
+
+// src/guard/guard.ts
+var MIN_COMPRESS_CHARS = 2e3;
+var COLLAPSE_MIN_CHARS = 300;
+var HEAD_TAIL_BUDGET = 1500;
+var BAND2 = 0.7;
+var KEEP_RATIO = 0.8;
+var HARD_LIMIT_CHARS = 19e4;
+var lineCount = (text) => text.split("\n").length;
+function marker(id, kind, lineCountValue) {
+  return `
+[compressed ${kind}: ${lineCountValue} lines \u2192 summary \xB7 full text: recall id=${id}]`;
+}
+function headTail(text) {
+  const head = Math.floor(HEAD_TAIL_BUDGET * 0.7);
+  const tail = HEAD_TAIL_BUDGET - head;
+  return `${text.slice(0, head)}
+[\u2026]
+${text.slice(text.length - tail)}`;
+}
+function compressText(text, toolName, store, compressors = COMPRESSORS) {
+  if (typeof text !== "string" || store.isForm("out", text)) return text;
+  const id = hashId(text);
+  const applied = store.form("out", id);
+  if (applied) return applied.compressed;
+  if (text.length < MIN_COMPRESS_CHARS) return text;
+  const lines = lineCount(text);
+  const fits = (result2) => result2.length < KEEP_RATIO * text.length;
+  const kind = route(text, toolName);
+  let result;
+  if (kind !== "plain") {
+    const body = compressors[kind](text);
+    if (body !== text) result = body + marker(id, kind, lines);
+  }
+  if (result === void 0 || !fits(result)) result = headTail(text) + marker(id, "plain", lines);
+  if (!fits(result)) return text;
+  store.remember("out", text, result);
+  return result;
+}
+function rewriteMessage(message, text) {
+  if (message?.role === "toolResult" && Array.isArray(message.content)) {
+    let changed = false;
+    const content = message.content.map((block) => {
+      if (block?.type !== "text" || typeof block.text !== "string") return block;
+      const next = text(block.text, message.toolName);
+      if (next === block.text) return block;
+      changed = true;
+      return { ...block, text: next };
+    });
+    return changed ? { ...message, content } : message;
+  }
+  if (message?.role === "bashExecution" && typeof message.output === "string") {
+    const output = text(message.output, "bash");
+    return output === message.output ? message : { ...message, output };
+  }
+  return message;
+}
+function pinnedFor(messages, turnStart) {
+  const lastAssistant = lastIndexWhere(messages, (m) => m?.role === "assistant");
+  const retrieveFrom = Math.max(turnStart, 0);
+  return (m, i) => lastAssistant >= 0 && i > lastAssistant && isToolOutput(m) || i >= retrieveFrom && m?.role === "toolResult" && m.toolName === "recall";
+}
+function stickyOne(message, store) {
+  return rewriteMessage(message, (s) => store.form("out", hashId(s))?.compressed ?? s);
+}
+function compressOne(message, store, compressors) {
+  return rewriteMessage(message, (s, toolName) => compressText(s, toolName, store, compressors));
+}
+function collapseText(text, toolName, store) {
+  const stub = `[old ${toolName || "bash"} output: ${lineCount(text)} lines, ${text.length} chars hidden \xB7 recall id=${hashId(text)}]`;
+  store.remember("out", text, stub, true);
+  return stub;
+}
+function collapseOne(message, store) {
+  return rewriteMessage(message, (s, toolName) => s.length > COLLAPSE_MIN_CHARS ? collapseText(s, toolName, store) : s);
+}
+function apply(out, i, base, candidate, total) {
+  if (candidate === base) return total;
+  const delta = requestSize(candidate) - requestSize(out[i]);
+  out[i] = candidate;
+  return total + delta;
+}
+var turnStates = /* @__PURE__ */ new WeakMap();
+function cutHistory(list, target, store, compressors, protect = PROTECTED_TAIL, turnStart = list.length - 1, pinned = () => false) {
+  const limit = Math.max(0, list.length - protect);
+  const out = list.map((m, i) => i < limit && !pinned(m, i) ? stickyOne(m, store) : m);
+  let total = requestSize(out);
+  if (total > target) {
+    const goal = BAND2 * target;
+    for (let i = 0; i < limit && total > goal; i++) {
+      if (pinned(list[i], i)) continue;
+      total = apply(out, i, out[i], compressOne(out[i], store, compressors), total);
+    }
+    for (let i = 0; i < limit && total > goal; i++) {
+      if (pinned(list[i], i)) continue;
+      total = apply(out, i, list[i], collapseOne(list[i], store), total);
+    }
+  }
+  const result = total > target ? guardMessages(out, target, store, pinned) : out;
+  return dropSignedThinking(list, result, turnStart);
+}
+var SIGNING_APIS = /* @__PURE__ */ new Set(["anthropic-messages", "bedrock-converse-stream"]);
+var isSignedBlock = (block, message) => block?.type === "redacted_thinking" || block?.type === "thinking" && SIGNING_APIS.has(message?.api) && Boolean(block.thinkingSignature || block.signature);
+var hasSignedBlock = (m) => m?.role === "assistant" && Array.isArray(m.content) && m.content.some((block) => isSignedBlock(block, m));
+function dropSignedThinking(list, result, turnStart) {
+  const first = result.findIndex((m, i) => m !== list[i]);
+  if (first === -1) return result;
+  return result.map((message, i) => {
+    if (i < first || i > turnStart || !hasSignedBlock(message)) return message;
+    let content = message.content.filter((block) => !isSignedBlock(block, message));
+    if (content.length === 0) content = [{ type: "text", text: REASONING_TRIMMED }];
+    return { ...message, content };
+  });
+}
+function lastIndexWhere(list, predicate) {
+  for (let i = list.length - 1; i >= 0; i--) if (predicate(list[i], i)) return i;
+  return -1;
+}
+var isTurnStart = (messages, t) => messages[t]?.role !== "assistant" && messages[t]?.role !== "toolResult" && (t === 0 || messages[t - 1]?.role !== "toolResult");
+var turnStartIndex = (messages) => lastIndexWhere(messages, (_, i) => isTurnStart(messages, i));
+var fingerprint = (list) => createHash3("sha1").update(JSON.stringify(list)).digest("hex");
+function freeze(raw, out) {
+  return { n: raw.length, key: fingerprint(raw), forms: out.map((m, i) => m !== raw[i] ? m : void 0) };
+}
+var replay = (frozen, messages) => messages.map((m, i) => i < frozen.n ? frozen.forms[i] ?? m : m);
+function emergencyCut(messages, base, turnStart, target, hard, store, compressors, pinned) {
+  const currentSigned = messages.slice(turnStart + 1).some(hasSignedBlock);
+  const from = turnStart >= 0 ? turnStart : messages.length - 1;
+  const out = currentSigned ? base.slice() : cutHistory(messages, target, store, compressors, PROTECTED_TAIL, from, pinned);
+  for (let i = from + 1; i < out.length; i++) if (messages[i]?.role === "assistant") out[i] = messages[i];
+  let total = requestSize(out);
+  if (total <= hard) return out;
+  const newestSigned = Math.max(turnStart, lastIndexWhere(messages, hasSignedBlock));
+  for (const pass of [(m) => compressOne(m, store, compressors), (m) => collapseOne(m, store)]) {
+    for (let i = newestSigned + 1; i < out.length && total > hard; i++) {
+      if (!isToolOutput(messages[i]) || pinned(messages[i], i)) continue;
+      total = apply(out, i, messages[i], pass(messages[i]), total);
+    }
+  }
+  return out;
+}
+function guard(messages, { target, store, compressors = COMPRESSORS, hardLimit = HARD_LIMIT_CHARS } = {}) {
+  if (!(target > 0)) return { messages, mode: "off" };
+  const hard = Math.max(target, hardLimit);
+  const turnStart = turnStartIndex(messages);
+  const pinned = pinnedFor(messages, turnStart);
+  const frozen = turnStates.get(store);
+  let state;
+  let mode;
+  if (frozen && frozen.n <= messages.length && turnStart < frozen.n && fingerprint(messages.slice(0, frozen.n)) === frozen.key) {
+    state = frozen;
+    mode = "reuse";
+  } else if (turnStart >= 0) {
+    const head = messages.slice(0, turnStart + 1);
+    state = freeze(head, cutHistory(head, target, store, compressors, PROTECTED_TAIL, turnStart, pinned));
+    mode = "turn";
+  } else {
+    state = freeze(messages, cutHistory(messages, target, store, compressors, PROTECTED_TAIL, messages.length - 1, pinned));
+    mode = "none";
+  }
+  let out = replay(state, messages);
+  if (requestSize(out) > hard) {
+    state = freeze(messages, emergencyCut(messages, out, turnStart, target, hard, store, compressors, pinned));
+    out = replay(state, messages);
+    mode = requestSize(out) > hard ? "over" : "emergency";
+  }
+  turnStates.set(store, state);
+  return { messages: out.some((m, i) => m !== messages[i]) ? out : messages, mode };
+}
+
+// src/guard/after-edits.ts
+function carriesMarker(message) {
+  return message?.role === "toolResult" && Array.isArray(message.content) && message.content.some((block) => isAmnesiaText(block?.text));
+}
+function dropSignedThinkingAfterMarkers(messages) {
+  const first = messages.findIndex(carriesMarker);
+  if (first === -1) return messages;
+  const turnStart = turnStartIndex(messages);
+  let changed = false;
+  const out = messages.map((message, i) => {
+    if (i <= first || i > turnStart || !hasSignedBlock(message)) return message;
+    let content = message.content.filter((block) => !isSignedBlock(block, message));
+    if (content.length === 0) content = [{ type: "text", text: REASONING_TRIMMED }];
+    changed = true;
+    return { ...message, content };
+  });
+  return changed ? out : messages;
+}
+
+// src/hooks/guard-hook.ts
+var guard2 = guard;
+function logGuard(line) {
+  try {
+    const dir = join3(getAgentDir3(), "pi-amnesia");
+    mkdirSync2(dir, { recursive: true });
+    appendFileSync2(join3(dir, "guard.log"), `${(/* @__PURE__ */ new Date()).toISOString()} pid=${process.pid} cwd=${process.cwd()} ${line}
+`);
+  } catch {
+  }
+}
+function registerGuardHook(pi, runtime, store) {
+  pi.on("context", (event, ctx) => {
+    runtime.ensureConfig(ctx.cwd);
+    const incoming = event.messages;
+    const cleaned = dropSignedThinkingAfterMarkers(incoming);
+    const target = runtime.config.guardTargetChars;
+    if (!(target > 0)) return cleaned === incoming ? void 0 : { messages: cleaned };
+    const { messages, mode } = guard2(cleaned, { target, store });
+    const unchanged = messages === cleaned;
+    if (!unchanged || mode === "over") {
+      const size2 = requestSize(cleaned);
+      logGuard(`${unchanged ? `over ${size2} chars (nothing cuttable)` : `trimmed ${size2} -> ${requestSize(messages)} chars`} retrievals=${store.retrievals} mode=${mode}`);
+    }
+    return messages === incoming ? void 0 : { messages };
+  });
+}
+
 // src/runtime.ts
 function hasUsableAuth(auth) {
   if (typeof auth.apiKey === "string" && auth.apiKey.length > 0) return true;
@@ -3334,7 +4609,7 @@ var Runtime = class {
         );
       }
     }
-    if (!model) return { ok: false, reason: "no model available (session has no model and no observational-memory model configured)" };
+    if (!model) return { ok: false, reason: "no model available (session has no model and no pi-amnesia model configured)" };
     return this.resolveCandidate(ctx, model);
   }
   /**
@@ -3499,6 +4774,154 @@ var Runtime = class {
 import { Type as Type4 } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+
+// src/guard/retrieve.ts
+var RETRIEVE_MAX_CHARS = 2e4;
+var CONTEXT = 3;
+var LINES_RE = /^\s*(-?\d+)\s*(-\s*(\d+)?\s*)?$/;
+function normalizeId(id) {
+  const trimmed = String(id ?? "").trim().toLowerCase();
+  return trimmed.startsWith("id=") ? trimmed.slice(3).trim() : trimmed;
+}
+function escapeRegExp2(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function makeRegExp(grep) {
+  try {
+    return new RegExp(grep, "i");
+  } catch {
+    return new RegExp(escapeRegExp2(grep), "i");
+  }
+}
+function sliceLines(all, lines) {
+  const m = LINES_RE.exec(lines);
+  if (!m) return `recall: lines must look like "120-200", "120" or "120-", got "${lines}"`;
+  const start = Number(m[1]);
+  if (start < 1) return "recall: lines start at 1";
+  const end = m[2] === void 0 ? start : m[3] === void 0 ? all.length : Number(m[3]);
+  if (end < start) return `recall: lines ${lines}: end before start`;
+  const picked = [];
+  for (let n = start; n <= Math.min(end, all.length); n++) picked.push({ n, text: all[n - 1] });
+  return picked;
+}
+function grepLines(picked, pattern) {
+  const hits = [];
+  picked.forEach((line, k) => {
+    if (pattern.test(line.text)) hits.push(k);
+  });
+  if (hits.length === 0) return null;
+  const groups = [];
+  for (const k of hits) {
+    const from = Math.max(0, k - CONTEXT);
+    const to = Math.min(picked.length - 1, k + CONTEXT);
+    const last = groups[groups.length - 1];
+    if (last && from <= last[1] + 1) last[1] = Math.max(last[1], to);
+    else groups.push([from, to]);
+  }
+  const out = [];
+  groups.forEach(([from, to], g) => {
+    if (g > 0) out.push("\u2026");
+    for (let k = from; k <= to; k++) out.push(`L${picked[k].n}: ${picked[k].text}`);
+  });
+  return out;
+}
+function page(text, offset, { lines, grep }) {
+  const end = offset + RETRIEVE_MAX_CHARS;
+  const remaining = text.length - end;
+  const chunk = text.slice(offset, end);
+  if (remaining <= 0) return chunk;
+  const same = `the same id${lines !== void 0 ? `, lines="${lines}"` : ""}${grep !== void 0 ? `, grep="${grep}"` : ""}`;
+  return `${chunk}
+[\u2026 ${remaining} more chars; call recall again with ${same} and offset=${end}]`;
+}
+function retrieve({ id, lines, grep, offset } = {}, store, branchTexts2) {
+  const key = normalizeId(id);
+  let original = store.original(key);
+  if (original === void 0) {
+    for (const t of branchTexts2()) {
+      if (typeof t === "string" && hashId(t) === key) {
+        original = t;
+        break;
+      }
+    }
+  }
+  if (original === void 0) return `recall: id ${key} not found (the session may have changed)`;
+  const result = selectText(original, { lines, grep, offset });
+  if (!result.startsWith("recall: ")) store.retrievals += 1;
+  return result;
+}
+function selectText(original, { lines, grep, offset } = {}) {
+  const start = offset ?? 0;
+  if (!Number.isInteger(start) || start < 0) return `recall: offset must be a whole number, 0 or more, got ${start}`;
+  let text = original;
+  if (lines !== void 0 || grep !== void 0) {
+    const all = original.split("\n");
+    let picked = all.map((t, k) => ({ n: k + 1, text: t }));
+    if (lines !== void 0) {
+      const sliced = sliceLines(all, lines);
+      if (typeof sliced === "string") return sliced;
+      if (sliced.length === 0) return `recall: lines ${lines} are outside 1-${all.length}`;
+      picked = sliced;
+    }
+    if (grep === void 0) {
+      text = picked.map((l) => `L${l.n}: ${l.text}`).join("\n");
+    } else {
+      const hits = grepLines(picked, makeRegExp(grep));
+      if (hits === null) return `recall: no line matches ${grep}`;
+      text = hits.join("\n");
+    }
+  }
+  if (text.length === 0) return "recall: the selected text is empty";
+  if (start >= text.length) return `recall: offset ${start} is at or past the end (${text.length} chars)`;
+  return page(text, start, { lines, grep });
+}
+
+// src/tools/recall-text.ts
+var ENTRY_ID_PATTERN = /^[a-f0-9]{8}$/;
+var GUARD_ID_PATTERN = /^[a-f0-9]{10}$/;
+function* stringsIn(value) {
+  if (typeof value === "string") yield value;
+  else if (Array.isArray(value)) for (const v of value) yield* stringsIn(v);
+  else if (value && typeof value === "object") for (const v of Object.values(value)) yield* stringsIn(v);
+}
+function* blockTexts(content) {
+  if (typeof content === "string") yield content;
+  if (!Array.isArray(content)) return;
+  for (const block of content) {
+    if (typeof block?.text === "string") yield block.text;
+    if (block?.type === "toolCall" && block.arguments !== void 0) yield* stringsIn(block.arguments);
+  }
+}
+function* branchTexts(entries) {
+  for (const entry of entries) {
+    if (entry.type === "compaction" || entry.type === "branch_summary") {
+      if (typeof entry.summary === "string") yield entry.summary;
+      continue;
+    }
+    if (entry.type === "custom_message") {
+      yield* blockTexts(entry.content);
+      continue;
+    }
+    if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
+    const message = entry.message;
+    yield* blockTexts(message.content);
+    if (typeof message.output === "string") yield message.output;
+  }
+}
+function recallText(params, entries, store) {
+  const id = normalizeId(params.id);
+  if (GUARD_ID_PATTERN.test(id)) return retrieve({ ...params, id }, store, () => branchTexts(entries));
+  if (!ENTRY_ID_PATTERN.test(id)) {
+    return `recall: ${id} is not a memory id (12 hex chars), a context id (10) or an entry id (8)`;
+  }
+  const entry = entries.find((candidate) => candidate.id === id);
+  if (!entry) return `recall: no entry ${id} on the current branch`;
+  const original = originalTextOf(entry);
+  if (original === void 0 || original.length === 0) return `recall: entry ${id} has no text to return`;
+  return selectText(original, params);
+}
+
+// src/tools/recall-observation.ts
 var RECALL_OBSERVATION_TOOL_NAME = "recall";
 var MEMORY_ID_PATTERN2 = /^[a-f0-9]{12}$/;
 function pad2(n) {
@@ -3826,62 +5249,71 @@ ${header}`;
   return body ? `
 ${body}` : "";
 }
-var recallObservationTool = defineTool({
-  name: RECALL_OBSERVATION_TOOL_NAME,
-  label: "Recall memory evidence",
-  description: "Recover exact evidence and source context behind a compacted observational-memory observation or reflection id on the current branch. Use when compressed memory is important and original source context is needed before acting.",
-  promptSnippet: "Use recall(<id>) to recover exact source context behind compacted memory observations/reflections when precision matters.",
-  promptGuidelines: [
-    "Use recall before making an important decision that depends on a compacted observation or reflection whose details are unclear.",
-    "Use recall when you need exact wording, rationale, file paths, commands, errors, commits, user constraints, or provenance behind a remembered claim.",
-    "Use recall when a broad reflection is relevant but you need its supporting observations or raw sources to continue safely.",
-    "Use recall when the user asks why you believe something, what supports a memory, or what was decided earlier.",
-    "Do not use recall as semantic search or transcript browsing; you must already have a specific 12-character memory id.",
-    "Do not recall every id preemptively. Recall only when exact source context will materially improve the next action."
-  ],
-  parameters: Type4.Object({
-    id: Type4.String({
-      pattern: "^[a-f0-9]{12}$",
-      description: "12-character lowercase hex observation or reflection id shown in compacted memory, /om:view, or a previous recall result. Must be a specific id; this tool does not search by topic."
-    })
-  }),
-  renderCall(args) {
-    return new Text(formatRecallCallForTui(args.id), 0, 0);
-  },
-  renderResult(result, options) {
-    return new Text(formatRecallRenderedResultForTui(result, options.expanded), 0, 0);
-  },
-  async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-    const memoryId = params.id;
-    if (!MEMORY_ID_PATTERN2.test(memoryId)) {
-      const message = `Memory id must be 12 lowercase hex characters. Received: ${memoryId}`;
-      return textResult(message, emptyDetails("invalid_id", memoryId, message));
+function createRecallTool(store) {
+  return defineTool({
+    name: RECALL_OBSERVATION_TOOL_NAME,
+    label: "Recall memory evidence",
+    description: 'Recover what memory or context trimming hid, by id. A 12-character id (observation or reflection in compacted memory) returns its evidence and sources. An 8-character id from an [amnesia \u2026] marker returns that tool output in full; a 10-character id from a [compressed \u2026], [old \u2026 output \u2026] or [\u2026 hidden \u2026] marker returns the text that was cut. For the 8- and 10-character ids, pass lines ("120-200", "120-") or grep to fetch only the part you need; a long text comes back in pages of about 20000 chars, and a page ending with "offset=N" is continued by calling again with that offset.',
+    promptSnippet: "Use recall(<id>) to recover exact source context behind compacted memory, evicted tool output, or trimmed text when precision matters.",
+    promptGuidelines: [
+      "Use recall before making an important decision that depends on a compacted observation or reflection whose details are unclear.",
+      "Use recall when you need exact wording, rationale, file paths, commands, errors, commits, user constraints, or provenance behind a remembered claim.",
+      "Use recall when a broad reflection is relevant but you need its supporting observations or raw sources to continue safely.",
+      "Use recall when the user asks why you believe something, what supports a memory, or what was decided earlier.",
+      "An [amnesia \u2026] marker already lists what the evicted output showed; recall its id only when you need the exact output, and prefer grep or lines over the whole text.",
+      "If a summary or marker says text is hidden and the user asks about something you don't see, search it with recall (grep) before answering that you don't know.",
+      "Do not use recall as semantic search or transcript browsing; you must already have a specific id from memory or a marker."
+    ],
+    parameters: Type4.Object({
+      id: Type4.String({
+        description: "An id shown in compacted memory, /amnesia:view, an [amnesia \u2026] marker, a trimming marker, or a previous recall result. Must be a specific id; this tool does not search by topic."
+      }),
+      lines: Type4.Optional(Type4.String({ description: 'Line range of an evicted or trimmed text, e.g. "120-200" or "120-". Not used for memory ids.' })),
+      grep: Type4.Optional(Type4.String({ description: "Regex (case-insensitive) to keep matching lines of an evicted or trimmed text, with context. Not used for memory ids." })),
+      offset: Type4.Optional(Type4.Number({ description: "Character offset of the next page, from a previous result's trailer." }))
+    }),
+    renderCall(args) {
+      return new Text(formatRecallCallForTui(args.id), 0, 0);
+    },
+    renderResult(result, options) {
+      return new Text(formatRecallRenderedResultForTui(result, options.expanded), 0, 0);
+    },
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const memoryId = normalizeId(params.id);
+      const branchEntries = ctx.sessionManager.getBranch();
+      if (!MEMORY_ID_PATTERN2.test(memoryId)) {
+        const text = recallText({ ...params, id: memoryId }, branchEntries, store);
+        return { content: [{ type: "text", text }], details: void 0 };
+      }
+      const result = recallMemorySources(branchEntries, memoryId);
+      if (result.status === "not_found") {
+        const message = `No observation or reflection with id ${memoryId} was found on the current branch.`;
+        return textResult(message, emptyDetails("not_found", memoryId, message));
+      }
+      return renderFoundResult(result);
     }
-    const branchEntries = ctx.sessionManager.getBranch();
-    const result = recallMemorySources(branchEntries, memoryId);
-    if (result.status === "not_found") {
-      const message = `No observation or reflection with id ${memoryId} was found on the current branch.`;
-      return textResult(message, emptyDetails("not_found", memoryId, message));
-    }
-    return renderFoundResult(result);
-  }
-});
-function registerRecallTool(pi) {
-  pi.registerTool(recallObservationTool);
+  });
+}
+var recallObservationTool = createRecallTool(new Store());
+function registerRecallTool(pi, store) {
+  pi.registerTool(store ? createRecallTool(store) : recallObservationTool);
 }
 
 // src/index.ts
-function observationalMemory(pi) {
+function piAmnesia(pi) {
   const runtime = new Runtime();
+  const guardStore = new Store();
   registerConsolidationTrigger(pi, runtime, {
     afterIdleConsolidation: (ctx) => maybeTriggerCompaction(runtime, ctx)
   });
   registerCompactionTrigger(pi, runtime);
   registerCompactionHook(pi, runtime);
+  registerEvictionHook(pi, runtime);
+  registerGuardHook(pi, runtime, guardStore);
   registerStatusCommand(pi, runtime);
   registerViewCommand(pi, runtime);
-  registerRecallTool(pi);
+  registerRecallTool(pi, guardStore);
 }
 export {
-  observationalMemory as default
+  piAmnesia as default
 };

@@ -49,10 +49,55 @@ describe("V3 config", () => {
 			consolidateWhenIdle: false,
 			showWorkerNotifications: true,
 			passive: false,
+			evict: true,
+			evictAboveTokens: 60000,
+			evictTargetTokens: 45000,
+			evictMinTokens: 500,
+			evictProtectTurns: 2,
+			guardTargetChars: 0,
 			debugLog: false,
 			piAutoCompactionEnabled: true,
 		});
 		expect(loadConfig(cwd, {})).toEqual(DEFAULTS);
+	});
+
+	it("reads the pi-amnesia key and prefers it over the legacy observational-memory key", () => {
+		writeJson(join(agentDir, "settings.json"), {
+			"observational-memory": { observeAfterTokens: 11 },
+			"pi-amnesia": { observeAfterTokens: 22, evictAboveTokens: 90000, evictTargetTokens: 70000, evictProtectTurns: 0, guardTargetChars: 150000, evict: false },
+		});
+		const config = loadConfig(cwd, {});
+		expect(config.observeAfterTokens).toBe(22);
+		expect(config.evict).toBe(false);
+		expect(config.evictAboveTokens).toBe(90000);
+		expect(config.evictTargetTokens).toBe(70000);
+		expect(config.evictProtectTurns).toBe(0);
+		expect(config.guardTargetChars).toBe(150000);
+	});
+
+	it("falls back to the legacy observational-memory key when pi-amnesia is absent", () => {
+		writeJson(join(agentDir, "settings.json"), { "observational-memory": { observeAfterTokens: 11 } });
+		expect(loadConfig(cwd, {}).observeAfterTokens).toBe(11);
+	});
+
+	it("resets an inverted eviction watermark pair to the defaults", () => {
+		writeJson(join(agentDir, "settings.json"), { "pi-amnesia": { evictAboveTokens: 30000, evictTargetTokens: 40000 } });
+		const config = loadConfig(cwd, {});
+		expect(config.evictAboveTokens).toBe(DEFAULTS.evictAboveTokens);
+		expect(config.evictTargetTokens).toBe(DEFAULTS.evictTargetTokens);
+	});
+
+	it("lets PI_REQUEST_GUARD_TARGET_CHARS override guardTargetChars, including 0", () => {
+		writeJson(join(agentDir, "settings.json"), { "pi-amnesia": { guardTargetChars: 150000 } });
+		expect(loadConfig(cwd, { PI_REQUEST_GUARD_TARGET_CHARS: "120000" }).guardTargetChars).toBe(120000);
+		expect(loadConfig(cwd, { PI_REQUEST_GUARD_TARGET_CHARS: "0" }).guardTargetChars).toBe(0);
+		expect(loadConfig(cwd, { PI_REQUEST_GUARD_TARGET_CHARS: "junk" }).guardTargetChars).toBe(150000);
+	});
+
+	it("reads PI_AMNESIA_PASSIVE and still honours the legacy passive env var", () => {
+		expect(loadConfig(cwd, { PI_AMNESIA_PASSIVE: "1" }).passive).toBe(true);
+		expect(loadConfig(cwd, { PI_OBSERVATIONAL_MEMORY_PASSIVE: "1" }).passive).toBe(true);
+		expect(loadConfig(cwd, { PI_AMNESIA_PASSIVE: "0", PI_OBSERVATIONAL_MEMORY_PASSIVE: "1" }).passive).toBe(false);
 	});
 
 	it("merges global, project, and env V3 settings in order", () => {
