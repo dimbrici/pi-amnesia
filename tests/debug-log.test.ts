@@ -51,7 +51,7 @@ describe("debug logging", () => {
 			debugLog("dropper.result", { reason: "no_tool_call" });
 		});
 
-		const logPath = join(agentDir, "observational-memory", "debug", "session-123.ndjson");
+		const logPath = join(agentDir, "pi-amnesia", "debug", "session-123.ndjson");
 		expect(existsSync(logPath)).toBe(true);
 		expect(existsSync(join(agentDir, DEBUG_LOG_RELATIVE_PATH))).toBe(false);
 		expect(readJsonLines(logPath)).toMatchObject([
@@ -70,7 +70,7 @@ describe("debug logging", () => {
 		withDebugLogContext({ enabled: true, sessionId: "session-abc", runId: "run-1" }, () => debugLog("one"));
 		withDebugLogContext({ enabled: true, sessionId: "session-abc", runId: "run-2" }, () => debugLog("two"));
 
-		const logPath = join(agentDir, "observational-memory", "debug", "session-abc.ndjson");
+		const logPath = join(agentDir, "pi-amnesia", "debug", "session-abc.ndjson");
 		expect(readJsonLines(logPath).map((row) => row.runId)).toEqual(["run-1", "run-2"]);
 	});
 
@@ -78,8 +78,8 @@ describe("debug logging", () => {
 		withDebugLogContext({ enabled: true, sessionId: "session-a" }, () => debugLog("event"));
 		withDebugLogContext({ enabled: true, sessionId: "session-b" }, () => debugLog("event"));
 
-		expect(existsSync(join(agentDir, "observational-memory", "debug", "session-a.ndjson"))).toBe(true);
-		expect(existsSync(join(agentDir, "observational-memory", "debug", "session-b.ndjson"))).toBe(true);
+		expect(existsSync(join(agentDir, "pi-amnesia", "debug", "session-a.ndjson"))).toBe(true);
+		expect(existsSync(join(agentDir, "pi-amnesia", "debug", "session-b.ndjson"))).toBe(true);
 	});
 
 	it("falls back to the legacy global debug file without a usable session id", () => {
@@ -95,13 +95,13 @@ describe("debug logging", () => {
 
 	it("sanitizes session ids before using them as filenames", () => {
 		expect(safeDebugLogSessionId(" session/../id:value ")).toBe("session_.._id_value");
-		expect(debugLogRelativePath({ sessionId: " session/../id:value " })).toBe(join("observational-memory", "debug", "session_.._id_value.ndjson"));
+		expect(debugLogRelativePath({ sessionId: " session/../id:value " })).toBe(join("pi-amnesia", "debug", "session_.._id_value.ndjson"));
 		expect(debugLogRelativePath({ sessionId: "---" })).toBe(DEBUG_LOG_RELATIVE_PATH);
 	});
 
 	it("does not write logs when disabled", () => {
 		withDebugLogContext({ enabled: false, sessionId: "session-123" }, () => debugLog("dropper.result"));
 
-		expect(existsSync(join(agentDir, "observational-memory"))).toBe(false);
+		expect(existsSync(join(agentDir, "pi-amnesia"))).toBe(false);
 	});
 });

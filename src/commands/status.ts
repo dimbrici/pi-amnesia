@@ -37,7 +37,7 @@ function appendSuffixes(line: string, suffixes: (string | undefined)[]): string 
 }
 
 export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void {
-	pi.registerCommand("om:status", {
+	pi.registerCommand("amnesia:status", {
 		description: "Show observational memory status",
 		handler: async (_args, ctx) => {
 			runtime.ensureConfig(ctx.cwd);

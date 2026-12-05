@@ -196,7 +196,7 @@ export class Runtime {
 				);
 			}
 		}
-		if (!model) return { ok: false, reason: "no model available (session has no model and no observational-memory model configured)" };
+		if (!model) return { ok: false, reason: "no model available (session has no model and no pi-amnesia model configured)" };
 		return this.resolveCandidate(ctx, model);
 	}
 

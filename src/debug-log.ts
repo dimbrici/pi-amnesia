@@ -4,8 +4,8 @@ import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 export const DEBUG_LOG_MAX_BYTES = 10 * 1024 * 1024;
-export const DEBUG_LOG_RELATIVE_PATH = join("observational-memory", "debug.ndjson");
-export const DEBUG_LOG_SESSION_DIR_RELATIVE_PATH = join("observational-memory", "debug");
+export const DEBUG_LOG_RELATIVE_PATH = join("pi-amnesia", "debug.ndjson");
+export const DEBUG_LOG_SESSION_DIR_RELATIVE_PATH = join("pi-amnesia", "debug");
 
 export interface DebugLogContext {
 	enabled: boolean;

@@ -42,7 +42,7 @@ describe("Runtime V3 behavior", () => {
 		const runtime = new Runtime();
 		await expect(runtime.resolveModel({ model: undefined, modelRegistry: modelRegistry(), hasUI: false })).resolves.toEqual({
 			ok: false,
-			reason: "no model available (session has no model and no observational-memory model configured)",
+			reason: "no model available (session has no model and no pi-amnesia model configured)",
 		});
 
 		const registry = modelRegistry({ auth: { ok: false } });

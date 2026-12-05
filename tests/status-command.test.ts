@@ -20,7 +20,7 @@ function setup(args: { entries: TestEntry[]; runtime?: Partial<any>; model?: unk
 	let handler: ((args: unknown, ctx: any) => Promise<void>) | undefined;
 	const pi = {
 		registerCommand: vi.fn((name: string, command: { handler: typeof handler }) => {
-			expect(name).toBe("om:status");
+			expect(name).toBe("amnesia:status");
 			handler = command.handler;
 		}),
 	};
@@ -60,7 +60,7 @@ function setup(args: { entries: TestEntry[]; runtime?: Partial<any>; model?: unk
 	return { run, notify };
 }
 
-describe("V3 /om:status", () => {
+describe("V3 /amnesia:status", () => {
 	it("renders concise no-memory status without V2 committed/pending language", async () => {
 		const output = await setup({ entries: [] }).run();
 

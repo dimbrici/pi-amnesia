@@ -23,7 +23,7 @@ export type RenderSummaryOptions = {
 	 * guaranteed at least half of it (newest first); reflections take the rest
 	 * (newest first), and whatever either side leaves unused goes to the other.
 	 * Omitted records stay in the session ledger and remain visible through
-	 * `/om:view full`.
+	 * `/amnesia:view full`.
 	 */
 	maxTokens?: number;
 };
@@ -96,7 +96,7 @@ export function renderSummaryWithBudget(
 		const omitted: string[] = [];
 		if (omittedReflections > 0) omitted.push(`${omittedReflections} older reflection${omittedReflections === 1 ? "" : "s"}`);
 		if (omittedObservations > 0) omitted.push(`${omittedObservations} older observation${omittedObservations === 1 ? "" : "s"}`);
-		parts.push(`(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /om:view full.)`);
+		parts.push(`(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`);
 	}
 	return {
 		text: parts.join("\n\n"),

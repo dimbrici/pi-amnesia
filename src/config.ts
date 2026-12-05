@@ -272,8 +272,11 @@ export function resolveObserverChunkMaxTokens(config: Config, contextWindow: num
 	return OBSERVER_CHUNK_FALLBACK_MAX_TOKENS;
 }
 
-const SETTINGS_KEY = "observational-memory";
-const PASSIVE_ENV = "PI_OBSERVATIONAL_MEMORY_PASSIVE";
+/** Settings namespace. The upstream observational-memory key is read when this one is absent. */
+const SETTINGS_KEY = "pi-amnesia";
+const LEGACY_SETTINGS_KEY = "observational-memory";
+const PASSIVE_ENV = "PI_AMNESIA_PASSIVE";
+const LEGACY_PASSIVE_ENV = "PI_OBSERVATIONAL_MEMORY_PASSIVE";
 
 function positiveIntegerOrUndefined(value: unknown): number | undefined {
 	return Number.isInteger(value) && typeof value === "number" && value > 0 ? value : undefined;
@@ -362,7 +365,7 @@ function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config
 }
 
 export function readEnvConfig(env: NodeJS.ProcessEnv = process.env): Partial<Config> {
-	const rawPassive = env[PASSIVE_ENV];
+	const rawPassive = env[PASSIVE_ENV] ?? env[LEGACY_PASSIVE_ENV];
 	if (rawPassive === undefined) return {};
 	const passive = rawPassive.trim().toLowerCase();
 	if (["1", "true", "yes", "on"].includes(passive)) return { passive: true };
@@ -386,7 +389,7 @@ function readNamespacedConfig(path: string): Partial<Config> {
 	if (!existsSync(path)) return {};
 	try {
 		const raw = JSON.parse(readFileSync(path, "utf-8")) as Record<string, unknown>;
-		const nested = raw[SETTINGS_KEY];
+		const nested = raw[SETTINGS_KEY] ?? raw[LEGACY_SETTINGS_KEY];
 		return isRecord(nested) ? normalizeSettingsConfig(nested) : {};
 	} catch {
 		return {};

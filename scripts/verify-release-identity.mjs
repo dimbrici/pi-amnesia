@@ -32,7 +32,7 @@ const lockfile = JSON.parse(readFileSync("package-lock.json", "utf8"));
 const lockRoot = lockfile.packages?.[""];
 const repository = typeof packageJson.repository === "string" ? packageJson.repository : packageJson.repository?.url;
 const expectedRepositoryUrl = `git+https://github.com/${expectedRepository}.git`;
-if (packageJson.name !== "pi-observational-memory") fail(`Unexpected package name: ${packageJson.name}.`);
+if (packageJson.name !== "pi-amnesia") fail(`Unexpected package name: ${packageJson.name}.`);
 if (packageJson.version !== tag) fail(`package.json version ${packageJson.version} does not match tag ${tag}.`);
 if (lockRoot?.name !== packageJson.name || lockRoot?.version !== tag) {
   fail("package-lock.json root name or version does not match package.json.");

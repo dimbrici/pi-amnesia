@@ -1,23 +1,24 @@
 {
-  "name": "pi-observational-memory",
-  "version": "3.1.4",
-  "description": "Observational memory extension for pi — cache-friendly tiered compaction with observations and reflections.",
+  "name": "pi-amnesia",
+  "version": "0.1.0",
+  "description": "MemGPT-style memory for pi: observational memory plus reversible eviction of observed context, with one recall tool.",
   "type": "module",
   "license": "MIT",
-  "author": "elpapi42",
+  "author": "dimbrici (fork of pi-observational-memory by elpapi42)",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/elpapi42/pi-observational-memory.git"
+    "url": "git+https://github.com/dimbrici/pi-amnesia.git"
   },
-  "homepage": "https://github.com/elpapi42/pi-observational-memory#readme",
+  "homepage": "https://github.com/dimbrici/pi-amnesia#readme",
   "keywords": [
     "pi",
     "pi-agent",
     "pi-package",
     "extension",
-    "observational-memory",
     "memory",
-    "compaction"
+    "compaction",
+    "memgpt",
+    "context-edit"
   ],
   "pi": {
     "extensions": [
