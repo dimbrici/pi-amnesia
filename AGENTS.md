@@ -36,6 +36,18 @@ must be byte-for-byte unchanged (covered by `tests/runtime.test.ts` and `tests/c
 branch that moved and changed `src/` also needs a merge + rebuild). Keep the output's `.ts`
 extension and the host packages external — `scripts/build.js` explains why.
 
+## Eviction (pi-amnesia)
+
+`src/evict/plan.ts` is pure: it reads the branch and returns `context_edit` drafts; `src/hooks/eviction-hook.ts`
+appends them at `agent_before_settle` only (between runs, so signed thinking of a running turn never depends on
+changed bytes). Invariants, each pinned by `tests/eviction*.test.ts`: evict only `toolResult` entries (an assistant
+replacement drops its tool calls; pi's `context_edit` does not target user bash entries), only behind the
+observation coverage marker, only entries no edit targets yet, never the newest `evictProtectTurns` user turns.
+Markers start with `AMNESIA_PREFIX`; `src/guard/after-edits.ts` keys off it to strip stale signed thinking, so do
+not change the prefix without a migration. With `evict` on, the compaction trigger counts tokens after edits
+(`observedContextTokensSinceLastCompaction`). `recall` dispatches by id length: 12 memory, 10 guard, 8 entry.
+`tests/eviction-pi-session.test.ts` drives pi's real `SessionManager`: keep it when touching the draft shape.
+
 ## Maintaining this file
 
 Keep this file for knowledge useful to almost every future agent session in this project.

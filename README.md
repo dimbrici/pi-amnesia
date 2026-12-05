@@ -1,0 +1,98 @@
+# pi-amnesia
+
+MemGPT-style memory for [pi](https://pi.dev): the agent forgets old tool output on purpose, keeps what it learned from it, and can get any of it back by id.
+
+pi-amnesia is a fork of [pi-observational-memory](https://github.com/elpapi42/pi-observational-memory) (observer, reflector, dropper, compaction rendering) with the request guard from [yet-another-harness](https://github.com/dimbrici/yet-another-harness) folded in, plus one new piece: **eviction**.
+
+## How it works
+
+| MemGPT tier | pi-amnesia |
+|---|---|
+| Working context | Recent turns, plus eviction markers that quote what each evicted output showed |
+| Eviction | Between agent runs, observed tool output is replaced in context by an `[amnesia …]` marker (a pi `context_edit` entry). The session file is never changed. |
+| Recall storage | The session file. `recall <entry id>` returns the original output, with `lines`, `grep` and `offset` to read it in parts. |
+| Consolidation | Observations, reflections and drops, unchanged from pi-observational-memory |
+| Backstop | Compaction, counted on what is still in context, so eviction keeps sessions under it |
+| Safety net | The request guard (off by default) for providers with a hard body size limit |
+
+An evicted tool result looks like this to the model:
+
+```text
+[amnesia read output evicted: 412 lines, 18233 chars · recall id=3f9a1c2e]
+What it showed:
+- [a1b2c3d4e5f6] src/parser.ts exports parse(); it throws on empty input
+Also covered by: 0c9d8e7f6a5b
+```
+
+### Eviction rules
+
+- **Only observed output.** An entry is evictable only behind the observer's coverage marker, so whatever it showed already lives in an observation.
+- **Only tool results.** Replacing an assistant entry would drop its tool calls and orphan their results. User messages are never evicted.
+- **Only between runs.** Edits are appended at `agent_before_settle`, so no signed thinking of a running turn depends on the bytes they change. Signed thinking in finished turns after the first marker is stripped from requests, deterministically.
+- **Watermarks.** Nothing happens until in-context source passes `evictAboveTokens`; then the oldest large outputs go, in one batch, down to `evictTargetTokens`. The prompt prefix changes in rare jumps, so the cache holds.
+- **Never revisited.** An entry that already has an edit is left alone, and the newest `evictProtectTurns` user turns are never touched.
+
+## One recall tool
+
+`recall` takes any id the model sees:
+
+| Id | Where it comes from | Returns |
+|---|---|---|
+| 12 hex chars | compacted memory, `/amnesia:view` | the observation or reflection with its evidence |
+| 8 hex chars | an `[amnesia …]` marker | the original tool output (`lines`, `grep`, `offset`) |
+| 10 hex chars | a request-guard marker | the text the guard cut (`lines`, `grep`, `offset`) |
+
+## Install
+
+```bash
+pi install git:github.com/dimbrici/pi-amnesia
+```
+
+Remove `pi-observational-memory` first: both register a `recall` tool and compaction hooks. Sessions started with pi-observational-memory keep their memory, since the `om.*` entries are unchanged.
+
+Requires pi 0.87 or newer (`context_edit` entries and the `agent_before_settle` boundary).
+
+## Settings
+
+In `~/.pi/agent/settings.json` or `.pi/settings.json`, under `"pi-amnesia"`. The old `"observational-memory"` key is read when `"pi-amnesia"` is absent.
+
+```json
+{
+  "pi-amnesia": {
+    "evict": true,
+    "evictAboveTokens": 60000,
+    "evictTargetTokens": 45000,
+    "evictMinTokens": 500,
+    "evictProtectTurns": 2,
+    "guardTargetChars": 0
+  }
+}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `evict` | `true` | Turn eviction on or off |
+| `evictAboveTokens` | 60000 | High watermark (estimated in-context source tokens) |
+| `evictTargetTokens` | 45000 | Low watermark; must be below the high one |
+| `evictMinTokens` | 500 | Tool results smaller than this stay |
+| `evictProtectTurns` | 2 | Newest user turns never evicted |
+| `guardTargetChars` | 0 (off) | Request guard target in serialized characters. `PI_REQUEST_GUARD_TARGET_CHARS` overrides it. Use 150000 for api.commandcode.ai. |
+
+Every observational-memory setting (`observeAfterTokens`, `reflectAfterTokens`, `compactAfterTokens`, pools, models, …) works as documented in [docs/observational-memory.md](docs/observational-memory.md). `PI_AMNESIA_PASSIVE` replaces `PI_OBSERVATIONAL_MEMORY_PASSIVE` (both are read).
+
+Commands: `/amnesia:view [full]`, `/amnesia:status`.
+
+## Development
+
+```bash
+npm install
+npm test          # vitest
+npm run typecheck
+npm run build     # rebuild dist/index.ts, which pi loads; CI fails when it is stale
+```
+
+The guard under `src/guard/` is ported as-is from yet-another-harness and is not typed yet (`// @ts-nocheck`); its behaviour is pinned by `tests/guard-*.test.ts`.
+
+## License
+
+MIT. Observational memory © elpapi42; see [LICENSE](LICENSE).
