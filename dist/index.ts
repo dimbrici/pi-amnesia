@@ -2049,7 +2049,9 @@ var CUT_POINT_ROLES = /* @__PURE__ */ new Set(["user", "assistant", "bashExecuti
 function isCutPointEntry(entry) {
   if (entry.type === "compaction") return false;
   try {
-    return sessionEntryToContextMessages(entry).some((message) => CUT_POINT_ROLES.has(message.role));
+    return sessionEntryToContextMessages(entry).some(
+      (message) => CUT_POINT_ROLES.has(message.role)
+    );
   } catch {
     return false;
   }
@@ -2064,7 +2066,13 @@ function resolveCompactionCut(entries, firstKeptEntryId, options) {
   const cutIndex = entryIndexForId(entries, firstKeptEntryId);
   if (cutIndex === -1) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
   const gap = unobservedSourceSpanBefore(entries, cutIndex);
-  if (!gap) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
+  if (!gap) {
+    if (latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) > cutIndex) {
+      const coverageMarkerId2 = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+      if (coverageMarkerId2) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: coverageMarkerId2 } };
+    }
+    return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
+  }
   if (options.reason === "overflow") return { kind: "delegate", reason: "overflow recovery", gap };
   const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
   if (!coverageMarkerId) return { kind: "delegate", reason: "no observation coverage", gap };
@@ -2129,7 +2137,11 @@ async function handleCompaction(pi, event, ctx, runtime) {
       maxChunks: runtime.config.compactionCatchUpMaxChunks,
       signal: event.signal
     });
-    debugLog("compaction.catch_up", { ...catchUp, gapEntries: resolution.gap.entryCount, gapTokens: resolution.gap.tokens });
+    debugLog("compaction.catch_up", {
+      ...catchUp,
+      gapEntries: resolution.gap.entryCount,
+      gapTokens: resolution.gap.tokens
+    });
     if (catchUp.chunksRecorded > 0) {
       entries = ctx.sessionManager?.getBranch?.() ?? entries;
       resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
@@ -2138,12 +2150,12 @@ async function handleCompaction(pi, event, ctx, runtime) {
   let projection;
   let summary = "";
   if (resolution.kind === "cut") {
-    projection = buildCompactionProjection(
-      entries,
-      resolution.cut.foldThroughEntryId,
-      { observationsPoolMaxTokens: observationsPoolMaxTokens(runtime) }
-    );
-    const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, { maxTokens: summaryMaxTokens });
+    projection = buildCompactionProjection(entries, resolution.cut.foldThroughEntryId, {
+      observationsPoolMaxTokens: observationsPoolMaxTokens(runtime)
+    });
+    const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, {
+      maxTokens: summaryMaxTokens
+    });
     summary = rendered.text;
     const hadRecords = projection.reflections.length + projection.observations.length > 0;
     if (hadRecords && rendered.reflections.length + rendered.observations.length === 0) {

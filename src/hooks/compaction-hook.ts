@@ -1,29 +1,29 @@
 import {
-	sessionEntryToContextMessages,
 	type ExtensionAPI,
 	type ExtensionContext,
 	type SessionBeforeCompactEvent,
 	type SessionEntry,
+	sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
 
 import { resolveCompactionMaxRetainedTokens, resolveCompactionSummaryMaxTokens } from "../config.js";
-import { estimateStringTokens } from "../tokens.js";
-import { debugLog, withDebugLogContext, type DebugLogContext } from "../debug-log.js";
+import { type DebugLogContext, debugLog, withDebugLogContext } from "../debug-log.js";
 import type { Runtime } from "../runtime.js";
-import { catchUpObserver } from "./compaction-catch-up.js";
 import {
-	OM_OBSERVATIONS_RECORDED,
 	buildCompactionProjection,
 	compactionRangeStartIndex,
+	type Entry,
 	entryIndexForId,
 	latestCoverageIndex,
 	latestCoverageMarkerId,
+	OM_OBSERVATIONS_RECORDED,
 	rawTokensAfterIndex,
 	renderSummaryWithBudget,
-	unobservedSourceSpanBefore,
-	type Entry,
 	type UnobservedSourceSpan,
+	unobservedSourceSpanBefore,
 } from "../session-ledger/index.js";
+import { estimateStringTokens } from "../tokens.js";
+import { catchUpObserver } from "./compaction-catch-up.js";
 
 const DEFAULT_OBSERVATIONS_POOL_MAX_TOKENS = 20_000;
 
@@ -44,7 +44,9 @@ const CUT_POINT_ROLES = new Set(["user", "assistant", "bashExecution", "custom",
 function isCutPointEntry(entry: Entry): boolean {
 	if (entry.type === "compaction") return false;
 	try {
-		return sessionEntryToContextMessages(entry as unknown as SessionEntry).some((message) => CUT_POINT_ROLES.has(message.role));
+		return sessionEntryToContextMessages(entry as unknown as SessionEntry).some((message) =>
+			CUT_POINT_ROLES.has(message.role),
+		);
 	} catch {
 		return false;
 	}
@@ -93,7 +95,18 @@ export function resolveCompactionCut(
 	if (cutIndex === -1) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
 
 	const gap = unobservedSourceSpanBefore(entries, cutIndex);
-	if (!gap) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
+	if (!gap) {
+		// The observer may have passed Pi's cut: a chunk that straddles it also
+		// describes source Pi is about to discard. Folding only through the cut
+		// would leave that chunk out, so fold through the coverage frontier (a
+		// kept source that an observation also describes is redundant, never
+		// lost). `foldThroughEntryId` is what a later compaction replays.
+		if (latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) > cutIndex) {
+			const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+			if (coverageMarkerId) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: coverageMarkerId } };
+		}
+		return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
+	}
 
 	// Overflow recovery must free context now; retaining more than Pi asked
 	// for risks overflowing again on the retried turn.
@@ -141,7 +154,9 @@ function debugContext(runtime: Runtime, ctx: ExtensionContext): DebugLogContext 
 	let sessionId: string | undefined;
 	let sessionFile: string | undefined;
 	try {
-		const manager = ctx.sessionManager as { getSessionId?: () => string; getSessionFile?: () => string | undefined } | undefined;
+		const manager = ctx.sessionManager as
+			| { getSessionId?: () => string; getSessionFile?: () => string | undefined }
+			| undefined;
 		sessionId = manager?.getSessionId?.();
 		sessionFile = manager?.getSessionFile?.();
 	} catch {
@@ -156,7 +171,12 @@ function debugContext(runtime: Runtime, ctx: ExtensionContext): DebugLogContext 
 	};
 }
 
-async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEvent, ctx: ExtensionContext, runtime: Runtime) {
+async function handleCompaction(
+	pi: ExtensionAPI,
+	event: SessionBeforeCompactEvent,
+	ctx: ExtensionContext,
+	runtime: Runtime,
+) {
 	const { preparation, branchEntries } = event;
 	const { firstKeptEntryId, tokensBefore } = preparation;
 	let entries = branchEntries as Entry[];
@@ -171,10 +191,10 @@ async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEve
 	// gap now: Pi waits for this hook, so the memory model has the server to
 	// itself, and observations are durable where a native summary is not.
 	if (
-		resolution.gap
-		&& runtime.config.compactionCatchUpMaxChunks > 0
-		&& !runtime.consolidationInFlight
-		&& latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED) !== undefined
+		resolution.gap &&
+		runtime.config.compactionCatchUpMaxChunks > 0 &&
+		!runtime.consolidationInFlight &&
+		latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED) !== undefined
 	) {
 		const catchUp = await catchUpObserver({
 			pi,
@@ -185,7 +205,11 @@ async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEve
 			maxChunks: runtime.config.compactionCatchUpMaxChunks,
 			signal: event.signal,
 		});
-		debugLog("compaction.catch_up", { ...catchUp, gapEntries: resolution.gap.entryCount, gapTokens: resolution.gap.tokens });
+		debugLog("compaction.catch_up", {
+			...catchUp,
+			gapEntries: resolution.gap.entryCount,
+			gapTokens: resolution.gap.tokens,
+		});
 		if (catchUp.chunksRecorded > 0) {
 			entries = (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? entries;
 			resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
@@ -195,12 +219,12 @@ async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEve
 	let projection: ReturnType<typeof buildCompactionProjection> | undefined;
 	let summary = "";
 	if (resolution.kind === "cut") {
-		projection = buildCompactionProjection(
-			entries,
-			resolution.cut.foldThroughEntryId,
-			{ observationsPoolMaxTokens: observationsPoolMaxTokens(runtime) },
-		);
-		const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, { maxTokens: summaryMaxTokens });
+		projection = buildCompactionProjection(entries, resolution.cut.foldThroughEntryId, {
+			observationsPoolMaxTokens: observationsPoolMaxTokens(runtime),
+		});
+		const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, {
+			maxTokens: summaryMaxTokens,
+		});
 		summary = rendered.text;
 		// A summary that kept no record would replace older context with only
 		// instructions and an omission notice. Decline instead, so Pi's native
@@ -245,12 +269,12 @@ async function handleCompaction(pi: ExtensionAPI, event: SessionBeforeCompactEve
 			outcome: resolution.kind,
 			...(resolution.kind === "cut"
 				? {
-					firstKeptEntryId: resolution.cut.firstKeptEntryId,
-					foldThroughEntryId: resolution.cut.foldThroughEntryId,
-					retainedTokens: resolution.retainedTokens,
-					summaryTokens: estimateStringTokens(summary),
-					maxRetainedTokens,
-				}
+						firstKeptEntryId: resolution.cut.firstKeptEntryId,
+						foldThroughEntryId: resolution.cut.foldThroughEntryId,
+						retainedTokens: resolution.retainedTokens,
+						summaryTokens: estimateStringTokens(summary),
+						maxRetainedTokens,
+					}
 				: { reason: resolution.reason }),
 		});
 	}
