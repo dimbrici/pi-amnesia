@@ -6,14 +6,14 @@ pi-amnesia is a fork of [pi-observational-memory](https://github.com/elpapi42/pi
 
 ## How it works
 
-| MemGPT tier | pi-amnesia |
-|---|---|
-| Working context | Recent turns, plus eviction markers that quote what each evicted output showed |
-| Eviction | Between agent runs, observed tool output is replaced in context by an `[amnesia …]` marker (a pi `context_edit` entry). The session file is never changed. |
-| Recall storage | The session file. `recall <entry id>` returns the original output, with `lines`, `grep` and `offset` to read it in parts. |
-| Consolidation | Observations, reflections and drops, unchanged from pi-observational-memory |
-| Backstop | Compaction, counted on what is still in context, so eviction keeps sessions under it |
-| Safety net | The request guard (off by default) for providers with a hard body size limit |
+| MemGPT tier     | pi-amnesia                                                                                                                                                 |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Working context | Recent turns, plus eviction markers that quote what each evicted output showed                                                                             |
+| Eviction        | Between agent runs, observed tool output is replaced in context by an `[amnesia …]` marker (a pi `context_edit` entry). The session file is never changed. |
+| Recall storage  | The session file. `recall <entry id>` returns the original output, with `lines`, `grep` and `offset` to read it in parts.                                  |
+| Consolidation   | Observations, reflections and drops, unchanged from pi-observational-memory                                                                                |
+| Backstop        | Compaction, counted on what is still in context, so eviction keeps sessions under it                                                                       |
+| Safety net      | The request guard (off by default) for providers with a hard body size limit                                                                               |
 
 An evicted tool result looks like this to the model:
 
@@ -36,11 +36,11 @@ Also covered by: 0c9d8e7f6a5b
 
 `recall` takes any id the model sees:
 
-| Id | Where it comes from | Returns |
-|---|---|---|
-| 12 hex chars | compacted memory, `/amnesia:view` | the observation or reflection with its evidence |
-| 8 hex chars | an `[amnesia …]` marker | the original tool output (`lines`, `grep`, `offset`) |
-| 10 hex chars | a request-guard marker | the text the guard cut (`lines`, `grep`, `offset`) |
+| Id           | Where it comes from               | Returns                                              |
+| ------------ | --------------------------------- | ---------------------------------------------------- |
+| 12 hex chars | compacted memory, `/amnesia:view` | the observation or reflection with its evidence      |
+| 8 hex chars  | an `[amnesia …]` marker           | the original tool output (`lines`, `grep`, `offset`) |
+| 10 hex chars | a request-guard marker            | the text the guard cut (`lines`, `grep`, `offset`)   |
 
 ## Install
 
@@ -58,25 +58,25 @@ In `~/.pi/agent/settings.json` or `.pi/settings.json`, under `"pi-amnesia"`. The
 
 ```json
 {
-  "pi-amnesia": {
-    "evict": true,
-    "evictAboveTokens": 60000,
-    "evictTargetTokens": 45000,
-    "evictMinTokens": 500,
-    "evictProtectTurns": 2,
-    "guardTargetChars": 0
-  }
+	"pi-amnesia": {
+		"evict": true,
+		"evictAboveTokens": 60000,
+		"evictTargetTokens": 45000,
+		"evictMinTokens": 500,
+		"evictProtectTurns": 2,
+		"guardTargetChars": 0
+	}
 }
 ```
 
-| Key | Default | Meaning |
-|---|---|---|
-| `evict` | `true` | Turn eviction on or off |
-| `evictAboveTokens` | 60000 | High watermark (estimated in-context source tokens) |
-| `evictTargetTokens` | 45000 | Low watermark; must be below the high one |
-| `evictMinTokens` | 500 | Tool results smaller than this stay |
-| `evictProtectTurns` | 2 | Newest user turns never evicted |
-| `guardTargetChars` | 0 (off) | Request guard target in serialized characters. `PI_REQUEST_GUARD_TARGET_CHARS` overrides it. Use 150000 for api.commandcode.ai. |
+| Key                 | Default | Meaning                                                                                                                         |
+| ------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `evict`             | `true`  | Turn eviction on or off                                                                                                         |
+| `evictAboveTokens`  | 60000   | High watermark (estimated in-context source tokens)                                                                             |
+| `evictTargetTokens` | 45000   | Low watermark; must be below the high one                                                                                       |
+| `evictMinTokens`    | 500     | Tool results smaller than this stay                                                                                             |
+| `evictProtectTurns` | 2       | Newest user turns never evicted                                                                                                 |
+| `guardTargetChars`  | 0 (off) | Request guard target in serialized characters. `PI_REQUEST_GUARD_TARGET_CHARS` overrides it. Use 150000 for api.commandcode.ai. |
 
 Every observational-memory setting (`observeAfterTokens`, `reflectAfterTokens`, `compactAfterTokens`, pools, models, …) works as documented in [docs/observational-memory.md](docs/observational-memory.md). `PI_AMNESIA_PASSIVE` replaces `PI_OBSERVATIONAL_MEMORY_PASSIVE` (both are read).
 

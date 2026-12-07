@@ -9,11 +9,11 @@ npm install      # also installs the git hooks (lefthook)
 
 ## Hooks
 
-| Hook | Checks |
-|---|---|
+| Hook       | Checks                                                                                              |
+| ---------- | --------------------------------------------------------------------------------------------------- |
 | pre-commit | Biome format and lint on staged files (fixes are re-staged), secretlint, typecheck, `dist/` rebuild |
-| commit-msg | Conventional Commits (commitlint), no AI attribution |
-| pre-push | `npm test` |
+| commit-msg | Conventional Commits (commitlint), no AI attribution                                                |
+| pre-push   | `npm test`                                                                                          |
 
 CI runs the same checks on every pull request, so `--no-verify` only moves the failure to CI.
 
