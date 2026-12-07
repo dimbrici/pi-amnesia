@@ -16,7 +16,9 @@ import {
 	entryIndexForId,
 	latestCoverageIndex,
 	latestCoverageMarkerId,
+	mergeFileLists,
 	OM_OBSERVATIONS_RECORDED,
+	previousFileLists,
 	rawTokensAfterIndex,
 	renderSummaryWithBudget,
 	type UnobservedSourceSpan,
@@ -218,12 +220,16 @@ async function handleCompaction(
 
 	let projection: ReturnType<typeof buildCompactionProjection> | undefined;
 	let summary = "";
+	// Files read/modified: Pi's own lists for the range being compacted plus the
+	// previous compaction's (Pi ignores details written by a hook).
+	const files = mergeFileLists(preparation.fileOps, previousFileLists(entries));
 	if (resolution.kind === "cut") {
 		projection = buildCompactionProjection(entries, resolution.cut.foldThroughEntryId, {
 			observationsPoolMaxTokens: observationsPoolMaxTokens(runtime),
 		});
 		const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, {
 			maxTokens: summaryMaxTokens,
+			files,
 		});
 		summary = rendered.text;
 		// A summary that kept no record would replace older context with only
@@ -307,7 +313,7 @@ async function handleCompaction(
 			summary,
 			firstKeptEntryId: resolution.cut.firstKeptEntryId,
 			tokensBefore,
-			details: projection.details,
+			details: { ...projection.details, readFiles: files.readFiles, modifiedFiles: files.modifiedFiles },
 		},
 	};
 }

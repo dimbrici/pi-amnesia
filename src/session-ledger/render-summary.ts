@@ -1,3 +1,4 @@
+import { type FileLists, formatFileLists } from "./file-ops.js";
 import type { Observation, Reflection } from "./types.js";
 
 const CONTEXT_USAGE_INSTRUCTIONS = `These are condensed memories from earlier in this session.
@@ -26,7 +27,18 @@ export type RenderSummaryOptions = {
 	 * `/amnesia:view full`.
 	 */
 	maxTokens?: number;
+	/**
+	 * Files read and modified so far (Pi's compaction details shape). Rendered
+	 * after the memory records in Pi's `<read-files>`/`<modified-files>` format.
+	 * With a budget they get at most `SUMMARY_FILES_MAX_SHARE` of it (modified
+	 * files first) and are taken off the top, so the summary stays within
+	 * `maxTokens`; files that do not fit are counted in a trailing note.
+	 */
+	files?: FileLists;
 };
+
+/** Largest share of the summary budget the file lists may take. */
+export const SUMMARY_FILES_MAX_SHARE = 0.2;
 
 /** Share of the summary budget reserved for observations before reflections are allocated. */
 export const SUMMARY_OBSERVATIONS_MIN_SHARE = 0.5;
@@ -37,6 +49,9 @@ export type RenderedSummary = {
 	observations: Observation[];
 	omittedReflections: number;
 	omittedObservations: number;
+	/** File lists actually rendered (a subset of `options.files` when the budget is tight). */
+	files?: FileLists;
+	omittedFiles?: number;
 };
 
 function estimateTokens(text: string): number {
@@ -63,11 +78,48 @@ function selectWithinBudget<T>(
 	return { kept: keptIndexes.map((i) => records[i]), tokens };
 }
 
+type FileSelection = { files: FileLists; omitted: number; silent?: boolean };
+
+const FILES_SECTION_TOKENS = 12;
+const FILES_NOTE_TOKENS = 14;
+
+/** Modified files first, then read-only; each kept file costs its line, skipped files are counted. */
+function selectFilesWithinBudget(files: FileLists, budget: number | undefined): FileSelection {
+	const total = files.readFiles.length + files.modifiedFiles.length;
+	if (budget === undefined) return { files, omitted: 0 };
+	// Too small for even the omission note: render nothing, not an unbudgeted note.
+	if (budget < FILES_NOTE_TOKENS) return { files: { readFiles: [], modifiedFiles: [] }, omitted: total, silent: true };
+	let remaining = budget - FILES_NOTE_TOKENS;
+	const pick = (list: string[]): string[] => {
+		const kept: string[] = [];
+		let opened = false;
+		for (const file of list) {
+			const cost = estimateTokens(file) + 1 + (opened ? 0 : FILES_SECTION_TOKENS);
+			if (cost > remaining) continue;
+			remaining -= cost;
+			opened = true;
+			kept.push(file);
+		}
+		return kept;
+	};
+	const modifiedFiles = pick(files.modifiedFiles);
+	const readFiles = pick(files.readFiles);
+	return { files: { readFiles, modifiedFiles }, omitted: total - readFiles.length - modifiedFiles.length };
+}
+
 /** "older " when the kept records are exactly the newest ones, so the omitted are all older; else "". */
 function omittedQualifier<T>(all: T[], kept: T[]): string {
 	if (kept.length === 0) return "";
 	const tail = all.slice(all.length - kept.length);
 	return tail.every((record, i) => record === kept[i]) ? "older " : "";
+}
+
+function renderFiles(selection: FileSelection): string {
+	if (selection.silent) return "";
+	const text = formatFileLists(selection.files.readFiles, selection.files.modifiedFiles);
+	if (selection.omitted === 0) return text;
+	const note = `(${selection.omitted} more file${selection.omitted === 1 ? "" : "s"} omitted to fit the summary budget.)`;
+	return text ? `${text}\n\n${note}` : note;
 }
 
 export function renderSummaryWithBudget(
@@ -82,10 +134,21 @@ export function renderSummaryWithBudget(
 	let keptReflections = reflections;
 	let keptObservations = observations;
 	const maxTokens = options.maxTokens;
+	const wantedFiles =
+		options.files && options.files.readFiles.length + options.files.modifiedFiles.length > 0
+			? options.files
+			: undefined;
+	let fileSelection: FileSelection | undefined;
+	let filesText = "";
 	if (maxTokens !== undefined && Number.isFinite(maxTokens) && maxTokens > 0) {
 		const fixed =
 			estimateTokens(CONTEXT_USAGE_INSTRUCTIONS) + estimateTokens("## Reflections\n## Observations\n\n\n\n") + 40;
-		const budget = Math.max(0, maxTokens - fixed);
+		let budget = Math.max(0, maxTokens - fixed);
+		if (wantedFiles) {
+			fileSelection = selectFilesWithinBudget(wantedFiles, Math.floor(budget * SUMMARY_FILES_MAX_SHARE));
+			filesText = renderFiles(fileSelection);
+			if (filesText) budget = Math.max(0, budget - estimateTokens(filesText) - 1);
+		}
 		// Observations are the chronological record and must not be crowded out
 		// by verbose reflections: reserve them a share first, give reflections
 		// the remainder, then let observations reclaim whatever reflections left.
@@ -103,6 +166,11 @@ export function renderSummaryWithBudget(
 		).kept;
 	}
 
+	if (wantedFiles && !fileSelection) {
+		fileSelection = { files: wantedFiles, omitted: 0 };
+		filesText = renderFiles(fileSelection);
+	}
+
 	const omittedReflections = reflections.length - keptReflections.length;
 	const omittedObservations = observations.length - keptObservations.length;
 	const parts: string[] = [CONTEXT_USAGE_INSTRUCTIONS];
@@ -112,6 +180,7 @@ export function renderSummaryWithBudget(
 	if (keptObservations.length > 0) {
 		parts.push(`## Observations\n${keptObservations.map(observationToSummaryLine).join("\n")}`);
 	}
+	if (filesText) parts.push(filesText);
 	if (omittedReflections > 0 || omittedObservations > 0) {
 		const omitted: string[] = [];
 		// "older" is only true when every omitted record predates every kept one;
@@ -134,6 +203,7 @@ export function renderSummaryWithBudget(
 		observations: keptObservations,
 		omittedReflections,
 		omittedObservations,
+		...(fileSelection ? { files: fileSelection.files, omittedFiles: fileSelection.omitted } : {}),
 	};
 }
 
