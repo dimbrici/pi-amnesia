@@ -1,0 +1,34 @@
+# Git hooks (installed by `npm install` through lefthook's postinstall).
+# CI runs the same checks, so skipping a hook with --no-verify only delays the failure.
+
+pre-commit:
+  piped: true
+  jobs:
+    - name: format and lint staged files
+      glob: "*.{ts,js,mjs,cjs,json,jsonc}"
+      run: npx biome check --write --no-errors-on-unmatched --files-ignore-unknown=true {staged_files}
+      stage_fixed: true
+
+    - name: secrets
+      run: npx secretlint --maskSecrets {staged_files}
+
+    - name: typecheck
+      glob: "*.ts"
+      run: npm run --silent typecheck
+
+    - name: rebuild dist
+      glob: "src/**/*.ts"
+      run: npm run --silent build && git add dist
+
+commit-msg:
+  jobs:
+    - name: conventional commit
+      run: npx commitlint --edit {1}
+
+    - name: no AI attribution
+      run: node scripts/check-ai-attribution.mjs --message-file {1}
+
+pre-push:
+  jobs:
+    - name: tests
+      run: npm test --silent

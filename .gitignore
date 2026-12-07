@@ -19,3 +19,10 @@ v3_spec.md
 # editor swap files
 *.swp
 *.swo
+
+# local tooling output
+coverage/
+.metrics/
+.uml/
+reports/
+research_notes/
