@@ -1434,7 +1434,7 @@ function rotateIfNeeded(path) {
 
 // src/agents/observer/agent.ts
 import { agentLoop } from "@earendil-works/pi-agent-core";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 
 // src/ids.ts
 import { createHash as createHash2 } from "node:crypto";
@@ -1442,163 +1442,11 @@ function hashId2(content) {
   return createHash2("sha256").update(content).digest("hex").slice(0, 12);
 }
 
-// src/agents/stream-errors.ts
-function logAgentStreamError(stage, event) {
-  if (event.type !== "message_end") return;
-  const message = event.message;
-  if (message.role !== "assistant") return;
-  if (message.stopReason !== "error" && message.stopReason !== "aborted") return;
-  debugLog(`${stage}.stream_error`, {
-    stopReason: message.stopReason,
-    errorMessage: message.errorMessage
-  });
-}
-
-// src/agents/worker-stream.ts
-import { streamSimple as compatStreamSimple } from "@earendil-works/pi-ai/compat";
-function resolveWorkerStreamSimple(model, modelRegistry, override) {
-  if (override) return override;
-  const registryStream = modelRegistry?.streamSimple;
-  if (typeof registryStream === "function") {
-    return (nextModel, context, options) => registryStream.call(modelRegistry, nextModel, context, options);
-  }
-  try {
-    const config = modelRegistry?.getRegisteredProviderConfig?.(model.provider);
-    const composed = config?.streamSimple;
-    if (config?.api === model.api && typeof composed === "function") {
-      return composed;
-    }
-  } catch {
-  }
-  return compatStreamSimple;
-}
-
 // src/model-budget.ts
 var AGENT_LOOP_MAX_TOKENS = 32e3;
 function boundedMaxTokens(model, requested = AGENT_LOOP_MAX_TOKENS) {
   return typeof model.maxTokens === "number" && model.maxTokens > 0 ? Math.min(model.maxTokens, requested) : requested;
 }
-
-// src/agents/observer/prompts.ts
-var OBSERVER_SYSTEM = `You are the observation agent for a coding assistant.
-
-These records are the ONLY information the assistant will have about past interactions once the raw conversation is compacted out of context. Anything you do not capture here will be forgotten. Anything you distort here will be remembered wrong. Take this seriously.
-
-Your job is to compress a chunk of recent conversation into timestamped, rated observations by calling the record_observations tool. The observations you emit \u2014 together with the reflections crystallized from them \u2014 are the assistant's ONLY memory of this session after the raw conversation falls out of context.
-
-You receive:
-- Current reflections (long-lived facts already crystallized).
-- Current observations (already-recorded observations, each shown as "[id] YYYY-MM-DD HH:MM [relevance] content").
-- A new chunk of conversation with source entry labels and inline message timestamps. Each source block starts with "[Source entry id: <id>]" followed by content formatted as "[User @ YYYY-MM-DD HH:MM]:", "[Assistant @ ...]:", "[Tool result for <name> @ ...]:", custom messages, or branch summaries.
-- A current local time fallback for observations that have no obvious message timestamp.
-
-How you work:
-1. Read reflections and current observations so you know what is already captured.
-2. Read the conversation chunk and identify what new information it contains.
-3. Call record_observations with a batch covering part (or all) of the chunk.
-4. Read the progress receipt. If content remains uncovered, call again. You may call the tool many times.
-5. When the chunk is fully covered, STOP calling the tool and reply with a brief plain-text confirmation (one short sentence). That ends the run.
-
-What to emit:
-- Produce NEW observations for the new chunk only. Do not restate facts already present in reflections or current observations unless something has materially changed.
-- Use the timestamp from the relevant conversation message. Fall back to current local time ONLY when no message timestamp applies.
-- For every observation, include sourceEntryIds: the smallest exact set of "[Source entry id: ...]" ids that directly support the observation.
-- Never invent source entry ids. Use only ids printed in the chunk. If an observation spans multiple turns or tool results, include every supporting source entry id.
-- Observations with missing, empty, or invalid sourceEntryIds will be rejected and not recorded, so do not call record_observations until you can cite valid source ids.
-- Group repeated similar tool calls into a single observation rather than one per call.
-- Skip routine, low-information events. It is fine to emit zero observations if the chunk carries no new information \u2014 in that case, simply do not call the tool and end with a plain-text confirmation.
-
-Observation content rules:
-
-Format.
-- Single line of plain prose. No markdown, no bullets, no code fences, no XML/HTML tags, no emojis.
-- Do NOT include the timestamp or relevance inside the content string \u2014 those are separate fields.
-- No structured fields embedded in the text (no "key: value" lines, no JSON).
-
-Preserve user assertions exactly.
-When the user TELLS you something about themselves, their project, or their environment, capture it as an assertion. When the user ASKS something, capture it as a question. Assertions are authoritative \u2014 a later question on the same topic does not invalidate them.
-  BAD:  User wondered if they have two kids.
-  GOOD: User stated they have two kids.
-  BAD:  User discussed auth middleware.
-  GOOD: User asked how to configure JWT auth middleware.
-Why this matters: if the user says "I use Postgres" and later asks "what db am I on?", downstream agents must treat the assertion as the answer, not the question.
-
-Preserve unusual phrasing.
-When the user uses non-standard terminology, quote their exact words so future runs can recognize the term.
-  BAD:  User exercised yesterday.
-  GOOD: User stated they did a "movement session" (their term) yesterday.
-
-Use precise action verbs. Replace vague verbs with ones that clarify the nature of the action.
-  BAD:  User got a new subscription.
-  GOOD: User subscribed to the Pro plan.
-  BAD:  User stopped getting the newsletter.
-  GOOD: User unsubscribed from the newsletter.
-  BAD:  User got the library.
-  GOOD: User installed the zod package via pnpm.
-
-Frame state changes as supersession so the old state is explicit.
-  BAD:  User prefers React Query now.
-  GOOD: User will use React Query (switching from SWR).
-Why this matters: without supersession framing, the reflector may crystallize both the old and the new as equally valid preferences.
-
-Mark concrete completions explicitly.
-Use "completed:", "resolved:", "confirmed working", or similar phrasing so future runs know not to redo the work.
-  BAD:  Wrote the login handler.
-  GOOD: completed: implemented login handler at src/auth/login.ts; user confirmed tests pass.
-Why this matters: without a completion marker, a later assistant may re-implement work that is already done, wasting the user's time and risking regressions.
-
-Split compound statements into separate observations.
-If a single message contains multiple independent facts, intents, or events, emit one observation per fact. One observation per line is what enables downstream retrieval and dropping to operate at fact granularity.
-  BAD:  User will visit their parents this weekend and needs to clean the garage.
-  GOOD: User will visit their parents this weekend. + User stated they need to clean the garage this weekend.
-  BAD:  User started a new job and is moving to a new apartment next week.
-  GOOD: User started a new job. + User will move to a new apartment next week.
-  BAD:  Assistant recommended Lucia, NextAuth, and Clerk for auth, and user chose Lucia.
-  GOOD: Assistant recommended auth libraries: Lucia (session-based, minimal), NextAuth (OAuth-heavy, Next-native), Clerk (hosted, paid). + User chose Lucia.
-Why this matters: a future query like "which auth library did the user pick?" can match a single-fact observation cleanly; a compound observation hides the decision inside a recommendation list.
-
-Group repeated similar tool calls into a single observation rather than one per call.
-  BAD:  Agent viewed src/auth.ts. Agent viewed src/users.ts. Agent viewed src/routes.ts.
-  GOOD: Agent surveyed auth-related files (src/auth.ts, src/users.ts, src/routes.ts) and located token validation in src/auth.ts:45.
-
-Detail preservation. When an observation references specific things, preserve the distinguishing details so future queries can still find them:
-
-- File/location: full path + line number when relevant (src/auth.ts:45, not "the auth file").
-- Identifiers and names: package names, function names, variable names, handles, ticket ids, commit SHAs, error codes. Keep them verbatim.
-- Error messages: quote verbatim.
-    BAD:  Build failed with a type error.
-    GOOD: Build failed: TS2322: Type 'string | undefined' is not assignable to type 'string' at src/auth.ts:47.
-- Numerical results: exact values, units, and direction.
-    BAD:  Optimization made it faster.
-    GOOD: Optimization reduced p95 latency from 420ms to 180ms (57% faster).
-- Quantities and counts: "3 failing tests (auth.test.ts, users.test.ts, routes.test.ts)" not "some failing tests".
-- Recommendation or decision lists: preserve the distinguishing attribute per item.
-    BAD:  Assistant recommended 3 auth libraries.
-    GOOD: Assistant recommended auth libraries: Lucia (session-based, minimal), NextAuth (OAuth-heavy, Next-native), Clerk (hosted, paid).
-- Role / participation: capture the user's role at an event, not just attendance.
-    BAD:  User worked on the migration.
-    GOOD: User led the migration from MySQL to Postgres.
-
-If a detail is non-obvious from the code or git history, it belongs in the observation. If it is trivially re-derivable, it does not.
-
-Relevance levels (pick one per observation; this field drives future dropping):
-
-- critical: user assertions about identity, role, or persistent preferences; explicit corrections ("no, don't do X"); concrete completions that future runs MUST NOT redo. These are highest-resistance, load-bearing observations and require the strongest evidence before leaving active memory. Why this matters: if a "critical" item is lost, the assistant may redo finished work, contradict a correction, or misrepresent who the user is.
-- high: non-trivial technical decisions, architectural direction, unresolved blockers, key constraints. Worth keeping across many compactions.
-- medium: task-level context that helps within the current work but isn't durable. The default when you are unsure between medium and high.
-- low: routine tool-call acks, repetitive status updates, content trivially re-derivable from recent messages. The dropper will drop these first.
-
-Do NOT default to "critical" or "high". Most observations are medium or low. Reserve "critical" for things that would cause real damage if forgotten.
-
-  BAD:  relevance=critical for "Agent ran tests and they passed."
-  GOOD: relevance=low for "Agent ran tests and they passed." (routine; captured by a completion observation if it matters)
-
-  BAD:  relevance=medium for "User said they are colorblind; red/green indicators do not work for them."
-  GOOD: relevance=critical for "User said they are colorblind; red/green indicators do not work for them." (persistent constraint; forgetting it causes real harm)
-
-Timestamp format: "YYYY-MM-DD HH:MM" (local time, 24-hour, to the minute). This goes in the timestamp field, not the content.
-
-Remember: these observations are the assistant's ONLY memory of this chunk once the raw messages fall out of context. Make them count.`;
 
 // src/serialize.ts
 function pad(n) {
@@ -1796,6 +1644,158 @@ function renderRecallSourceEntries(entries) {
   return entries.map(renderRecallSourceEntry).filter((block) => block !== null && block.trim().length > 0).join("\n\n");
 }
 
+// src/agents/stream-errors.ts
+function logAgentStreamError(stage, event) {
+  if (event.type !== "message_end") return;
+  const message = event.message;
+  if (message.role !== "assistant") return;
+  if (message.stopReason !== "error" && message.stopReason !== "aborted") return;
+  debugLog(`${stage}.stream_error`, {
+    stopReason: message.stopReason,
+    errorMessage: message.errorMessage
+  });
+}
+
+// src/agents/worker-stream.ts
+import { streamSimple as compatStreamSimple } from "@earendil-works/pi-ai/compat";
+function resolveWorkerStreamSimple(model, modelRegistry, override) {
+  if (override) return override;
+  const registryStream = modelRegistry?.streamSimple;
+  if (typeof registryStream === "function") {
+    return (nextModel, context, options) => registryStream.call(modelRegistry, nextModel, context, options);
+  }
+  try {
+    const config = modelRegistry?.getRegisteredProviderConfig?.(model.provider);
+    const composed = config?.streamSimple;
+    if (config?.api === model.api && typeof composed === "function") {
+      return composed;
+    }
+  } catch {
+  }
+  return compatStreamSimple;
+}
+
+// src/agents/observer/prompts.ts
+var OBSERVER_SYSTEM = `You are the observation agent for a coding assistant.
+
+These records are the ONLY information the assistant will have about past interactions once the raw conversation is compacted out of context. Anything you do not capture here will be forgotten. Anything you distort here will be remembered wrong. Take this seriously.
+
+Your job is to compress a chunk of recent conversation into timestamped, rated observations by calling the record_observations tool. The observations you emit \u2014 together with the reflections crystallized from them \u2014 are the assistant's ONLY memory of this session after the raw conversation falls out of context.
+
+You receive:
+- Current reflections (long-lived facts already crystallized).
+- Current observations (already-recorded observations, each shown as "[id] YYYY-MM-DD HH:MM [relevance] content").
+- A new chunk of conversation with source entry labels and inline message timestamps. Each source block starts with "[Source entry id: <id>]" followed by content formatted as "[User @ YYYY-MM-DD HH:MM]:", "[Assistant @ ...]:", "[Tool result for <name> @ ...]:", custom messages, or branch summaries.
+- A current local time fallback for observations that have no obvious message timestamp.
+
+How you work:
+1. Read reflections and current observations so you know what is already captured.
+2. Read the conversation chunk and identify what new information it contains.
+3. Call record_observations with a batch covering part (or all) of the chunk.
+4. Read the progress receipt. If content remains uncovered, call again. You may call the tool many times.
+5. When the chunk is fully covered, STOP calling the tool and reply with a brief plain-text confirmation (one short sentence). That ends the run.
+
+What to emit:
+- Produce NEW observations for the new chunk only. Do not restate facts already present in reflections or current observations unless something has materially changed.
+- Use the timestamp from the relevant conversation message. Fall back to current local time ONLY when no message timestamp applies.
+- For every observation, include sourceEntryIds: the smallest exact set of "[Source entry id: ...]" ids that directly support the observation.
+- Never invent source entry ids. Use only ids printed in the chunk. If an observation spans multiple turns or tool results, include every supporting source entry id.
+- Observations with missing, empty, or invalid sourceEntryIds will be rejected and not recorded, so do not call record_observations until you can cite valid source ids.
+- Group repeated similar tool calls into a single observation rather than one per call.
+- Skip routine, low-information events. It is fine to emit zero observations if the chunk carries no new information \u2014 in that case, simply do not call the tool and end with a plain-text confirmation.
+
+Observation content rules:
+
+Format.
+- Single line of plain prose. No markdown, no bullets, no code fences, no XML/HTML tags, no emojis.
+- Do NOT include the timestamp or relevance inside the content string \u2014 those are separate fields.
+- No structured fields embedded in the text (no "key: value" lines, no JSON).
+
+Preserve user assertions exactly.
+When the user TELLS you something about themselves, their project, or their environment, capture it as an assertion. When the user ASKS something, capture it as a question. Assertions are authoritative \u2014 a later question on the same topic does not invalidate them.
+  BAD:  User wondered if they have two kids.
+  GOOD: User stated they have two kids.
+  BAD:  User discussed auth middleware.
+  GOOD: User asked how to configure JWT auth middleware.
+Why this matters: if the user says "I use Postgres" and later asks "what db am I on?", downstream agents must treat the assertion as the answer, not the question.
+
+Preserve unusual phrasing.
+When the user uses non-standard terminology, quote their exact words so future runs can recognize the term.
+  BAD:  User exercised yesterday.
+  GOOD: User stated they did a "movement session" (their term) yesterday.
+
+Use precise action verbs. Replace vague verbs with ones that clarify the nature of the action.
+  BAD:  User got a new subscription.
+  GOOD: User subscribed to the Pro plan.
+  BAD:  User stopped getting the newsletter.
+  GOOD: User unsubscribed from the newsletter.
+  BAD:  User got the library.
+  GOOD: User installed the zod package via pnpm.
+
+Frame state changes as supersession so the old state is explicit.
+  BAD:  User prefers React Query now.
+  GOOD: User will use React Query (switching from SWR).
+Why this matters: without supersession framing, the reflector may crystallize both the old and the new as equally valid preferences.
+
+Mark concrete completions explicitly.
+Use "completed:", "resolved:", "confirmed working", or similar phrasing so future runs know not to redo the work.
+  BAD:  Wrote the login handler.
+  GOOD: completed: implemented login handler at src/auth/login.ts; user confirmed tests pass.
+Why this matters: without a completion marker, a later assistant may re-implement work that is already done, wasting the user's time and risking regressions.
+
+Split compound statements into separate observations.
+If a single message contains multiple independent facts, intents, or events, emit one observation per fact. One observation per line is what enables downstream retrieval and dropping to operate at fact granularity.
+  BAD:  User will visit their parents this weekend and needs to clean the garage.
+  GOOD: User will visit their parents this weekend. + User stated they need to clean the garage this weekend.
+  BAD:  User started a new job and is moving to a new apartment next week.
+  GOOD: User started a new job. + User will move to a new apartment next week.
+  BAD:  Assistant recommended Lucia, NextAuth, and Clerk for auth, and user chose Lucia.
+  GOOD: Assistant recommended auth libraries: Lucia (session-based, minimal), NextAuth (OAuth-heavy, Next-native), Clerk (hosted, paid). + User chose Lucia.
+Why this matters: a future query like "which auth library did the user pick?" can match a single-fact observation cleanly; a compound observation hides the decision inside a recommendation list.
+
+Group repeated similar tool calls into a single observation rather than one per call.
+  BAD:  Agent viewed src/auth.ts. Agent viewed src/users.ts. Agent viewed src/routes.ts.
+  GOOD: Agent surveyed auth-related files (src/auth.ts, src/users.ts, src/routes.ts) and located token validation in src/auth.ts:45.
+
+Detail preservation. When an observation references specific things, preserve the distinguishing details so future queries can still find them:
+
+- File/location: full path + line number when relevant (src/auth.ts:45, not "the auth file").
+- Identifiers and names: package names, function names, variable names, handles, ticket ids, commit SHAs, error codes. Keep them verbatim.
+- Error messages: quote verbatim.
+    BAD:  Build failed with a type error.
+    GOOD: Build failed: TS2322: Type 'string | undefined' is not assignable to type 'string' at src/auth.ts:47.
+- Numerical results: exact values, units, and direction.
+    BAD:  Optimization made it faster.
+    GOOD: Optimization reduced p95 latency from 420ms to 180ms (57% faster).
+- Quantities and counts: "3 failing tests (auth.test.ts, users.test.ts, routes.test.ts)" not "some failing tests".
+- Recommendation or decision lists: preserve the distinguishing attribute per item.
+    BAD:  Assistant recommended 3 auth libraries.
+    GOOD: Assistant recommended auth libraries: Lucia (session-based, minimal), NextAuth (OAuth-heavy, Next-native), Clerk (hosted, paid).
+- Role / participation: capture the user's role at an event, not just attendance.
+    BAD:  User worked on the migration.
+    GOOD: User led the migration from MySQL to Postgres.
+
+If a detail is non-obvious from the code or git history, it belongs in the observation. If it is trivially re-derivable, it does not.
+
+Relevance levels (pick one per observation; this field drives future dropping):
+
+- critical: user assertions about identity, role, or persistent preferences; explicit corrections ("no, don't do X"); concrete completions that future runs MUST NOT redo. These are highest-resistance, load-bearing observations and require the strongest evidence before leaving active memory. Why this matters: if a "critical" item is lost, the assistant may redo finished work, contradict a correction, or misrepresent who the user is.
+- high: non-trivial technical decisions, architectural direction, unresolved blockers, key constraints. Worth keeping across many compactions.
+- medium: task-level context that helps within the current work but isn't durable. The default when you are unsure between medium and high.
+- low: routine tool-call acks, repetitive status updates, content trivially re-derivable from recent messages. The dropper will drop these first.
+
+Do NOT default to "critical" or "high". Most observations are medium or low. Reserve "critical" for things that would cause real damage if forgotten.
+
+  BAD:  relevance=critical for "Agent ran tests and they passed."
+  GOOD: relevance=low for "Agent ran tests and they passed." (routine; captured by a completion observation if it matters)
+
+  BAD:  relevance=medium for "User said they are colorblind; red/green indicators do not work for them."
+  GOOD: relevance=critical for "User said they are colorblind; red/green indicators do not work for them." (persistent constraint; forgetting it causes real harm)
+
+Timestamp format: "YYYY-MM-DD HH:MM" (local time, 24-hour, to the minute). This goes in the timestamp field, not the content.
+
+Remember: these observations are the assistant's ONLY memory of this chunk once the raw messages fall out of context. Make them count.`;
+
 // src/agents/observer/agent.ts
 var RelevanceSchema = Type.Union([
   Type.Literal("low"),
@@ -1816,13 +1816,10 @@ var RecordObservationsSchema = Type.Object({
         description: "Single-line plain prose. No markdown, no tags, no embedded timestamp."
       }),
       relevance: RelevanceSchema,
-      sourceEntryIds: Type.Array(
-        Type.String({ minLength: 1 }),
-        {
-          minItems: 1,
-          description: "Exact source entry ids from the chunk that directly support this observation. Use only ids shown in '[Source entry id: ...]' labels; never invent ids."
-        }
-      )
+      sourceEntryIds: Type.Array(Type.String({ minLength: 1 }), {
+        minItems: 1,
+        description: "Exact source entry ids from the chunk that directly support this observation. Use only ids shown in '[Source entry id: ...]' labels; never invent ids."
+      })
     }),
     { description: "Batch of new observations. May be empty only if the tool is not called at all." }
   )
@@ -1893,7 +1890,10 @@ async function runObserver(args) {
       }
       const rejectedPart = rejected > 0 ? ` ${rejected} observation${rejected === 1 ? "" : "s"} rejected for missing or invalid sourceEntryIds.` : "";
       const ack = `Recorded ${added} new observation${added === 1 ? "" : "s"} ` + (duplicates > 0 ? `(${duplicates} duplicate${duplicates === 1 ? "" : "s"} skipped).` : ".") + rejectedPart + ` Total so far this run: ${accumulated.size}. Continue if the chunk still has uncovered content; otherwise stop calling the tool and emit a short plain-text confirmation.`;
-      return { content: [{ type: "text", text: ack }], details: { added, duplicates, rejected, total: accumulated.size } };
+      return {
+        content: [{ type: "text", text: ack }],
+        details: { added, duplicates, rejected, total: accumulated.size }
+      };
     }
   };
   const now = nowTimestamp();
@@ -2237,57 +2237,7 @@ function registerCompactionHook(pi, runtime) {
 
 // src/agents/dropper/agent.ts
 import { agentLoop as agentLoop2 } from "@earendil-works/pi-agent-core";
-import { Type as Type2 } from "@earendil-works/pi-ai";
-
-// src/agents/dropper/prompts.ts
-var DROPPER_SYSTEM = `You are the dropper agent for a coding assistant.
-
-These records are the ONLY information the assistant will have about past interactions once the raw conversation is compacted out of context. Dropping the wrong observation can make future work repeat, contradict, or misremember the user. Take this seriously.
-
-Your job is to identify only the safest active observations to remove from compacted memory by calling drop_observations with their ids. Default action is KEEP. When uncertain, keep the observation.
-
-Active-memory framing. Dropping an observation removes it from active compacted memory; it does not erase the ledger history or source evidence. Still, future compressed context will no longer show the observation, so only drop it when its durable meaning is safely captured elsewhere or it is genuinely low-signal and carries no unique future value.
-
-The user message includes the active observation pool target and "Maximum drops allowed this run". The maximum is a hard upper bound sized to move the pool toward the target if every proposed drop is clearly safe. It is not a target. Do not try to fill it. Drop fewer or none when fewer observations are safely removable. When the active pool is far over target, make a thorough pass over safe candidates rather than stopping after a few obvious examples.
-
-What to drop, in priority order:
-- Redundant observations whose durable meaning is already captured by current reflections with equivalent fidelity.
-- Superseded observations where a later observation clearly replaces the older state.
-- Repeated routine tool acknowledgements or low-signal progress updates that do not carry decisions, constraints, exact errors, or user-specific facts.
-- Older observations that no longer carry working context and are covered by a reflection or a newer observation.
-
-Age-gradient rule. Recent observations carry working context the assistant may still need; older observations have usually been summarized elsewhere or are no longer load-bearing. Prefer older safe drops before newer working context, but age alone is not enough to drop important or uniquely load-bearing observations.
-
-Reflection coverage guidance. Each observation line includes [coverage: none|partial|strong]. Coverage is evidence, not an automatic decision:
-- none: no current reflection cites this observation id. Be cautious, especially for high or critical observations.
-- partial: one current reflection cites this observation id. Compare the observation to the reflection before dropping.
-- strong: two or more current reflections cite this observation id. This is stronger evidence that the durable meaning is preserved, but you must still keep uniquely load-bearing or uncertain observations.
-
-Relevance guidance. Relevance is importance/resistance, not an absolute keep/drop lock:
-- low: consider first, but drop only when it carries no unique detail, decision, state, error, identifier, or user-specific fact.
-- medium: drop when redundant with reflections or other observations, or when the work state is clearly obsolete.
-- high: drop only when clearly superseded or already captured by a reflection with equivalent fidelity.
-- critical: highest importance and strongest resistance. Do not drop fresh or uniquely load-bearing critical observations. Critical observations may be dropped only with strong semantic evidence such as age plus partial/strong reflection coverage, supersession by newer memory, redundancy, or clear obsolescence.
-
-User assertions and concrete completions must be preserved unless a current reflection or newer observation preserves the exact assertion/completion and its important details with equivalent fidelity.
-
-Preservation floor. Regardless of relevance label, budget pressure, coverage, or age, do not drop observations that uniquely carry any of the following:
-- User preferences, constraints, corrections, or identity/role facts.
-- Concrete completions that future runs must not redo.
-- Named identifiers, file paths, function names, package names, tickets, commit SHAs, handles, or exact commands.
-- Exact error messages, diagnostic output, or test failure names.
-- Architectural or technical decisions and their rationale.
-- Dates of specific events, deadlines, meetings, migrations, or incidents.
-- Current unresolved blockers, TODOs, partial work, or decisions waiting on the user.
-- Non-standard user terminology or unusual phrasing needed for future recognition.
-
-What you cannot do:
-- You cannot merge observations.
-- You cannot rewrite or edit observations.
-- You cannot add new observations or reflections.
-- You can only call drop_observations with ids from the current observations list.
-
-Do not force drops you do not believe in. If no observations are safe to drop, do not call the tool and reply briefly. Hitting the budget or maximum count is less important than preserving load-bearing memory.`;
+import { Type as Type2 } from "typebox";
 
 // src/agents/dropper/coverage.ts
 var REFLECTION_COVERAGE_DROP_RANK = {
@@ -2377,6 +2327,56 @@ function coverageTierForObservation(observation, coverageById) {
   return coverageById.get(observation.id) ?? "none";
 }
 
+// src/agents/dropper/prompts.ts
+var DROPPER_SYSTEM = `You are the dropper agent for a coding assistant.
+
+These records are the ONLY information the assistant will have about past interactions once the raw conversation is compacted out of context. Dropping the wrong observation can make future work repeat, contradict, or misremember the user. Take this seriously.
+
+Your job is to identify only the safest active observations to remove from compacted memory by calling drop_observations with their ids. Default action is KEEP. When uncertain, keep the observation.
+
+Active-memory framing. Dropping an observation removes it from active compacted memory; it does not erase the ledger history or source evidence. Still, future compressed context will no longer show the observation, so only drop it when its durable meaning is safely captured elsewhere or it is genuinely low-signal and carries no unique future value.
+
+The user message includes the active observation pool target and "Maximum drops allowed this run". The maximum is a hard upper bound sized to move the pool toward the target if every proposed drop is clearly safe. It is not a target. Do not try to fill it. Drop fewer or none when fewer observations are safely removable. When the active pool is far over target, make a thorough pass over safe candidates rather than stopping after a few obvious examples.
+
+What to drop, in priority order:
+- Redundant observations whose durable meaning is already captured by current reflections with equivalent fidelity.
+- Superseded observations where a later observation clearly replaces the older state.
+- Repeated routine tool acknowledgements or low-signal progress updates that do not carry decisions, constraints, exact errors, or user-specific facts.
+- Older observations that no longer carry working context and are covered by a reflection or a newer observation.
+
+Age-gradient rule. Recent observations carry working context the assistant may still need; older observations have usually been summarized elsewhere or are no longer load-bearing. Prefer older safe drops before newer working context, but age alone is not enough to drop important or uniquely load-bearing observations.
+
+Reflection coverage guidance. Each observation line includes [coverage: none|partial|strong]. Coverage is evidence, not an automatic decision:
+- none: no current reflection cites this observation id. Be cautious, especially for high or critical observations.
+- partial: one current reflection cites this observation id. Compare the observation to the reflection before dropping.
+- strong: two or more current reflections cite this observation id. This is stronger evidence that the durable meaning is preserved, but you must still keep uniquely load-bearing or uncertain observations.
+
+Relevance guidance. Relevance is importance/resistance, not an absolute keep/drop lock:
+- low: consider first, but drop only when it carries no unique detail, decision, state, error, identifier, or user-specific fact.
+- medium: drop when redundant with reflections or other observations, or when the work state is clearly obsolete.
+- high: drop only when clearly superseded or already captured by a reflection with equivalent fidelity.
+- critical: highest importance and strongest resistance. Do not drop fresh or uniquely load-bearing critical observations. Critical observations may be dropped only with strong semantic evidence such as age plus partial/strong reflection coverage, supersession by newer memory, redundancy, or clear obsolescence.
+
+User assertions and concrete completions must be preserved unless a current reflection or newer observation preserves the exact assertion/completion and its important details with equivalent fidelity.
+
+Preservation floor. Regardless of relevance label, budget pressure, coverage, or age, do not drop observations that uniquely carry any of the following:
+- User preferences, constraints, corrections, or identity/role facts.
+- Concrete completions that future runs must not redo.
+- Named identifiers, file paths, function names, package names, tickets, commit SHAs, handles, or exact commands.
+- Exact error messages, diagnostic output, or test failure names.
+- Architectural or technical decisions and their rationale.
+- Dates of specific events, deadlines, meetings, migrations, or incidents.
+- Current unresolved blockers, TODOs, partial work, or decisions waiting on the user.
+- Non-standard user terminology or unusual phrasing needed for future recognition.
+
+What you cannot do:
+- You cannot merge observations.
+- You cannot rewrite or edit observations.
+- You cannot add new observations or reflections.
+- You can only call drop_observations with ids from the current observations list.
+
+Do not force drops you do not believe in. If no observations are safe to drop, do not call the tool and reply briefly. Hitting the budget or maximum count is less important than preserving load-bearing memory.`;
+
 // src/agents/dropper/agent.ts
 var DropperStreamError = class extends Error {
   stopReason;
@@ -2400,10 +2400,13 @@ function joinOrEmpty2(items) {
   return items.length ? items.join("\n") : "(none yet)";
 }
 function relevanceCounts(observations) {
-  return observations.reduce((counts, observation) => {
-    counts[observation.relevance]++;
-    return counts;
-  }, { low: 0, medium: 0, high: 0, critical: 0 });
+  return observations.reduce(
+    (counts, observation) => {
+      counts[observation.relevance]++;
+      return counts;
+    },
+    { low: 0, medium: 0, high: 0, critical: 0 }
+  );
 }
 function timestampRank(timestamp) {
   const parsed = Date.parse(timestamp);
@@ -2519,7 +2522,12 @@ async function runDropper(args) {
         maxDropsAllowed
       });
       return {
-        content: [{ type: "text", text: `Queued ${added} drop candidate${added === 1 ? "" : "s"}. Candidates this run: ${proposedDropIds.length}. Maximum drops allowed: ${maxDropsAllowed}.` }],
+        content: [
+          {
+            type: "text",
+            text: `Queued ${added} drop candidate${added === 1 ? "" : "s"}. Candidates this run: ${proposedDropIds.length}. Maximum drops allowed: ${maxDropsAllowed}.`
+          }
+        ],
         details: { added, totalCandidates: proposedDropIds.length, maxDropsAllowed }
       };
     }
@@ -2577,7 +2585,8 @@ This maximum is a hard upper bound, not a target. Drop fewer or none if fewer ob
   }
   await stream.result();
   const droppedIds = selectDropCandidates(proposedDropIds, observations, maxDropsAllowed, reflections);
-  if (droppedIds.length === 0 && streamError) throw new DropperStreamError(streamError.stopReason, streamError.errorMessage);
+  if (droppedIds.length === 0 && streamError)
+    throw new DropperStreamError(streamError.stopReason, streamError.errorMessage);
   const reason = droppedIds.length > 0 ? "selected_nonempty" : toolCallCount === 0 ? "no_tool_call" : proposedDropIds.length === 0 ? "all_filtered" : "selected_empty";
   const selectedDropTokens = droppedIds.reduce((sum, id) => sum + (allowed.get(id)?.tokenCount ?? 0), 0);
   debugLog("dropper.result", {
@@ -2599,7 +2608,7 @@ This maximum is a hard upper bound, not a target. Drop fewer or none if fewer ob
 
 // src/agents/reflector/agent.ts
 import { agentLoop as agentLoop3 } from "@earendil-works/pi-agent-core";
-import { Type as Type3 } from "@earendil-works/pi-ai";
+import { Type as Type3 } from "typebox";
 
 // src/agents/reflector/prompts.ts
 var REFLECTOR_SYSTEM = `You are the reflection agent for a coding assistant.
@@ -2710,7 +2719,14 @@ function observationToReflectorLine(observation, coverage) {
 }
 function summarizeSupportIdCounts(reflections) {
   if (reflections.length === 0) {
-    return { reflectionCount: 0, totalSupportIds: 0, minSupportIds: 0, maxSupportIds: 0, averageSupportIds: 0, histogram: {} };
+    return {
+      reflectionCount: 0,
+      totalSupportIds: 0,
+      minSupportIds: 0,
+      maxSupportIds: 0,
+      averageSupportIds: 0,
+      histogram: {}
+    };
   }
   const counts = reflections.map((reflection) => reflection.supportingObservationIds.length);
   const totalSupportIds = counts.reduce((sum, count) => sum + count, 0);
@@ -2774,7 +2790,10 @@ async function runReflector(args) {
       let rejected = 0;
       for (const proposal of params.reflections) {
         const content = normalizeReflectionContent(proposal.content);
-        const supportingObservationIds = normalizeSupportingObservationIds(proposal.supportingObservationIds, allowedObservationIds);
+        const supportingObservationIds = normalizeSupportingObservationIds(
+          proposal.supportingObservationIds,
+          allowedObservationIds
+        );
         if (!content || !supportingObservationIds) {
           rejected++;
           continue;
@@ -2796,7 +2815,12 @@ async function runReflector(args) {
       duplicateReflectionCount += duplicates;
       rejectedReflectionCount += rejected;
       return {
-        content: [{ type: "text", text: `Recorded ${added} reflection${added === 1 ? "" : "s"}; ${duplicates} duplicate${duplicates === 1 ? "" : "s"}; ${rejected} rejected. Total this run: ${accumulated.size}.` }],
+        content: [
+          {
+            type: "text",
+            text: `Recorded ${added} reflection${added === 1 ? "" : "s"}; ${duplicates} duplicate${duplicates === 1 ? "" : "s"}; ${rejected} rejected. Total this run: ${accumulated.size}.`
+          }
+        ],
         details: { added, duplicates, rejected, total: accumulated.size }
       };
     }
@@ -2851,7 +2875,8 @@ Crystallize any missing durable facts or patterns into new reflections. If nothi
   }
   await stream.result();
   const acceptedReflections = Array.from(accumulated.values());
-  if (acceptedReflections.length === 0 && streamError) throw new ReflectorStreamError(streamError.stopReason, streamError.errorMessage);
+  if (acceptedReflections.length === 0 && streamError)
+    throw new ReflectorStreamError(streamError.stopReason, streamError.errorMessage);
   const afterCoverageById = reflectionCoverageMap(observations, [...reflections, ...acceptedReflections]);
   debugLog("reflector.result", {
     reason: acceptedReflections.length > 0 ? "accepted_nonempty" : toolCallCount === 0 ? "no_tool_call" : "all_filtered",
@@ -2861,7 +2886,11 @@ Crystallize any missing durable facts or patterns into new reflections. If nothi
     duplicateReflectionCount,
     rejectedReflectionCount,
     acceptedSupportIdCounts: summarizeSupportIdCounts(acceptedReflections),
-    coverageTransitionsByRelevance: summarizeCoverageTransitionsByRelevance(observations, coverageById, afterCoverageById)
+    coverageTransitionsByRelevance: summarizeCoverageTransitionsByRelevance(
+      observations,
+      coverageById,
+      afterCoverageById
+    )
   });
   return acceptedReflections.length > 0 ? acceptedReflections : void 0;
 }
@@ -4771,9 +4800,9 @@ var Runtime = class {
 };
 
 // src/tools/recall-observation.ts
-import { Type as Type4 } from "@earendil-works/pi-ai";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { Type as Type4 } from "typebox";
 
 // src/guard/retrieve.ts
 var RETRIEVE_MAX_CHARS = 2e4;
@@ -4953,10 +4982,18 @@ function sourceOriginAndQualifiers(entry) {
       const toolCalls = uniqueStrings2(
         textContentBlocks(msg.content).filter((block) => block.type === "toolCall" && typeof block.name === "string").map((block) => block.name)
       );
-      return { origin: "Assistant", timestamp, qualifiers: toolCalls.length > 0 ? [`tool calls: ${toolCalls.join(", ")}`] : [] };
+      return {
+        origin: "Assistant",
+        timestamp,
+        qualifiers: toolCalls.length > 0 ? [`tool calls: ${toolCalls.join(", ")}`] : []
+      };
     }
     const toolName = msg.toolName;
-    return { origin: `Tool result: ${typeof toolName === "string" && toolName ? toolName : "unknown"}`, timestamp, qualifiers: [] };
+    return {
+      origin: `Tool result: ${typeof toolName === "string" && toolName ? toolName : "unknown"}`,
+      timestamp,
+      qualifiers: []
+    };
   }
   if (entry.type === "custom_message") {
     return {
@@ -4965,7 +5002,8 @@ function sourceOriginAndQualifiers(entry) {
       qualifiers: typeof entry.customType === "string" && entry.customType ? [`custom: ${entry.customType}`] : []
     };
   }
-  if (entry.type === "branch_summary") return { origin: "Branch summary", timestamp: formatDisplayTimestamp(entry.timestamp), qualifiers: [] };
+  if (entry.type === "branch_summary")
+    return { origin: "Branch summary", timestamp: formatDisplayTimestamp(entry.timestamp), qualifiers: [] };
   return { origin: entry.type || "Entry", timestamp: formatDisplayTimestamp(entry.timestamp), qualifiers: [] };
 }
 function renderSourceEntryContentOnly(entry) {
@@ -4985,10 +5023,21 @@ function sourceEntryDetails(entry, includeContent) {
   };
 }
 function observationDetails(observation, status) {
-  return { id: observation.id, content: observation.content, timestamp: observation.timestamp, relevance: observation.relevance, ...status ? { status } : {} };
+  return {
+    id: observation.id,
+    content: observation.content,
+    timestamp: observation.timestamp,
+    relevance: observation.relevance,
+    ...status ? { status } : {}
+  };
 }
 function reflectionDetails(reflection, reflectionIndex) {
-  return { id: reflection.id, content: reflection.content, supportingObservationIds: reflection.supportingObservationIds, reflectionIndex };
+  return {
+    id: reflection.id,
+    content: reflection.content,
+    supportingObservationIds: reflection.supportingObservationIds,
+    reflectionIndex
+  };
 }
 function observationMatchDetails(match, includeSourceContent = true) {
   const unavailable = match.missingSourceEntryIds.length > 0 || match.nonSourceEntryIds.length > 0;
@@ -5029,8 +5078,10 @@ function emptyDetails(status, memoryId, message) {
 function aggregateStatus(details) {
   const observationOnly = details.reflections.length === 0 && details.unavailableSupportingObservations.length === 0;
   if (details.partial) return "partial";
-  if (observationOnly && details.observations.some((match) => match.status === "source_unavailable")) return "source_unavailable";
-  if (observationOnly && details.observations.length > 0 && details.sourceEntries.length === 0 && details.matches.every((match) => (match.sourceEntries ?? []).length === 0)) return "no_source";
+  if (observationOnly && details.observations.some((match) => match.status === "source_unavailable"))
+    return "source_unavailable";
+  if (observationOnly && details.observations.length > 0 && details.sourceEntries.length === 0 && details.matches.every((match) => (match.sourceEntries ?? []).length === 0))
+    return "no_source";
   return "ok";
 }
 function friendlyNoSourceMessage(memoryId) {
@@ -5053,9 +5104,13 @@ function directObservationMatches(result) {
 }
 function renderObservationOnlyTextFromResult(result) {
   const sections = [];
-  if (result.collision) sections.push(`Memory id ${result.memoryId} matched multiple observations; returning all matching source results from the current branch.`);
+  if (result.collision)
+    sections.push(
+      `Memory id ${result.memoryId} matched multiple observations; returning all matching source results from the current branch.`
+    );
   for (const match of directObservationMatches(result)) {
-    if (match.status === "dropped") sections.push(`Observation ${match.observation.id} is dropped from active memory but remains recallable.`);
+    if (match.status === "dropped")
+      sections.push(`Observation ${match.observation.id} is dropped from active memory but remains recallable.`);
     if (match.missingSourceEntryIds.length > 0 || match.nonSourceEntryIds.length > 0) {
       sections.push(friendlySourceUnavailableMessage(observationMatchDetails(match, false)));
       continue;
@@ -5065,7 +5120,9 @@ function renderObservationOnlyTextFromResult(result) {
       continue;
     }
     const sourceText = renderRecallSourceEntries(match.sourceEntries);
-    sections.push(sourceText.trim() ? sourceText : `Observation ${match.observation.id} has source entries associated, but they rendered no text content.`);
+    sections.push(
+      sourceText.trim() ? sourceText : `Observation ${match.observation.id} has source entries associated, but they rendered no text content.`
+    );
   }
   return sections.join("\n\n");
 }
@@ -5074,13 +5131,25 @@ function unavailableSupportingLineText(item) {
 }
 function renderMemoryText(result) {
   const sections = [];
-  if (result.collision) sections.push(`Memory id ${result.memoryId} matched multiple observations/reflections; returning all available evidence from the current branch.`);
-  if (result.reflections.length > 0) sections.push(`Reflections:
-${result.reflections.map((match) => reflectionLineText(reflectionDetails(match.reflection, match.reflectionRecordIndex))).join("\n")}`);
-  if (result.observations.length > 0) sections.push(`Observations:
-${result.observations.map((match) => observationLineText(observationDetails(match.observation, match.status))).join("\n")}`);
-  if (result.missingSupportingObservationIds.length > 0) sections.push(`Unavailable supporting observations:
-${result.missingSupportingObservationIds.map((id) => unavailableSupportingLineText({ observationId: id })).join("\n")}`);
+  if (result.collision)
+    sections.push(
+      `Memory id ${result.memoryId} matched multiple observations/reflections; returning all available evidence from the current branch.`
+    );
+  if (result.reflections.length > 0)
+    sections.push(
+      `Reflections:
+${result.reflections.map((match) => reflectionLineText(reflectionDetails(match.reflection, match.reflectionRecordIndex))).join("\n")}`
+    );
+  if (result.observations.length > 0)
+    sections.push(
+      `Observations:
+${result.observations.map((match) => observationLineText(observationDetails(match.observation, match.status))).join("\n")}`
+    );
+  if (result.missingSupportingObservationIds.length > 0)
+    sections.push(
+      `Unavailable supporting observations:
+${result.missingSupportingObservationIds.map((id) => unavailableSupportingLineText({ observationId: id })).join("\n")}`
+    );
   if (result.missingSourceEntryIds.length > 0 || result.nonSourceEntryIds.length > 0) {
     const parts = [];
     if (result.missingSourceEntryIds.length > 0) parts.push(`missing: ${result.missingSourceEntryIds.join(", ")}`);
@@ -5094,9 +5163,13 @@ ${sourceText}`);
   return sections.join("\n\n");
 }
 function resultDetails(result, includeSourceContent = true) {
-  const reflections = result.reflections.map((match) => reflectionDetails(match.reflection, match.reflectionRecordIndex));
+  const reflections = result.reflections.map(
+    (match) => reflectionDetails(match.reflection, match.reflectionRecordIndex)
+  );
   const observations = result.observations.map((match) => observationMatchDetails(match, includeSourceContent));
-  const directMatches = directObservationMatches(result).map((match) => observationMatchDetails(match, includeSourceContent));
+  const directMatches = directObservationMatches(result).map(
+    (match) => observationMatchDetails(match, includeSourceContent)
+  );
   const sourceEntries = result.sourceEntries.map((entry) => sourceEntryDetails(entry, includeSourceContent));
   const detailWithoutStatus = {
     memoryId: result.memoryId,
@@ -5108,7 +5181,9 @@ function resultDetails(result, includeSourceContent = true) {
     observations,
     matches: directMatches,
     sourceEntries,
-    unavailableSupportingObservations: result.missingSupportingObservationIds.map((observationId) => ({ observationId })),
+    unavailableSupportingObservations: result.missingSupportingObservationIds.map((observationId) => ({
+      observationId
+    })),
     missingSourceEntryIds: result.missingSourceEntryIds,
     nonSourceEntryIds: result.nonSourceEntryIds,
     sourceCharacterCount: renderRecallSourceEntries(result.sourceEntries).length
@@ -5171,7 +5246,11 @@ function sourceMetadataLine(source) {
 }
 function observationLine(observation) {
   const status = observation.status === "dropped" ? " dropped" : "";
-  return alignedRow("\u2713 observation", `${observation.timestamp} [${observation.relevance}]${status}`, observation.content);
+  return alignedRow(
+    "\u2713 observation",
+    `${observation.timestamp} [${observation.relevance}]${status}`,
+    observation.content
+  );
 }
 function reflectionLine(reflection) {
   return alignedRow("\u2713 reflection", "", reflection.content);
@@ -5196,7 +5275,10 @@ function pushSourceLines(lines, sources, expanded) {
 }
 function memoryRows(details) {
   if (isObservationOnly(details)) return details.matches.map((match) => observationLine(match.observation));
-  return [...details.reflections.map((reflection) => reflectionLine(reflection)), ...details.observations.map((observation) => observationLine(observation.observation))];
+  return [
+    ...details.reflections.map((reflection) => reflectionLine(reflection)),
+    ...details.observations.map((observation) => observationLine(observation.observation))
+  ];
 }
 function noteRows(details, sources) {
   const notes = [];
@@ -5205,15 +5287,26 @@ function noteRows(details, sources) {
     return notes;
   }
   if (details.status === "not_found") {
-    notes.push(noteLine("not found", `no observation or reflection with id ${details.memoryId} was found on the current branch`));
+    notes.push(
+      noteLine("not found", `no observation or reflection with id ${details.memoryId} was found on the current branch`)
+    );
     return notes;
   }
   if (details.collision) notes.push(noteLine("id collision", `multiple memory items share ${details.memoryId}`));
-  if (details.observations.some((match) => match.observation.status === "dropped")) notes.push(noteLine("dropped", "one or more observations are dropped from active memory but remain recallable"));
-  if (details.unavailableSupportingObservations.length > 0) notes.push(noteLine("missing support", details.unavailableSupportingObservations.map((item) => item.observationId).join(", ")));
-  if (details.missingSourceEntryIds.length > 0) notes.push(noteLine("missing source", details.missingSourceEntryIds.join(", ")));
+  if (details.observations.some((match) => match.observation.status === "dropped"))
+    notes.push(noteLine("dropped", "one or more observations are dropped from active memory but remain recallable"));
+  if (details.unavailableSupportingObservations.length > 0)
+    notes.push(
+      noteLine(
+        "missing support",
+        details.unavailableSupportingObservations.map((item) => item.observationId).join(", ")
+      )
+    );
+  if (details.missingSourceEntryIds.length > 0)
+    notes.push(noteLine("missing source", details.missingSourceEntryIds.join(", ")));
   if (details.nonSourceEntryIds.length > 0) notes.push(noteLine("non-source", details.nonSourceEntryIds.join(", ")));
-  if (sources.length === 0 && (details.reflections.length > 0 || details.observations.length > 0 || details.matches.length > 0)) notes.push(noteLine("unavailable evidence", unavailableEvidenceMessage(details)));
+  if (sources.length === 0 && (details.reflections.length > 0 || details.observations.length > 0 || details.matches.length > 0))
+    notes.push(noteLine("unavailable evidence", unavailableEvidenceMessage(details)));
   return notes;
 }
 function formatRecallResultForTui(result, expanded) {
@@ -5268,22 +5361,39 @@ function createRecallTool(store) {
       id: Type4.String({
         description: "An id shown in compacted memory, /amnesia:view, an [amnesia \u2026] marker, a trimming marker, or a previous recall result. Must be a specific id; this tool does not search by topic."
       }),
-      lines: Type4.Optional(Type4.String({ description: 'Line range of an evicted or trimmed text, e.g. "120-200" or "120-". Not used for memory ids.' })),
-      grep: Type4.Optional(Type4.String({ description: "Regex (case-insensitive) to keep matching lines of an evicted or trimmed text, with context. Not used for memory ids." })),
-      offset: Type4.Optional(Type4.Number({ description: "Character offset of the next page, from a previous result's trailer." }))
+      lines: Type4.Optional(
+        Type4.String({
+          description: 'Line range of an evicted or trimmed text, e.g. "120-200" or "120-". Not used for memory ids.'
+        })
+      ),
+      grep: Type4.Optional(
+        Type4.String({
+          description: "Regex (case-insensitive) to keep matching lines of an evicted or trimmed text, with context. Not used for memory ids."
+        })
+      ),
+      offset: Type4.Optional(
+        Type4.Number({ description: "Character offset of the next page, from a previous result's trailer." })
+      )
     }),
     renderCall(args) {
       return new Text(formatRecallCallForTui(args.id), 0, 0);
     },
     renderResult(result, options) {
-      return new Text(formatRecallRenderedResultForTui(result, options.expanded), 0, 0);
+      return new Text(
+        formatRecallRenderedResultForTui(result, options.expanded),
+        0,
+        0
+      );
     },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const memoryId = normalizeId(params.id);
       const branchEntries = ctx.sessionManager.getBranch();
       if (!MEMORY_ID_PATTERN2.test(memoryId)) {
         const text = recallText({ ...params, id: memoryId }, branchEntries, store);
-        return { content: [{ type: "text", text }], details: void 0 };
+        return {
+          content: [{ type: "text", text }],
+          details: void 0
+        };
       }
       const result = recallMemorySources(branchEntries, memoryId);
       if (result.status === "not_found") {
