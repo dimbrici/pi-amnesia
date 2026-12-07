@@ -95,4 +95,4 @@ The guard under `src/guard/` is ported as-is from yet-another-harness and is not
 
 ## License
 
-MIT. Observational memory © elpapi42; see [LICENSE](LICENSE).
+MIT. © dimbrici (pi-amnesia) and the pi-observational-memory contributors; see [LICENSE](LICENSE).

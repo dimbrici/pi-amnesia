@@ -102,7 +102,7 @@ jobs:
           NODE
       - name: Pack and publish exact artifact
         env:
-          PACKAGE_NAME: pi-observational-memory
+          PACKAGE_NAME: pi-amnesia
           PACKAGE_VERSION: ${{ github.event.release.tag_name }}
           REGISTRY: https://registry.npmjs.org/
         run: |
