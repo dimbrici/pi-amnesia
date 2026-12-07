@@ -1826,10 +1826,19 @@ var RecordObservationsSchema = Type.Object({
 });
 var ObserverStreamError = class extends Error {
   stopReason;
-  constructor(stopReason, errorMessage) {
+  /**
+   * Set when the run recorded some observations before it failed or ran out of
+   * turns. `coversUpToId` is the last source entry (in chunk order) that a
+   * recorded observation cites: the only point up to which the partial batch
+   * may claim coverage. Entries after it were not processed and must be read
+   * again.
+   */
+  partial;
+  constructor(stopReason, errorMessage, partial) {
     super(`observer stream ended with stopReason "${stopReason}"${errorMessage ? `: ${errorMessage}` : ""}`);
     this.name = "ObserverStreamError";
     this.stopReason = stopReason;
+    this.partial = partial;
   }
 };
 function joinOrEmpty(items) {
@@ -1924,6 +1933,7 @@ ${conversation}`;
   const thinkingLevel = args.thinkingLevel ?? "low";
   const effectiveMaxTurns = args.maxTurns && args.maxTurns > 0 ? args.maxTurns : void 0;
   let turnCount = 0;
+  let truncatedByTurnLimit = false;
   const config = {
     model,
     apiKey,
@@ -1937,7 +1947,12 @@ ${conversation}`;
       finishTurn: (turn) => {
         if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
         turnCount++;
-        return turnCount >= effectiveMaxTurns ? { action: "end" } : void 0;
+        if (turnCount < effectiveMaxTurns) return void 0;
+        const content = turn.message.content;
+        if (Array.isArray(content) && content.some((block) => block?.type === "toolCall")) {
+          truncatedByTurnLimit = true;
+        }
+        return { action: "end" };
       }
     } : {}
   };
@@ -1962,7 +1977,28 @@ ${conversation}`;
     if (streamError) throw new ObserverStreamError(streamError.stopReason, streamError.errorMessage);
     return void 0;
   }
-  return Array.from(accumulated.values());
+  const observations = Array.from(accumulated.values());
+  if (streamError || truncatedByTurnLimit) {
+    const order = new Map(allowedSourceEntryIds.map((id, index) => [id, index]));
+    let coversUpToId;
+    let coversIndex = -1;
+    for (const observation of observations) {
+      for (const id of observation.sourceEntryIds) {
+        const index = order.get(id);
+        if (index !== void 0 && index > coversIndex) {
+          coversIndex = index;
+          coversUpToId = id;
+        }
+      }
+    }
+    const partial = coversUpToId ? { observations, coversUpToId } : void 0;
+    throw new ObserverStreamError(
+      streamError?.stopReason ?? "max_turns",
+      streamError?.errorMessage ?? (truncatedByTurnLimit ? "observer hit the turn limit before covering the chunk" : void 0),
+      partial
+    );
+  }
+  return observations;
 }
 
 // src/hooks/compaction-catch-up.ts
@@ -1987,18 +2023,31 @@ async function catchUpObserver(args) {
   let branch = entries;
   for (let chunkIndex = 0; chunkIndex < maxChunks && remaining.length > 0; chunkIndex++) {
     if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
-    const { text: chunk, sourceEntryIds, estimatedTokens } = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
+    const {
+      text: chunk,
+      sourceEntryIds,
+      estimatedTokens
+    } = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
     const coversUpToId = sourceEntryIds.at(-1);
     if (!chunk.trim() || !coversUpToId) break;
     const fullMemory = fullProjection(branch);
-    const memory = boundWorkerMemory(fullMemory.reflections, fullMemory.observations, resolveWorkerMemoryMaxTokens(runtime.config, contextWindow));
+    const memory = boundWorkerMemory(
+      fullMemory.reflections,
+      fullMemory.observations,
+      resolveWorkerMemoryMaxTokens(runtime.config, contextWindow)
+    );
     if (runtime.config.showWorkerNotifications && ctx.hasUI) {
       ctx.ui.notify(
         `Observational memory: observing ${sourceEntryIds.length} unobserved source entr${sourceEntryIds.length === 1 ? "y" : "ies"} (~${estimatedTokens.toLocaleString()} tokens) before compacting`,
         "info"
       );
     }
-    debugLog("compaction.catch_up.chunk", { chunkIndex, sourceEntryCount: sourceEntryIds.length, estimatedTokens, coversUpToId });
+    debugLog("compaction.catch_up.chunk", {
+      chunkIndex,
+      sourceEntryCount: sourceEntryIds.length,
+      estimatedTokens,
+      coversUpToId
+    });
     let observations;
     try {
       observations = await runObserver({
@@ -2018,6 +2067,18 @@ async function catchUpObserver(args) {
       });
     } catch (error) {
       if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
+      if (error instanceof ObserverStreamError && error.partial) {
+        const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
+        if (partialData) {
+          pi.appendEntry(OM_OBSERVATIONS_RECORDED, partialData);
+          result.chunksRecorded++;
+          debugLog("compaction.catch_up.partial", {
+            chunkIndex,
+            count: error.partial.observations.length,
+            coversUpToId: error.partial.coversUpToId
+          });
+        }
+      }
       const errorMessage = error instanceof Error ? error.message : String(error);
       debugLog("compaction.catch_up.error", { chunkIndex, errorMessage });
       if (ctx.hasUI) ctx.ui.notify(`Observational memory: catch-up observer failed: ${errorMessage}`, "warning");
@@ -2931,7 +2992,21 @@ function stageTokens(entries, customType, currentTokens, rawEstimateFn) {
   return real !== void 0 ? Math.max(raw, real) : raw;
 }
 function anyStageDue(entries, runtime, currentTokens) {
-  return stageDue(entries, runtime, currentTokens, OM_OBSERVATIONS_RECORDED, rawTokensSinceObservationCoverage, runtime.config.observeAfterTokens) || stageDue(entries, runtime, currentTokens, OM_REFLECTIONS_RECORDED, observedTokensSinceReflectionCoverage, runtime.config.reflectAfterTokens);
+  return stageDue(
+    entries,
+    runtime,
+    currentTokens,
+    OM_OBSERVATIONS_RECORDED,
+    rawTokensSinceObservationCoverage,
+    runtime.config.observeAfterTokens
+  ) || stageDue(
+    entries,
+    runtime,
+    currentTokens,
+    OM_REFLECTIONS_RECORDED,
+    observedTokensSinceReflectionCoverage,
+    runtime.config.reflectAfterTokens
+  );
 }
 function shouldNotifyWorker(runtime, ctx) {
   return runtime.config.showWorkerNotifications && ctx.hasUI;
@@ -3038,10 +3113,7 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
       id: fallback.model?.id
     });
     if (ctx.hasUI && ctx.ui) {
-      ctx.ui.notify(
-        `Observational memory: ${stage} failed (${message}); retrying with fallback model`,
-        "warning"
-      );
+      ctx.ui.notify(`Observational memory: ${stage} failed (${message}); retrying with fallback model`, "warning");
     }
     return await work(fallback);
   }
@@ -3058,10 +3130,11 @@ function registerConsolidationTrigger(pi, runtime, hooks = {}) {
     }
     if (runtime.abortConsolidation?.()) {
       debugLog("consolidation.aborted", { reason: "agent_start" });
-      if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
-        "Observational memory: memory workers paused while the agent runs (consolidateWhenIdle)",
-        "info"
-      );
+      if (shouldNotifyWorker(runtime, ctx))
+        ctx.ui?.notify(
+          "Observational memory: memory workers paused while the agent runs (consolidateWhenIdle)",
+          "info"
+        );
     }
   });
   pi.on("turn_end", (_event, ctx) => {
@@ -3106,14 +3179,20 @@ function maybeLaunchConsolidation(pi, runtime, ctx) {
     sessionManager: ctx.sessionManager
   };
   const sessionMetadata = debugSessionMetadata(ctx);
-  return runtime.launchConsolidationTask(ctx, async () => withDebugLogContext({
-    enabled: runtime.config.debugLog === true,
-    cwd: ctx.cwd,
-    ...sessionMetadata,
-    runId
-  }, async () => {
-    await runConsolidationPipeline(pi, runtime, consolidationCtx);
-  }));
+  return runtime.launchConsolidationTask(
+    ctx,
+    async () => withDebugLogContext(
+      {
+        enabled: runtime.config.debugLog === true,
+        cwd: ctx.cwd,
+        ...sessionMetadata,
+        runId
+      },
+      async () => {
+        await runConsolidationPipeline(pi, runtime, consolidationCtx);
+      }
+    )
+  );
 }
 function consolidationSignal(runtime) {
   return runtime.consolidationAbortController?.signal;
@@ -3146,7 +3225,14 @@ async function runConsolidationPipeline(pi, runtime, ctx) {
   if (wasAborted(runtime)) return;
   runtime.consolidationPhase = "dropper";
   try {
-    await runDropperStage(pi, runtime, ctx, resolver, reflectorResult.sameRunReflections, reflectorResult.effectiveReflectionCoverageId);
+    await runDropperStage(
+      pi,
+      runtime,
+      ctx,
+      resolver,
+      reflectorResult.sameRunReflections,
+      reflectorResult.effectiveReflectionCoverageId
+    );
   } catch (error) {
     if (wasAborted(runtime)) return;
     debugLog("dropper.error", { errorMessage: runtime.recordConsolidationStageError(ctx, "dropper", error) });
@@ -3154,7 +3240,12 @@ async function runConsolidationPipeline(pi, runtime, ctx) {
 }
 async function runObserverStage(pi, runtime, ctx, resolver) {
   const entries = ctx.sessionManager.getBranch();
-  const tokens = stageTokens(entries, OM_OBSERVATIONS_RECORDED, realContextTokens(ctx), rawTokensSinceObservationCoverage);
+  const tokens = stageTokens(
+    entries,
+    OM_OBSERVATIONS_RECORDED,
+    realContextTokens(ctx),
+    rawTokensSinceObservationCoverage
+  );
   if (tokens < runtime.config.observeAfterTokens) return "continue";
   const sessionMetadata = debugSessionMetadata(ctx);
   const sessionIdentity = sessionMetadata.sessionId ?? sessionMetadata.sessionFile;
@@ -3164,7 +3255,10 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
     if (sessionIdentity !== backoff.sessionIdentity || coverageId !== backoff.coverageId || tokens >= backoff.tokensAtEmpty + runtime.config.observeAfterTokens) {
       runtime.observerEmptyBackoff = void 0;
     } else {
-      debugLog("observer.empty_backoff", { tokens, resumeAtTokens: backoff.tokensAtEmpty + runtime.config.observeAfterTokens });
+      debugLog("observer.empty_backoff", {
+        tokens,
+        resumeAtTokens: backoff.tokensAtEmpty + runtime.config.observeAfterTokens
+      });
       return "continue";
     }
   }
@@ -3198,13 +3292,15 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
     });
   }
   const fullMemory = fullProjection(entries);
-  const memory = boundWorkerMemory(fullMemory.reflections, fullMemory.observations, resolveWorkerMemoryMaxTokens(runtime.config, contextWindow));
+  const memory = boundWorkerMemory(
+    fullMemory.reflections,
+    fullMemory.observations,
+    resolveWorkerMemoryMaxTokens(runtime.config, contextWindow)
+  );
   const priorReflections = memory.reflections.map(reflectionToSummaryLine);
   const priorObservations = memory.observations.map(observationToSummaryLine);
-  if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
-    `Observational memory: observer running on ~${chunkTokens.toLocaleString()}-token chunk`,
-    "info"
-  );
+  if (shouldNotifyWorker(runtime, ctx))
+    ctx.ui?.notify(`Observational memory: observer running on ~${chunkTokens.toLocaleString()}-token chunk`, "info");
   debugLog("observer.start", {
     tokens,
     chunkTokens,
@@ -3218,27 +3314,46 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
   });
   let observations;
   try {
-    observations = await runStageWithFallback(ctx, "observer", resolved, resolver, (worker) => runObserver({
-      model: worker.model,
-      apiKey: worker.apiKey,
-      headers: worker.headers,
-      env: worker.env,
-      priorReflections,
-      priorObservations,
-      chunk,
-      allowedSourceEntryIds: sourceEntryIds,
-      maxTurns: runtime.config.agentMaxTurns,
-      maxOutputTokens: runtime.config.agentMaxTokens,
-      signal: consolidationSignal(runtime),
-      thinkingLevel: workerThinkingLevel(runtime, worker),
-      modelRegistry: ctx.modelRegistry
-    }), consolidationSignal(runtime));
+    observations = await runStageWithFallback(
+      ctx,
+      "observer",
+      resolved,
+      resolver,
+      (worker) => runObserver({
+        model: worker.model,
+        apiKey: worker.apiKey,
+        headers: worker.headers,
+        env: worker.env,
+        priorReflections,
+        priorObservations,
+        chunk,
+        allowedSourceEntryIds: sourceEntryIds,
+        maxTurns: runtime.config.agentMaxTurns,
+        maxOutputTokens: runtime.config.agentMaxTokens,
+        signal: consolidationSignal(runtime),
+        thinkingLevel: workerThinkingLevel(runtime, worker),
+        modelRegistry: ctx.modelRegistry
+      }),
+      consolidationSignal(runtime)
+    );
   } catch (error) {
     if (wasAborted(runtime)) {
       debugLog("observer.aborted", { coversUpToId });
       return "abort";
     }
     if (error instanceof ObserverStreamError) {
+      if (error.partial) {
+        const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
+        if (partialData) {
+          debugLog("observer.partial", {
+            count: error.partial.observations.length,
+            coversUpToId: error.partial.coversUpToId,
+            chunkCoversUpToId: coversUpToId
+          });
+          appendEntry(pi, OM_OBSERVATIONS_RECORDED, partialData);
+          runtime.observerEmptyBackoff = void 0;
+        }
+      }
       runtime.recordConsolidationStageError(ctx, "observer", error);
       return "abort";
     }
@@ -3251,10 +3366,11 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
   if (!observations || observations.length === 0) {
     debugLog("observer.empty", { coversUpToId });
     runtime.observerEmptyBackoff = { sessionIdentity, coverageId, tokensAtEmpty: tokens };
-    if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
-      "Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
-      "info"
-    );
+    if (shouldNotifyWorker(runtime, ctx))
+      ctx.ui?.notify(
+        "Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
+        "info"
+      );
     return "continue";
   }
   runtime.observerEmptyBackoff = void 0;
@@ -3267,22 +3383,26 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
   });
   appendEntry(pi, OM_OBSERVATIONS_RECORDED, data);
   debugLog("observer.appended", { count: observations.length, coversUpToId });
-  if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
-    `Observational memory: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`,
-    "info"
-  );
+  if (shouldNotifyWorker(runtime, ctx))
+    ctx.ui?.notify(
+      `Observational memory: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`,
+      "info"
+    );
   return "continue";
 }
 async function runReflectorStage(pi, runtime, ctx, resolver) {
   const entries = ctx.sessionManager.getBranch();
-  const reflectionTokens = stageTokens(entries, OM_REFLECTIONS_RECORDED, realContextTokens(ctx), observedTokensSinceReflectionCoverage);
+  const reflectionTokens = stageTokens(
+    entries,
+    OM_REFLECTIONS_RECORDED,
+    realContextTokens(ctx),
+    observedTokensSinceReflectionCoverage
+  );
   if (reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
   const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
   if (!observationCoverageId) return { outcome: "continue", sameRunReflections: [] };
-  if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
-    `Observational memory: reflector running (~${reflectionTokens.toLocaleString()} tokens)`,
-    "info"
-  );
+  if (shouldNotifyWorker(runtime, ctx))
+    ctx.ui?.notify(`Observational memory: reflector running (~${reflectionTokens.toLocaleString()} tokens)`, "info");
   const resolved = await resolver.resolve("reflector");
   if (!resolved) return { outcome: "abort", sameRunReflections: [] };
   if (wasAborted(runtime)) {
@@ -3290,26 +3410,33 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
     return { outcome: "abort", sameRunReflections: [] };
   }
   const folded = foldLedger(entries);
-  const reflections = await runStageWithFallback(ctx, "reflector", resolved, resolver, (worker) => {
-    const reflectorMemory = boundWorkerMemory(
-      folded.reflections,
-      folded.activeObservations,
-      resolveWorkerMemoryMaxTokens(runtime.config, worker.model.contextWindow)
-    );
-    return runReflector({
-      model: worker.model,
-      apiKey: worker.apiKey,
-      headers: worker.headers,
-      env: worker.env,
-      reflections: reflectorMemory.reflections,
-      observations: reflectorMemory.observations,
-      maxTurns: runtime.config.agentMaxTurns,
-      maxOutputTokens: runtime.config.agentMaxTokens,
-      signal: consolidationSignal(runtime),
-      thinkingLevel: workerThinkingLevel(runtime, worker),
-      modelRegistry: ctx.modelRegistry
-    });
-  }, consolidationSignal(runtime));
+  const reflections = await runStageWithFallback(
+    ctx,
+    "reflector",
+    resolved,
+    resolver,
+    (worker) => {
+      const reflectorMemory = boundWorkerMemory(
+        folded.reflections,
+        folded.activeObservations,
+        resolveWorkerMemoryMaxTokens(runtime.config, worker.model.contextWindow)
+      );
+      return runReflector({
+        model: worker.model,
+        apiKey: worker.apiKey,
+        headers: worker.headers,
+        env: worker.env,
+        reflections: reflectorMemory.reflections,
+        observations: reflectorMemory.observations,
+        maxTurns: runtime.config.agentMaxTurns,
+        maxOutputTokens: runtime.config.agentMaxTokens,
+        signal: consolidationSignal(runtime),
+        thinkingLevel: workerThinkingLevel(runtime, worker),
+        modelRegistry: ctx.modelRegistry
+      });
+    },
+    consolidationSignal(runtime)
+  );
   if (wasAborted(runtime)) {
     debugLog("reflector.aborted", {});
     return { outcome: "abort", sameRunReflections: [] };
@@ -3357,10 +3484,11 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
     fullness: metrics.fullness,
     maxDropsAllowed: metrics.maxDropsAllowed
   });
-  if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
-    `Observational memory: dropper running after reflection \u2014 active observation pool ~${metrics.observationTokens.toLocaleString()} / ${metrics.targetTokens.toLocaleString()} target tokens (${Math.round(metrics.fullness * 100).toLocaleString()}%)`,
-    "info"
-  );
+  if (shouldNotifyWorker(runtime, ctx))
+    ctx.ui?.notify(
+      `Observational memory: dropper running after reflection \u2014 active observation pool ~${metrics.observationTokens.toLocaleString()} / ${metrics.targetTokens.toLocaleString()} target tokens (${Math.round(metrics.fullness * 100).toLocaleString()}%)`,
+      "info"
+    );
   const resolved = await resolver.resolve("dropper");
   if (!resolved) return "abort";
   if (wasAborted(runtime)) {
@@ -3368,28 +3496,35 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
     return "abort";
   }
   const reflectionsForDropper = mergeReflections(folded.reflections, sameRunReflections);
-  const droppedIds = await runStageWithFallback(ctx, "dropper", resolved, resolver, (worker) => {
-    const dropperMemory = boundWorkerMemory(
-      reflectionsForDropper,
-      folded.activeObservations,
-      resolveWorkerMemoryMaxTokens(runtime.config, worker.model.contextWindow),
-      { observationsFrom: "oldest" }
-    );
-    return runDropper({
-      model: worker.model,
-      apiKey: worker.apiKey,
-      headers: worker.headers,
-      env: worker.env,
-      reflections: dropperMemory.reflections,
-      observations: dropperMemory.observations,
-      targetTokens: runtime.config.observationsPoolTargetTokens,
-      maxTurns: runtime.config.agentMaxTurns,
-      maxOutputTokens: runtime.config.agentMaxTokens,
-      signal: consolidationSignal(runtime),
-      thinkingLevel: workerThinkingLevel(runtime, worker),
-      modelRegistry: ctx.modelRegistry
-    });
-  }, consolidationSignal(runtime));
+  const droppedIds = await runStageWithFallback(
+    ctx,
+    "dropper",
+    resolved,
+    resolver,
+    (worker) => {
+      const dropperMemory = boundWorkerMemory(
+        reflectionsForDropper,
+        folded.activeObservations,
+        resolveWorkerMemoryMaxTokens(runtime.config, worker.model.contextWindow),
+        { observationsFrom: "oldest" }
+      );
+      return runDropper({
+        model: worker.model,
+        apiKey: worker.apiKey,
+        headers: worker.headers,
+        env: worker.env,
+        reflections: dropperMemory.reflections,
+        observations: dropperMemory.observations,
+        targetTokens: runtime.config.observationsPoolTargetTokens,
+        maxTurns: runtime.config.agentMaxTurns,
+        maxOutputTokens: runtime.config.agentMaxTokens,
+        signal: consolidationSignal(runtime),
+        thinkingLevel: workerThinkingLevel(runtime, worker),
+        modelRegistry: ctx.modelRegistry
+      });
+    },
+    consolidationSignal(runtime)
+  );
   if (wasAborted(runtime)) {
     debugLog("dropper.aborted", {});
     return "abort";

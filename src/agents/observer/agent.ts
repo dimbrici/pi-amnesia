@@ -71,10 +71,23 @@ type RecordObservationsArgs = Static<typeof RecordObservationsSchema>;
  */
 export class ObserverStreamError extends Error {
 	readonly stopReason: string;
-	constructor(stopReason: string, errorMessage?: string) {
+	/**
+	 * Set when the run recorded some observations before it failed or ran out of
+	 * turns. `coversUpToId` is the last source entry (in chunk order) that a
+	 * recorded observation cites: the only point up to which the partial batch
+	 * may claim coverage. Entries after it were not processed and must be read
+	 * again.
+	 */
+	readonly partial?: { observations: Observation[]; coversUpToId: string };
+	constructor(
+		stopReason: string,
+		errorMessage?: string,
+		partial?: { observations: Observation[]; coversUpToId: string },
+	) {
 		super(`observer stream ended with stopReason "${stopReason}"${errorMessage ? `: ${errorMessage}` : ""}`);
 		this.name = "ObserverStreamError";
 		this.stopReason = stopReason;
+		this.partial = partial;
 	}
 }
 
@@ -196,6 +209,8 @@ ${conversation}`;
 	const thinkingLevel = args.thinkingLevel ?? "low";
 	const effectiveMaxTurns = args.maxTurns && args.maxTurns > 0 ? args.maxTurns : undefined;
 	let turnCount = 0;
+	// True when the turn limit ended the loop while the model still wanted to call the tool.
+	let truncatedByTurnLimit = false;
 	const config: AgentLoopConfig = {
 		model,
 		apiKey,
@@ -210,7 +225,12 @@ ${conversation}`;
 					finishTurn: (turn) => {
 						if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
 						turnCount++;
-						return turnCount >= effectiveMaxTurns ? { action: "end" } : undefined;
+						if (turnCount < effectiveMaxTurns) return undefined;
+						const content = (turn.message as { content?: unknown }).content;
+						if (Array.isArray(content) && content.some((block) => (block as { type?: string })?.type === "toolCall")) {
+							truncatedByTurnLimit = true;
+						}
+						return { action: "end" };
 					},
 				}
 			: {}),
@@ -241,5 +261,30 @@ ${conversation}`;
 		if (streamError) throw new ObserverStreamError(streamError.stopReason, streamError.errorMessage);
 		return undefined;
 	}
-	return Array.from(accumulated.values());
+	const observations = Array.from(accumulated.values());
+	if (streamError || truncatedByTurnLimit) {
+		// A partial run must not look like a complete one: callers append a
+		// coverage marker for the whole chunk on success, which would claim
+		// entries no observer turn processed.
+		const order = new Map(allowedSourceEntryIds.map((id, index) => [id, index]));
+		let coversUpToId: string | undefined;
+		let coversIndex = -1;
+		for (const observation of observations) {
+			for (const id of observation.sourceEntryIds) {
+				const index = order.get(id);
+				if (index !== undefined && index > coversIndex) {
+					coversIndex = index;
+					coversUpToId = id;
+				}
+			}
+		}
+		const partial = coversUpToId ? { observations, coversUpToId } : undefined;
+		throw new ObserverStreamError(
+			streamError?.stopReason ?? "max_turns",
+			streamError?.errorMessage ??
+				(truncatedByTurnLimit ? "observer hit the turn limit before covering the chunk" : undefined),
+			partial,
+		);
+	}
+	return observations;
 }

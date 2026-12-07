@@ -1,20 +1,21 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import { runObserver } from "../agents/observer/agent.js";
+import { ObserverStreamError, runObserver } from "../agents/observer/agent.js";
 import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens } from "../config.js";
 import { debugLog } from "../debug-log.js";
 import type { Runtime } from "../runtime.js";
 import { serializeSourceAddressedBranchEntries } from "../serialize.js";
 import {
-	OM_OBSERVATIONS_RECORDED,
 	boundWorkerMemory,
 	buildObservationsRecordedData,
+	type Entry,
 	fullProjection,
 	isSourceEntry,
 	latestCoverageIndex,
+	type Observation,
+	OM_OBSERVATIONS_RECORDED,
 	observationToSummaryLine,
 	reflectionToSummaryLine,
-	type Entry,
 	type UnobservedSourceSpan,
 } from "../session-ledger/index.js";
 
@@ -75,21 +76,34 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 	for (let chunkIndex = 0; chunkIndex < maxChunks && remaining.length > 0; chunkIndex++) {
 		if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
 
-		const { text: chunk, sourceEntryIds, estimatedTokens } = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
+		const {
+			text: chunk,
+			sourceEntryIds,
+			estimatedTokens,
+		} = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
 		const coversUpToId = sourceEntryIds.at(-1);
 		if (!chunk.trim() || !coversUpToId) break;
 
 		const fullMemory = fullProjection(branch);
-		const memory = boundWorkerMemory(fullMemory.reflections, fullMemory.observations, resolveWorkerMemoryMaxTokens(runtime.config, contextWindow));
+		const memory = boundWorkerMemory(
+			fullMemory.reflections,
+			fullMemory.observations,
+			resolveWorkerMemoryMaxTokens(runtime.config, contextWindow),
+		);
 		if (runtime.config.showWorkerNotifications && ctx.hasUI) {
 			ctx.ui.notify(
 				`Observational memory: observing ${sourceEntryIds.length} unobserved source entr${sourceEntryIds.length === 1 ? "y" : "ies"} (~${estimatedTokens.toLocaleString()} tokens) before compacting`,
 				"info",
 			);
 		}
-		debugLog("compaction.catch_up.chunk", { chunkIndex, sourceEntryCount: sourceEntryIds.length, estimatedTokens, coversUpToId });
+		debugLog("compaction.catch_up.chunk", {
+			chunkIndex,
+			sourceEntryCount: sourceEntryIds.length,
+			estimatedTokens,
+			coversUpToId,
+		});
 
-		let observations;
+		let observations: Observation[] | undefined;
 		try {
 			observations = await runObserver({
 				model: resolved.model as any,
@@ -108,13 +122,28 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 			});
 		} catch (error) {
 			if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
+			if (error instanceof ObserverStreamError && error.partial) {
+				// Keep the batch the failed run did record, but claim coverage only up to
+				// the last entry a recorded observation cites; the rest is re-read.
+				const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
+				if (partialData) {
+					pi.appendEntry(OM_OBSERVATIONS_RECORDED, partialData);
+					result.chunksRecorded++;
+					debugLog("compaction.catch_up.partial", {
+						chunkIndex,
+						count: error.partial.observations.length,
+						coversUpToId: error.partial.coversUpToId,
+					});
+				}
+			}
 			const errorMessage = error instanceof Error ? error.message : String(error);
 			debugLog("compaction.catch_up.error", { chunkIndex, errorMessage });
 			if (ctx.hasUI) ctx.ui.notify(`Observational memory: catch-up observer failed: ${errorMessage}`, "warning");
 			return { ...result, stoppedBecause: "error" };
 		}
 
-		const data = observations && observations.length > 0 ? buildObservationsRecordedData(observations, coversUpToId) : undefined;
+		const data =
+			observations && observations.length > 0 ? buildObservationsRecordedData(observations, coversUpToId) : undefined;
 		if (!data) {
 			debugLog("compaction.catch_up.empty", { chunkIndex, coversUpToId });
 			return { ...result, stoppedBecause: "empty" };
