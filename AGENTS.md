@@ -36,6 +36,18 @@ must be byte-for-byte unchanged (covered by `tests/runtime.test.ts` and `tests/c
 branch that moved and changed `src/` also needs a merge + rebuild). Keep the output's `.ts`
 extension and the host packages external — `scripts/build.js` explains why.
 
+## Commits and hooks
+
+Conventional Commits, enforced by commitlint in the commit-msg hook and in CI. Never add AI attribution
+(`Co-authored-by`/`Signed-off-by`/`Generated with` naming an AI tool, or AI session links):
+`scripts/check-ai-attribution.mjs` rejects the commit. Hooks live in `lefthook.yml`; `CONTRIBUTING.md` has the rest.
+
+## Commits and hooks
+
+Conventional Commits, enforced by commitlint in the commit-msg hook and in CI. Never add AI attribution
+(`Co-authored-by`/`Signed-off-by`/`Generated with` naming an AI tool, or AI session links):
+`scripts/check-ai-attribution.mjs` rejects the commit. Hooks live in `lefthook.yml`; `CONTRIBUTING.md` has the rest.
+
 ## Eviction (pi-amnesia)
 
 `src/evict/plan.ts` is pure: it reads the branch and returns `context_edit` drafts; `src/hooks/eviction-hook.ts`
