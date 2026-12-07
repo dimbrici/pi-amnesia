@@ -1,23 +1,22 @@
-import { agentLoop, type AgentContext, type AgentLoopConfig, type AgentTool } from "@earendil-works/pi-agent-core";
+import { type AgentContext, type AgentLoopConfig, type AgentTool, agentLoop } from "@earendil-works/pi-agent-core";
 import type { Message, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { Type } from "@earendil-works/pi-ai";
-import type { Static } from "typebox";
+import { type Static, Type } from "typebox";
 import { debugLog } from "../../debug-log.js";
 import { hashId } from "../../ids.js";
-import { logAgentStreamError } from "../stream-errors.js";
-import { resolveWorkerStreamSimple, type StreamableModelRegistry, type WorkerStreamSimple } from "../worker-stream.js";
 import { AGENT_LOOP_MAX_TOKENS, boundedMaxTokens } from "../../model-budget.js";
 import { truncateRecordContent } from "../../serialize.js";
-import { REFLECTOR_SYSTEM } from "./prompts.js";
+import { type Observation, type Reflection, reflectionToSummaryLine } from "../../session-ledger/index.js";
 import { estimateStringTokens } from "../../tokens.js";
-import { reflectionToSummaryLine, type Observation, type Reflection } from "../../session-ledger/index.js";
 import {
 	coverageTierForObservation,
+	type ReflectionCoverageTier,
 	reflectionCoverageMap,
 	summarizeCoverageByRelevance,
 	summarizeCoverageTransitionsByRelevance,
-	type ReflectionCoverageTier,
 } from "../dropper/coverage.js";
+import { logAgentStreamError } from "../stream-errors.js";
+import { resolveWorkerStreamSimple, type StreamableModelRegistry, type WorkerStreamSimple } from "../worker-stream.js";
+import { REFLECTOR_SYSTEM } from "./prompts.js";
 
 export class ReflectorStreamError extends Error {
 	readonly stopReason: string;
@@ -61,10 +60,7 @@ function joinOrEmpty(items: string[]): string {
 	return items.length ? items.join("\n") : "(none yet)";
 }
 
-export function observationToReflectorLine(
-	observation: Observation,
-	coverage: ReflectionCoverageTier,
-): string {
+export function observationToReflectorLine(observation: Observation, coverage: ReflectionCoverageTier): string {
 	return `[${observation.id}] ${observation.timestamp} [${observation.relevance}] [coverage: ${coverage}] ${observation.content}`;
 }
 
@@ -77,7 +73,14 @@ export function summarizeSupportIdCounts(reflections: readonly Reflection[]): {
 	histogram: Record<string, number>;
 } {
 	if (reflections.length === 0) {
-		return { reflectionCount: 0, totalSupportIds: 0, minSupportIds: 0, maxSupportIds: 0, averageSupportIds: 0, histogram: {} };
+		return {
+			reflectionCount: 0,
+			totalSupportIds: 0,
+			minSupportIds: 0,
+			maxSupportIds: 0,
+			averageSupportIds: 0,
+			histogram: {},
+		};
 	}
 	const counts = reflections.map((reflection) => reflection.supportingObservationIds.length);
 	const totalSupportIds = counts.reduce((sum, count) => sum + count, 0);
@@ -151,7 +154,10 @@ export async function runReflector(args: RunReflectorArgs): Promise<Reflection[]
 			let rejected = 0;
 			for (const proposal of params.reflections) {
 				const content = normalizeReflectionContent(proposal.content);
-				const supportingObservationIds = normalizeSupportingObservationIds(proposal.supportingObservationIds, allowedObservationIds);
+				const supportingObservationIds = normalizeSupportingObservationIds(
+					proposal.supportingObservationIds,
+					allowedObservationIds,
+				);
 				if (!content || !supportingObservationIds) {
 					rejected++;
 					continue;
@@ -173,7 +179,12 @@ export async function runReflector(args: RunReflectorArgs): Promise<Reflection[]
 			duplicateReflectionCount += duplicates;
 			rejectedReflectionCount += rejected;
 			return {
-				content: [{ type: "text", text: `Recorded ${added} reflection${added === 1 ? "" : "s"}; ${duplicates} duplicate${duplicates === 1 ? "" : "s"}; ${rejected} rejected. Total this run: ${accumulated.size}.` }],
+				content: [
+					{
+						type: "text",
+						text: `Recorded ${added} reflection${added === 1 ? "" : "s"}; ${duplicates} duplicate${duplicates === 1 ? "" : "s"}; ${rejected} rejected. Total this run: ${accumulated.size}.`,
+					},
+				],
 				details: { added, duplicates, rejected, total: accumulated.size },
 			};
 		},
@@ -200,11 +211,11 @@ export async function runReflector(args: RunReflectorArgs): Promise<Reflection[]
 		...(reasoning && thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {}),
 		...(effectiveMaxTurns !== undefined
 			? {
-				finishTurn: (turn) => {
-					if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
-					return ++turnCount >= effectiveMaxTurns ? { action: "end" } : undefined;
-				},
-			}
+					finishTurn: (turn) => {
+						if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
+						return ++turnCount >= effectiveMaxTurns ? { action: "end" } : undefined;
+					},
+				}
 			: {}),
 	};
 
@@ -227,17 +238,23 @@ export async function runReflector(args: RunReflectorArgs): Promise<Reflection[]
 	}
 	await stream.result();
 	const acceptedReflections = Array.from(accumulated.values());
-	if (acceptedReflections.length === 0 && streamError) throw new ReflectorStreamError(streamError.stopReason, streamError.errorMessage);
+	if (acceptedReflections.length === 0 && streamError)
+		throw new ReflectorStreamError(streamError.stopReason, streamError.errorMessage);
 	const afterCoverageById = reflectionCoverageMap(observations, [...reflections, ...acceptedReflections]);
 	debugLog("reflector.result", {
-		reason: acceptedReflections.length > 0 ? "accepted_nonempty" : toolCallCount === 0 ? "no_tool_call" : "all_filtered",
+		reason:
+			acceptedReflections.length > 0 ? "accepted_nonempty" : toolCallCount === 0 ? "no_tool_call" : "all_filtered",
 		toolCallCount,
 		rawProposedReflectionCount,
 		acceptedReflectionCount,
 		duplicateReflectionCount,
 		rejectedReflectionCount,
 		acceptedSupportIdCounts: summarizeSupportIdCounts(acceptedReflections),
-		coverageTransitionsByRelevance: summarizeCoverageTransitionsByRelevance(observations, coverageById, afterCoverageById),
+		coverageTransitionsByRelevance: summarizeCoverageTransitionsByRelevance(
+			observations,
+			coverageById,
+			afterCoverageById,
+		),
 	});
 	return acceptedReflections.length > 0 ? acceptedReflections : undefined;
 }

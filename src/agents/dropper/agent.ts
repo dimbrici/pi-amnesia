@@ -1,33 +1,32 @@
-import { agentLoop, type AgentContext, type AgentLoopConfig, type AgentTool } from "@earendil-works/pi-agent-core";
+import { type AgentContext, type AgentLoopConfig, type AgentTool, agentLoop } from "@earendil-works/pi-agent-core";
 import type { Message, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { Type } from "@earendil-works/pi-ai";
-import type { Static } from "typebox";
+import { type Static, Type } from "typebox";
 import { debugLog } from "../../debug-log.js";
 import { AGENT_LOOP_MAX_TOKENS, boundedMaxTokens } from "../../model-budget.js";
+import { type Observation, type Reflection, reflectionToSummaryLine } from "../../session-ledger/index.js";
 import { logAgentStreamError } from "../stream-errors.js";
 import { resolveWorkerStreamSimple, type StreamableModelRegistry, type WorkerStreamSimple } from "../worker-stream.js";
-import { reflectionToSummaryLine, type Observation, type Reflection } from "../../session-ledger/index.js";
-import { DROPPER_SYSTEM } from "./prompts.js";
 import {
-	REFLECTION_COVERAGE_DROP_RANK,
 	coverageTierForObservation,
+	observationToDropperLine,
+	REFLECTION_COVERAGE_DROP_RANK,
 	reflectionCoverageMap,
 	summarizeCoverageByRelevance,
 	summarizeCoverageByRelevanceForIds,
-	observationToDropperLine,
 } from "./coverage.js";
 import { observationPoolMetrics } from "./pool.js";
+import { DROPPER_SYSTEM } from "./prompts.js";
+
+export type {
+	CoverageSummaryByRelevance,
+	CoverageTransitionSummaryByRelevance,
+	ReflectionCoverageTier,
+} from "./coverage.js";
 export {
-	maxDropCountForPool,
-	observationPoolFullness,
-	observationPoolMetrics,
-} from "./pool.js";
-export type { ObservationPoolMetrics } from "./pool.js";
-export {
-	REFLECTION_COVERAGE_TIERS,
 	coverageTierForObservation,
 	emptyCoverageSummaryByRelevance,
 	observationToDropperLine,
+	REFLECTION_COVERAGE_TIERS,
 	reflectionCoverageMap,
 	reflectionCoverageTierForCount,
 	reflectionSupportCounts,
@@ -35,7 +34,12 @@ export {
 	summarizeCoverageByRelevanceForIds,
 	summarizeCoverageTransitionsByRelevance,
 } from "./coverage.js";
-export type { CoverageSummaryByRelevance, CoverageTransitionSummaryByRelevance, ReflectionCoverageTier } from "./coverage.js";
+export type { ObservationPoolMetrics } from "./pool.js";
+export {
+	maxDropCountForPool,
+	observationPoolFullness,
+	observationPoolMetrics,
+} from "./pool.js";
 
 export class DropperStreamError extends Error {
 	readonly stopReason: string;
@@ -83,10 +87,13 @@ function joinOrEmpty(items: string[]): string {
 }
 
 function relevanceCounts(observations: readonly Observation[]): Record<Observation["relevance"], number> {
-	return observations.reduce<Record<Observation["relevance"], number>>((counts, observation) => {
-		counts[observation.relevance]++;
-		return counts;
-	}, { low: 0, medium: 0, high: 0, critical: 0 });
+	return observations.reduce<Record<Observation["relevance"], number>>(
+		(counts, observation) => {
+			counts[observation.relevance]++;
+			return counts;
+		},
+		{ low: 0, medium: 0, high: 0, critical: 0 },
+	);
 }
 
 export function normalizeDropObservationIds(
@@ -130,13 +137,16 @@ export function selectDropCandidates(
 
 	return Array.from(firstProposalIndex.entries())
 		.map(([id, index]) => ({ id, index, observation: byId.get(id) }))
-		.filter((candidate): candidate is { id: string; index: number; observation: Observation } =>
-			candidate.observation !== undefined
+		.filter(
+			(candidate): candidate is { id: string; index: number; observation: Observation } =>
+				candidate.observation !== undefined,
 		)
 		.sort((a, b) => {
-			const coverageDelta = REFLECTION_COVERAGE_DROP_RANK[coverageTierForObservation(a.observation, coverageById)]
-				- REFLECTION_COVERAGE_DROP_RANK[coverageTierForObservation(b.observation, coverageById)];
-			const relevanceDelta = RELEVANCE_DROP_RANK[a.observation.relevance] - RELEVANCE_DROP_RANK[b.observation.relevance];
+			const coverageDelta =
+				REFLECTION_COVERAGE_DROP_RANK[coverageTierForObservation(a.observation, coverageById)] -
+				REFLECTION_COVERAGE_DROP_RANK[coverageTierForObservation(b.observation, coverageById)];
+			const relevanceDelta =
+				RELEVANCE_DROP_RANK[a.observation.relevance] - RELEVANCE_DROP_RANK[b.observation.relevance];
 			const ageDelta = timestampRank(a.observation.timestamp) - timestampRank(b.observation.timestamp);
 			return coverageDelta || relevanceDelta || ageDelta || a.index - b.index;
 		})
@@ -239,7 +249,12 @@ export async function runDropper(args: RunDropperArgs): Promise<string[] | undef
 				maxDropsAllowed,
 			});
 			return {
-				content: [{ type: "text", text: `Queued ${added} drop candidate${added === 1 ? "" : "s"}. Candidates this run: ${proposedDropIds.length}. Maximum drops allowed: ${maxDropsAllowed}.` }],
+				content: [
+					{
+						type: "text",
+						text: `Queued ${added} drop candidate${added === 1 ? "" : "s"}. Candidates this run: ${proposedDropIds.length}. Maximum drops allowed: ${maxDropsAllowed}.`,
+					},
+				],
 				details: { added, totalCandidates: proposedDropIds.length, maxDropsAllowed },
 			};
 		},
@@ -267,11 +282,11 @@ export async function runDropper(args: RunDropperArgs): Promise<string[] | undef
 		...(reasoning && thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {}),
 		...(effectiveMaxTurns !== undefined
 			? {
-				finishTurn: (turn) => {
-					if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
-					return ++turnCount >= effectiveMaxTurns ? { action: "end" } : undefined;
-				},
-			}
+					finishTurn: (turn) => {
+						if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
+						return ++turnCount >= effectiveMaxTurns ? { action: "end" } : undefined;
+					},
+				}
 			: {}),
 	};
 
@@ -294,14 +309,16 @@ export async function runDropper(args: RunDropperArgs): Promise<string[] | undef
 	}
 	await stream.result();
 	const droppedIds = selectDropCandidates(proposedDropIds, observations, maxDropsAllowed, reflections);
-	if (droppedIds.length === 0 && streamError) throw new DropperStreamError(streamError.stopReason, streamError.errorMessage);
-	const reason = droppedIds.length > 0
-		? "selected_nonempty"
-		: toolCallCount === 0
-			? "no_tool_call"
-			: proposedDropIds.length === 0
-				? "all_filtered"
-				: "selected_empty";
+	if (droppedIds.length === 0 && streamError)
+		throw new DropperStreamError(streamError.stopReason, streamError.errorMessage);
+	const reason =
+		droppedIds.length > 0
+			? "selected_nonempty"
+			: toolCallCount === 0
+				? "no_tool_call"
+				: proposedDropIds.length === 0
+					? "all_filtered"
+					: "selected_empty";
 	const selectedDropTokens = droppedIds.reduce((sum, id) => sum + (allowed.get(id)?.tokenCount ?? 0), 0);
 	debugLog("dropper.result", {
 		reason,
