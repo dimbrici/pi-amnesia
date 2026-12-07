@@ -40,6 +40,12 @@ export function* branchTexts(entries: Entry[]): Generator<string> {
 			yield* blockTexts(entry.content);
 			continue;
 		}
+		if (entry.type === "context_edit") {
+			// The text pi sends after an edit (e.g. an eviction marker) is what a guard cut can hide.
+			const replacement = (entry as { replacement?: { content?: unknown } }).replacement;
+			yield* blockTexts(replacement?.content);
+			continue;
+		}
 		if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
 		const message = entry.message as { content?: unknown; output?: unknown };
 		yield* blockTexts(message.content);
