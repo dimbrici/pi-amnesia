@@ -69,10 +69,45 @@ function textOnly(content: unknown): string {
 		.join("\n");
 }
 
+/** Shape of pi's BashExecutionMessage (not exported from pi's entry point). */
+type BashExecutionMessage = {
+	role: "bashExecution";
+	command?: string;
+	output?: string;
+	exitCode?: number | null;
+	cancelled?: boolean;
+	truncated?: boolean;
+	timestamp?: number;
+	excludeFromContext?: boolean;
+};
+
+/** Mirrors pi's bashExecutionToText: the command, its output and how it ended. */
+function bashExecutionText(msg: BashExecutionMessage): string {
+	let text = `Ran \`${msg.command ?? ""}\`\n`;
+	text += msg.output ? `\`\`\`\n${msg.output}\n\`\`\`` : "(no output)";
+	if (msg.cancelled) text += "\n\n(command cancelled)";
+	else if (msg.exitCode !== null && msg.exitCode !== undefined && msg.exitCode !== 0) {
+		text += `\n\nCommand exited with code ${msg.exitCode}`;
+	}
+	if (msg.truncated) text += "\n\n[output truncated]";
+	return text;
+}
+
+function asBashExecution(msg: unknown): BashExecutionMessage | undefined {
+	if (typeof msg !== "object" || msg === null) return undefined;
+	return (msg as { role?: unknown }).role === "bashExecution" ? (msg as BashExecutionMessage) : undefined;
+}
+
 export function serializeConversation(messages: Message[]): string {
 	return messages
 		.map((msg): string | null => {
 			const time = formatTimestamp(msg.timestamp);
+			const bash = asBashExecution(msg);
+			if (bash) {
+				// `!!cmd` runs never enter the model's context, so there is nothing to preserve.
+				if (bash.excludeFromContext) return null;
+				return `[User bash @ ${time}]: ${bashExecutionText(bash)}`;
+			}
 			if (msg.role === "user") {
 				const text = textOnly(msg.content);
 				return `[User @ ${time}]: ${text}`;
@@ -239,6 +274,11 @@ function renderRecallMessage(entry: RenderableEntry): string | null {
 	if (!entry.message || typeof entry.message !== "object") return null;
 	const msg = entry.message as Message;
 	const time = formatRecallTimestamp(msg.timestamp, entry.timestamp);
+	const bash = asBashExecution(msg);
+	if (bash) {
+		const note = bash.excludeFromContext ? " (excluded from context)" : "";
+		return `[User bash${note} @ ${time}]: ${bashExecutionText(bash)}`;
+	}
 	if (msg.role === "user") {
 		return `[User @ ${time}]: ${textAndPlaceholders(msg.content)}`;
 	}
