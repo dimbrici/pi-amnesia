@@ -1,9 +1,9 @@
 import { type AgentContext, type AgentLoopConfig, type AgentTool, agentLoop } from "@earendil-works/pi-agent-core";
 import type { Message, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { type Static, Type } from "typebox";
-import { debugLog } from "../../debug-log.js";
 import { AGENT_LOOP_MAX_TOKENS, boundedMaxTokens } from "../../model-budget.js";
 import { type Observation, type Reflection, reflectionToSummaryLine } from "../../session-ledger/index.js";
+import { agentLog } from "../log.js";
 import { logAgentStreamError } from "../stream-errors.js";
 import { resolveWorkerStreamSimple, type StreamableModelRegistry, type WorkerStreamSimple } from "../worker-stream.js";
 import {
@@ -162,7 +162,7 @@ export async function runDropper(args: RunDropperArgs): Promise<string[] | undef
 	const { observationTokens, fullness, tokensOverTarget, maxDropsAllowed } = metrics;
 	const coverageById = reflectionCoverageMap(observations, reflections);
 	const coverageSummaryByRelevance = summarizeCoverageByRelevance(observations, coverageById);
-	debugLog("dropper.agent_start", {
+	agentLog("dropper.agent_start", {
 		activeObservationCount: observations.length,
 		reflectionCount: reflections.length,
 		observationTokens,
@@ -174,7 +174,7 @@ export async function runDropper(args: RunDropperArgs): Promise<string[] | undef
 		coverageSummaryByRelevance,
 	});
 	if (maxDropsAllowed <= 0) {
-		debugLog("dropper.result", {
+		agentLog("dropper.result", {
 			reason: "not_over_target",
 			toolCallCount: 0,
 			rawRequestedIdsCount: 0,
@@ -237,7 +237,7 @@ export async function runDropper(args: RunDropperArgs): Promise<string[] | undef
 				}
 				added++;
 			}
-			debugLog("dropper.tool_call", {
+			agentLog("dropper.tool_call", {
 				toolCallCount,
 				rawRequestedIdsCount: params.ids.length,
 				acceptedIdsCount: added,
@@ -320,7 +320,7 @@ export async function runDropper(args: RunDropperArgs): Promise<string[] | undef
 					? "all_filtered"
 					: "selected_empty";
 	const selectedDropTokens = droppedIds.reduce((sum, id) => sum + (allowed.get(id)?.tokenCount ?? 0), 0);
-	debugLog("dropper.result", {
+	agentLog("dropper.result", {
 		reason,
 		toolCallCount,
 		rawRequestedIdsCount,

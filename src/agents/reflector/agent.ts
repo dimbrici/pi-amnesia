@@ -1,7 +1,6 @@
 import { type AgentContext, type AgentLoopConfig, type AgentTool, agentLoop } from "@earendil-works/pi-agent-core";
 import type { Message, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { type Static, Type } from "typebox";
-import { debugLog } from "../../debug-log.js";
 import { hashId } from "../../ids.js";
 import { AGENT_LOOP_MAX_TOKENS, boundedMaxTokens } from "../../model-budget.js";
 import { truncateRecordContent } from "../../serialize.js";
@@ -14,6 +13,7 @@ import {
 	summarizeCoverageByRelevance,
 	summarizeCoverageTransitionsByRelevance,
 } from "../dropper/coverage.js";
+import { agentLog } from "../log.js";
 import { logAgentStreamError } from "../stream-errors.js";
 import { resolveWorkerStreamSimple, type StreamableModelRegistry, type WorkerStreamSimple } from "../worker-stream.js";
 import { REFLECTOR_SYSTEM } from "./prompts.js";
@@ -126,7 +126,7 @@ export async function runReflector(args: RunReflectorArgs): Promise<Reflection[]
 	if (observations.length === 0) return undefined;
 
 	const coverageById = reflectionCoverageMap(observations, reflections);
-	debugLog("reflector.agent_start", {
+	agentLog("reflector.agent_start", {
 		activeObservationCount: observations.length,
 		reflectionCount: reflections.length,
 		coverageSummaryByRelevance: summarizeCoverageByRelevance(observations, coverageById),
@@ -241,7 +241,7 @@ export async function runReflector(args: RunReflectorArgs): Promise<Reflection[]
 	if (acceptedReflections.length === 0 && streamError)
 		throw new ReflectorStreamError(streamError.stopReason, streamError.errorMessage);
 	const afterCoverageById = reflectionCoverageMap(observations, [...reflections, ...acceptedReflections]);
-	debugLog("reflector.result", {
+	agentLog("reflector.result", {
 		reason:
 			acceptedReflections.length > 0 ? "accepted_nonempty" : toolCallCount === 0 ? "no_tool_call" : "all_filtered",
 		toolCallCount,
