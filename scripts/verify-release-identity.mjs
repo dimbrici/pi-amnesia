@@ -2,13 +2,13 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
 const fail = (message) => {
-  throw new Error(message);
+	throw new Error(message);
 };
 
 const required = (name) => {
-  const value = process.env[name];
-  if (!value) fail(`${name} is required.`);
-  return value;
+	const value = process.env[name];
+	if (!value) fail(`${name} is required.`);
+	return value;
 };
 
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
@@ -24,7 +24,7 @@ if (event.action !== "published") fail(`Expected a published release event, got 
 if (!release || release.draft || release.prerelease) fail("Only stable, published releases can publish this package.");
 if (release.tag_name !== tag) fail("Release tag does not match the workflow input.");
 if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(tag)) {
-  fail(`Release tag ${tag} is not a stable numeric version.`);
+	fail(`Release tag ${tag} is not a stable numeric version.`);
 }
 
 const packageJson = JSON.parse(readFileSync("package.json", "utf8"));
@@ -35,13 +35,13 @@ const expectedRepositoryUrl = `git+https://github.com/${expectedRepository}.git`
 if (packageJson.name !== "pi-amnesia") fail(`Unexpected package name: ${packageJson.name}.`);
 if (packageJson.version !== tag) fail(`package.json version ${packageJson.version} does not match tag ${tag}.`);
 if (lockRoot?.name !== packageJson.name || lockRoot?.version !== tag) {
-  fail("package-lock.json root name or version does not match package.json.");
+	fail("package-lock.json root name or version does not match package.json.");
 }
 if (repository !== expectedRepositoryUrl) fail(`Unexpected repository URL: ${repository}.`);
 
 const tagCommit = git("rev-parse", `${tag}^{commit}`);
 const headCommit = git("rev-parse", "HEAD");
 if (tagCommit !== headCommit || tagCommit !== releaseSha) {
-  fail("The checked-out commit does not match the release tag and event SHA.");
+	fail("The checked-out commit does not match the release tag and event SHA.");
 }
-execFileSync("git", ["merge-base", "--is-ancestor", tagCommit, "origin/master"], { stdio: "inherit" });
+execFileSync("git", ["merge-base", "--is-ancestor", tagCommit, "origin/main"], { stdio: "inherit" });

@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: npm-publish-pi-observational-memory
+  group: npm-publish-pi-amnesia
   cancel-in-progress: false
   queue: max
 
@@ -26,11 +26,11 @@ jobs:
           node-version: 24.16.0
       - name: Verify release identity
         env:
-          EXPECTED_REPOSITORY: elpapi42/pi-observational-memory
+          EXPECTED_REPOSITORY: dimbrici/pi-amnesia
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           RELEASE_SHA: ${{ github.sha }}
         run: |
-          git fetch --no-tags origin master:refs/remotes/origin/master
+          git fetch --no-tags origin main:refs/remotes/origin/main
           node scripts/verify-release-identity.mjs
       - name: Verify npm version
         run: |
@@ -84,11 +84,11 @@ jobs:
           node-version: 24.16.0
       - name: Verify release identity
         env:
-          EXPECTED_REPOSITORY: elpapi42/pi-observational-memory
+          EXPECTED_REPOSITORY: dimbrici/pi-amnesia
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           RELEASE_SHA: ${{ github.sha }}
         run: |
-          git fetch --no-tags origin master:refs/remotes/origin/master
+          git fetch --no-tags origin main:refs/remotes/origin/main
           node scripts/verify-release-identity.mjs
       - name: Verify npm version
         run: |
