@@ -487,7 +487,8 @@ function realContextTokensAfterCompaction(entries, compactionIdx) {
   return void 0;
 }
 function realContextTokensAtCoverage(entries, coverageIdx) {
-  for (let i = coverageIdx; i >= 0; i--) {
+  const floor = findLastCompactionIndex(entries);
+  for (let i = coverageIdx; i > floor; i--) {
     const t = validAssistantContextTokens(entries[i]);
     if (t !== void 0) return t;
   }

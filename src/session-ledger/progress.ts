@@ -200,7 +200,9 @@ export function realContextTokensAfterCompaction(entries: Entry[], compactionIdx
  * full context as "growth" and re-fire stages every turn.
  */
 export function realContextTokensAtCoverage(entries: Entry[], coverageIdx: number): number | undefined {
-	for (let i = coverageIdx; i >= 0; i--) {
+	// Usage at/before the latest compaction is pre-compaction scale: never a baseline.
+	const floor = findLastCompactionIndex(entries);
+	for (let i = coverageIdx; i > floor; i--) {
 		const t = validAssistantContextTokens(entries[i]);
 		if (t !== undefined) return t;
 	}
