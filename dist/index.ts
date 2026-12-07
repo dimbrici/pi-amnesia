@@ -2001,301 +2001,6 @@ ${conversation}`;
   return observations;
 }
 
-// src/hooks/compaction-catch-up.ts
-async function catchUpObserver(args) {
-  const { pi, runtime, ctx, entries, gap, maxChunks, signal } = args;
-  const result = { chunksRecorded: 0 };
-  if (maxChunks <= 0) return result;
-  const resolved = await runtime.resolveModel({
-    model: ctx.model,
-    modelRegistry: ctx.modelRegistry,
-    hasUI: ctx.hasUI,
-    ui: ctx.ui
-  });
-  if (!resolved.ok) {
-    debugLog("compaction.catch_up.model_unavailable", { reason: resolved.reason });
-    return { ...result, stoppedBecause: "model_unavailable" };
-  }
-  const contextWindow = resolved.model.contextWindow;
-  const maxChunkTokens = resolveObserverChunkMaxTokens(runtime.config, contextWindow);
-  const frontierIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
-  let remaining = entries.slice(frontierIndex + 1, gap.lastIndex + 1).filter(isSourceEntry);
-  let branch = entries;
-  for (let chunkIndex = 0; chunkIndex < maxChunks && remaining.length > 0; chunkIndex++) {
-    if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
-    const {
-      text: chunk,
-      sourceEntryIds,
-      estimatedTokens
-    } = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
-    const coversUpToId = sourceEntryIds.at(-1);
-    if (!chunk.trim() || !coversUpToId) break;
-    const fullMemory = fullProjection(branch);
-    const memory = boundWorkerMemory(
-      fullMemory.reflections,
-      fullMemory.observations,
-      resolveWorkerMemoryMaxTokens(runtime.config, contextWindow)
-    );
-    if (runtime.config.showWorkerNotifications && ctx.hasUI) {
-      ctx.ui.notify(
-        `Observational memory: observing ${sourceEntryIds.length} unobserved source entr${sourceEntryIds.length === 1 ? "y" : "ies"} (~${estimatedTokens.toLocaleString()} tokens) before compacting`,
-        "info"
-      );
-    }
-    debugLog("compaction.catch_up.chunk", {
-      chunkIndex,
-      sourceEntryCount: sourceEntryIds.length,
-      estimatedTokens,
-      coversUpToId
-    });
-    let observations;
-    try {
-      observations = await runObserver({
-        model: resolved.model,
-        apiKey: resolved.apiKey,
-        headers: resolved.headers,
-        env: resolved.env,
-        priorReflections: memory.reflections.map(reflectionToSummaryLine),
-        priorObservations: memory.observations.map(observationToSummaryLine),
-        chunk,
-        allowedSourceEntryIds: sourceEntryIds,
-        signal,
-        maxTurns: runtime.config.agentMaxTurns,
-        maxOutputTokens: runtime.config.agentMaxTokens,
-        thinkingLevel: runtime.config.model?.thinking ?? "low",
-        modelRegistry: ctx.modelRegistry
-      });
-    } catch (error) {
-      if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
-      if (error instanceof ObserverStreamError && error.partial) {
-        const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
-        if (partialData) {
-          pi.appendEntry(OM_OBSERVATIONS_RECORDED, partialData);
-          result.chunksRecorded++;
-          debugLog("compaction.catch_up.partial", {
-            chunkIndex,
-            count: error.partial.observations.length,
-            coversUpToId: error.partial.coversUpToId
-          });
-        }
-      }
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      debugLog("compaction.catch_up.error", { chunkIndex, errorMessage });
-      if (ctx.hasUI) ctx.ui.notify(`Observational memory: catch-up observer failed: ${errorMessage}`, "warning");
-      return { ...result, stoppedBecause: "error" };
-    }
-    const data = observations && observations.length > 0 ? buildObservationsRecordedData(observations, coversUpToId) : void 0;
-    if (!data) {
-      debugLog("compaction.catch_up.empty", { chunkIndex, coversUpToId });
-      return { ...result, stoppedBecause: "empty" };
-    }
-    pi.appendEntry(OM_OBSERVATIONS_RECORDED, data);
-    result.chunksRecorded++;
-    debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations.length, coversUpToId });
-    const coveredIndex = entries.findIndex((entry) => entry.id === coversUpToId);
-    remaining = remaining.filter((entry) => entries.indexOf(entry) > coveredIndex);
-    branch = ctx.sessionManager?.getBranch?.() ?? branch;
-  }
-  if (remaining.length > 0 && !result.stoppedBecause) result.stoppedBecause = "max_chunks";
-  return result;
-}
-
-// src/hooks/compaction-hook.ts
-var DEFAULT_OBSERVATIONS_POOL_MAX_TOKENS = 2e4;
-function observationsPoolMaxTokens(runtime) {
-  const value = runtime.config.observationsPoolMaxTokens;
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : DEFAULT_OBSERVATIONS_POOL_MAX_TOKENS;
-}
-var CUT_POINT_ROLES = /* @__PURE__ */ new Set(["user", "assistant", "bashExecution", "custom", "branchSummary", "compactionSummary"]);
-function isCutPointEntry(entry) {
-  if (entry.type === "compaction") return false;
-  try {
-    return sessionEntryToContextMessages(entry).some((message) => CUT_POINT_ROLES.has(message.role));
-  } catch {
-    return false;
-  }
-}
-function findCutPointAtOrBefore(entries, index, startIndex) {
-  for (let i = Math.min(index, entries.length - 1); i >= startIndex && i >= 0; i--) {
-    if (isCutPointEntry(entries[i])) return i;
-  }
-  return -1;
-}
-function resolveCompactionCut(entries, firstKeptEntryId, options) {
-  const cutIndex = entryIndexForId(entries, firstKeptEntryId);
-  if (cutIndex === -1) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
-  const gap = unobservedSourceSpanBefore(entries, cutIndex);
-  if (!gap) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
-  if (options.reason === "overflow") return { kind: "delegate", reason: "overflow recovery", gap };
-  const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
-  if (!coverageMarkerId) return { kind: "delegate", reason: "no observation coverage", gap };
-  const rangeStart = compactionRangeStartIndex(entries);
-  const coverageIndex2 = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
-  if (coverageIndex2 < rangeStart) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
-  const safeCutIndex = findCutPointAtOrBefore(entries, gap.firstIndex, rangeStart);
-  if (safeCutIndex <= rangeStart) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
-  const freedTokens = rawTokensAfterIndex(entries, rangeStart - 1) - rawTokensAfterIndex(entries, safeCutIndex - 1);
-  if (freedTokens <= 0) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
-  const retainedTokens = rawTokensAfterIndex(entries, safeCutIndex - 1);
-  if (retainedTokens > options.maxRetainedTokens) {
-    return {
-      kind: "delegate",
-      reason: `retaining ~${retainedTokens.toLocaleString()} tokens exceeds the ~${options.maxRetainedTokens.toLocaleString()}-token budget`,
-      gap
-    };
-  }
-  return {
-    kind: "cut",
-    cut: { firstKeptEntryId: entries[safeCutIndex].id, foldThroughEntryId: coverageMarkerId },
-    gap,
-    retainedTokens
-  };
-}
-function gapLabel(gap) {
-  return `${gap.entryCount} source entr${gap.entryCount === 1 ? "y" : "ies"} (~${gap.tokens.toLocaleString()} tokens)`;
-}
-function debugContext(runtime, ctx) {
-  let sessionId;
-  let sessionFile;
-  try {
-    const manager = ctx.sessionManager;
-    sessionId = manager?.getSessionId?.();
-    sessionFile = manager?.getSessionFile?.();
-  } catch {
-  }
-  return {
-    enabled: runtime.config.debugLog === true,
-    cwd: ctx.cwd,
-    sessionId,
-    sessionFile,
-    runId: `compaction-${Date.now().toString(36)}`
-  };
-}
-async function handleCompaction(pi, event, ctx, runtime) {
-  const { preparation, branchEntries } = event;
-  const { firstKeptEntryId, tokensBefore } = preparation;
-  let entries = branchEntries;
-  const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : void 0;
-  const maxRetainedTokens = resolveCompactionMaxRetainedTokens(runtime.config, contextWindow);
-  const summaryMaxTokens = resolveCompactionSummaryMaxTokens(runtime.config, contextWindow);
-  const reason = event.reason;
-  let resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
-  if (resolution.gap && runtime.config.compactionCatchUpMaxChunks > 0 && !runtime.consolidationInFlight && latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED) !== void 0) {
-    const catchUp = await catchUpObserver({
-      pi,
-      runtime,
-      ctx,
-      entries,
-      gap: resolution.gap,
-      maxChunks: runtime.config.compactionCatchUpMaxChunks,
-      signal: event.signal
-    });
-    debugLog("compaction.catch_up", { ...catchUp, gapEntries: resolution.gap.entryCount, gapTokens: resolution.gap.tokens });
-    if (catchUp.chunksRecorded > 0) {
-      entries = ctx.sessionManager?.getBranch?.() ?? entries;
-      resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
-    }
-  }
-  let projection;
-  let summary = "";
-  if (resolution.kind === "cut") {
-    projection = buildCompactionProjection(
-      entries,
-      resolution.cut.foldThroughEntryId,
-      { observationsPoolMaxTokens: observationsPoolMaxTokens(runtime) }
-    );
-    const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, { maxTokens: summaryMaxTokens });
-    summary = rendered.text;
-    const hadRecords = projection.reflections.length + projection.observations.length > 0;
-    if (hadRecords && rendered.reflections.length + rendered.observations.length === 0) {
-      debugLog("compaction.summary_budget_empty", {
-        summaryMaxTokens,
-        reflections: projection.reflections.length,
-        observations: projection.observations.length
-      });
-      if (ctx.hasUI) {
-        ctx.ui.notify(
-          `Observational memory: no memory record fits the ~${summaryMaxTokens.toLocaleString()}-token summary budget; delegating to Pi's native summarizer`,
-          "warning"
-        );
-      }
-      summary = "";
-    }
-    if (resolution.gap && resolution.retainedTokens !== void 0) {
-      const summaryTokens = estimateStringTokens(summary);
-      const afterTokens = resolution.retainedTokens + summaryTokens;
-      if (afterTokens > maxRetainedTokens) {
-        resolution = {
-          kind: "delegate",
-          gap: resolution.gap,
-          reason: `retaining ~${resolution.retainedTokens.toLocaleString()} tokens plus a ~${summaryTokens.toLocaleString()}-token memory summary exceeds the ~${maxRetainedTokens.toLocaleString()}-token budget`
-        };
-      }
-    }
-  }
-  if (resolution.gap) {
-    debugLog("compaction.observer_behind", {
-      proposedFirstKeptEntryId: firstKeptEntryId,
-      unobservedEntries: resolution.gap.entryCount,
-      unobservedTokens: resolution.gap.tokens,
-      outcome: resolution.kind,
-      ...resolution.kind === "cut" ? {
-        firstKeptEntryId: resolution.cut.firstKeptEntryId,
-        foldThroughEntryId: resolution.cut.foldThroughEntryId,
-        retainedTokens: resolution.retainedTokens,
-        summaryTokens: estimateStringTokens(summary),
-        maxRetainedTokens
-      } : { reason: resolution.reason }
-    });
-  }
-  if (resolution.kind === "delegate") {
-    if (ctx.hasUI) {
-      ctx.ui.notify(
-        `Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut and they cannot be retained (${resolution.reason}); delegating to Pi's native summarizer`,
-        "warning"
-      );
-    }
-    return void 0;
-  }
-  if (!projection || summary.length === 0) {
-    return void 0;
-  }
-  if (resolution.gap && ctx.hasUI) {
-    ctx.ui.notify(
-      `Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut; keeping them in context until they are observed`,
-      "info"
-    );
-  }
-  return {
-    compaction: {
-      summary,
-      firstKeptEntryId: resolution.cut.firstKeptEntryId,
-      tokensBefore,
-      details: projection.details
-    }
-  };
-}
-function registerCompactionHook(pi, runtime) {
-  pi.on("session_before_compact", async (event, ctx) => {
-    if (runtime.compactHookInFlight) {
-      if (ctx.hasUI) {
-        ctx.ui.notify(
-          "Observational memory: another compaction is already in progress; cancelling duplicate",
-          "warning"
-        );
-      }
-      return { cancel: true };
-    }
-    runtime.compactHookInFlight = true;
-    try {
-      runtime.ensureConfig(ctx.cwd);
-      return await withDebugLogContext(debugContext(runtime, ctx), () => handleCompaction(pi, event, ctx, runtime));
-    } finally {
-      runtime.compactHookInFlight = false;
-    }
-  });
-}
-
 // src/agents/dropper/agent.ts
 import { agentLoop as agentLoop2 } from "@earendil-works/pi-agent-core";
 import { Type as Type2 } from "typebox";
@@ -3539,6 +3244,313 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
   });
   if (data) appendEntry(pi, OM_OBSERVATIONS_DROPPED, data);
   return "continue";
+}
+
+// src/hooks/compaction-catch-up.ts
+async function catchUpObserver(args) {
+  const { pi, runtime, ctx, entries, gap, maxChunks, signal } = args;
+  const result = { chunksRecorded: 0 };
+  if (maxChunks <= 0) return result;
+  const workerCtx = {
+    cwd: ctx.cwd,
+    hasUI: ctx.hasUI,
+    ui: ctx.ui,
+    model: ctx.model,
+    modelRegistry: ctx.modelRegistry,
+    getContextUsage: ctx.getContextUsage,
+    sessionManager: ctx.sessionManager
+  };
+  const resolver = makeModelResolver(runtime, workerCtx);
+  const resolved = await resolver.resolve("observer");
+  if (!resolved) {
+    debugLog("compaction.catch_up.model_unavailable", {});
+    return { ...result, stoppedBecause: "model_unavailable" };
+  }
+  const contextWindow = observerChunkContextWindow(runtime, workerCtx, resolved);
+  const maxChunkTokens = resolveObserverChunkMaxTokens(runtime.config, contextWindow);
+  const frontierIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+  let remaining = entries.slice(frontierIndex + 1, gap.lastIndex + 1).filter(isSourceEntry);
+  let branch = entries;
+  for (let chunkIndex = 0; chunkIndex < maxChunks && remaining.length > 0; chunkIndex++) {
+    if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
+    const {
+      text: chunk,
+      sourceEntryIds,
+      estimatedTokens
+    } = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
+    const coversUpToId = sourceEntryIds.at(-1);
+    if (!chunk.trim() || !coversUpToId) break;
+    const fullMemory = fullProjection(branch);
+    const memory = boundWorkerMemory(
+      fullMemory.reflections,
+      fullMemory.observations,
+      resolveWorkerMemoryMaxTokens(runtime.config, contextWindow)
+    );
+    if (runtime.config.showWorkerNotifications && ctx.hasUI) {
+      ctx.ui.notify(
+        `Observational memory: observing ${sourceEntryIds.length} unobserved source entr${sourceEntryIds.length === 1 ? "y" : "ies"} (~${estimatedTokens.toLocaleString()} tokens) before compacting`,
+        "info"
+      );
+    }
+    debugLog("compaction.catch_up.chunk", {
+      chunkIndex,
+      sourceEntryCount: sourceEntryIds.length,
+      estimatedTokens,
+      coversUpToId
+    });
+    let observations;
+    try {
+      observations = await runStageWithFallback(
+        workerCtx,
+        "observer",
+        resolved,
+        resolver,
+        (worker) => runObserver({
+          model: worker.model,
+          apiKey: worker.apiKey,
+          headers: worker.headers,
+          env: worker.env,
+          priorReflections: memory.reflections.map(reflectionToSummaryLine),
+          priorObservations: memory.observations.map(observationToSummaryLine),
+          chunk,
+          allowedSourceEntryIds: sourceEntryIds,
+          signal,
+          maxTurns: runtime.config.agentMaxTurns,
+          maxOutputTokens: runtime.config.agentMaxTokens,
+          thinkingLevel: workerThinkingLevel(runtime, worker),
+          modelRegistry: ctx.modelRegistry
+        }),
+        signal
+      );
+    } catch (error) {
+      if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
+      if (error instanceof ObserverStreamError && error.partial) {
+        const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
+        if (partialData) {
+          pi.appendEntry(OM_OBSERVATIONS_RECORDED, partialData);
+          result.chunksRecorded++;
+          debugLog("compaction.catch_up.partial", {
+            chunkIndex,
+            count: error.partial.observations.length,
+            coversUpToId: error.partial.coversUpToId
+          });
+        }
+      }
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      debugLog("compaction.catch_up.error", { chunkIndex, errorMessage });
+      if (ctx.hasUI) ctx.ui.notify(`Observational memory: catch-up observer failed: ${errorMessage}`, "warning");
+      return { ...result, stoppedBecause: "error" };
+    }
+    const data = observations && observations.length > 0 ? buildObservationsRecordedData(observations, coversUpToId) : void 0;
+    if (!data) {
+      debugLog("compaction.catch_up.empty", { chunkIndex, coversUpToId });
+      return { ...result, stoppedBecause: "empty" };
+    }
+    pi.appendEntry(OM_OBSERVATIONS_RECORDED, data);
+    result.chunksRecorded++;
+    debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations.length, coversUpToId });
+    const coveredIndex = entries.findIndex((entry) => entry.id === coversUpToId);
+    remaining = remaining.filter((entry) => entries.indexOf(entry) > coveredIndex);
+    branch = ctx.sessionManager?.getBranch?.() ?? branch;
+  }
+  if (remaining.length > 0 && !result.stoppedBecause) result.stoppedBecause = "max_chunks";
+  return result;
+}
+
+// src/hooks/compaction-hook.ts
+var DEFAULT_OBSERVATIONS_POOL_MAX_TOKENS = 2e4;
+function observationsPoolMaxTokens(runtime) {
+  const value = runtime.config.observationsPoolMaxTokens;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : DEFAULT_OBSERVATIONS_POOL_MAX_TOKENS;
+}
+var CUT_POINT_ROLES = /* @__PURE__ */ new Set(["user", "assistant", "bashExecution", "custom", "branchSummary", "compactionSummary"]);
+function isCutPointEntry(entry) {
+  if (entry.type === "compaction") return false;
+  try {
+    return sessionEntryToContextMessages(entry).some((message) => CUT_POINT_ROLES.has(message.role));
+  } catch {
+    return false;
+  }
+}
+function findCutPointAtOrBefore(entries, index, startIndex) {
+  for (let i = Math.min(index, entries.length - 1); i >= startIndex && i >= 0; i--) {
+    if (isCutPointEntry(entries[i])) return i;
+  }
+  return -1;
+}
+function resolveCompactionCut(entries, firstKeptEntryId, options) {
+  const cutIndex = entryIndexForId(entries, firstKeptEntryId);
+  if (cutIndex === -1) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
+  const gap = unobservedSourceSpanBefore(entries, cutIndex);
+  if (!gap) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
+  if (options.reason === "overflow") return { kind: "delegate", reason: "overflow recovery", gap };
+  const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+  if (!coverageMarkerId) return { kind: "delegate", reason: "no observation coverage", gap };
+  const rangeStart = compactionRangeStartIndex(entries);
+  const coverageIndex2 = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+  if (coverageIndex2 < rangeStart) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
+  const safeCutIndex = findCutPointAtOrBefore(entries, gap.firstIndex, rangeStart);
+  if (safeCutIndex <= rangeStart) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
+  const freedTokens = rawTokensAfterIndex(entries, rangeStart - 1) - rawTokensAfterIndex(entries, safeCutIndex - 1);
+  if (freedTokens <= 0) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
+  const retainedTokens = rawTokensAfterIndex(entries, safeCutIndex - 1);
+  if (retainedTokens > options.maxRetainedTokens) {
+    return {
+      kind: "delegate",
+      reason: `retaining ~${retainedTokens.toLocaleString()} tokens exceeds the ~${options.maxRetainedTokens.toLocaleString()}-token budget`,
+      gap
+    };
+  }
+  return {
+    kind: "cut",
+    cut: { firstKeptEntryId: entries[safeCutIndex].id, foldThroughEntryId: coverageMarkerId },
+    gap,
+    retainedTokens
+  };
+}
+function gapLabel(gap) {
+  return `${gap.entryCount} source entr${gap.entryCount === 1 ? "y" : "ies"} (~${gap.tokens.toLocaleString()} tokens)`;
+}
+function debugContext(runtime, ctx) {
+  let sessionId;
+  let sessionFile;
+  try {
+    const manager = ctx.sessionManager;
+    sessionId = manager?.getSessionId?.();
+    sessionFile = manager?.getSessionFile?.();
+  } catch {
+  }
+  return {
+    enabled: runtime.config.debugLog === true,
+    cwd: ctx.cwd,
+    sessionId,
+    sessionFile,
+    runId: `compaction-${Date.now().toString(36)}`
+  };
+}
+async function handleCompaction(pi, event, ctx, runtime) {
+  const { preparation, branchEntries } = event;
+  const { firstKeptEntryId, tokensBefore } = preparation;
+  let entries = branchEntries;
+  const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : void 0;
+  const maxRetainedTokens = resolveCompactionMaxRetainedTokens(runtime.config, contextWindow);
+  const summaryMaxTokens = resolveCompactionSummaryMaxTokens(runtime.config, contextWindow);
+  const reason = event.reason;
+  let resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
+  if (resolution.gap && runtime.config.compactionCatchUpMaxChunks > 0 && !runtime.consolidationInFlight && latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED) !== void 0) {
+    const catchUp = await catchUpObserver({
+      pi,
+      runtime,
+      ctx,
+      entries,
+      gap: resolution.gap,
+      maxChunks: runtime.config.compactionCatchUpMaxChunks,
+      signal: event.signal
+    });
+    debugLog("compaction.catch_up", { ...catchUp, gapEntries: resolution.gap.entryCount, gapTokens: resolution.gap.tokens });
+    if (catchUp.chunksRecorded > 0) {
+      entries = ctx.sessionManager?.getBranch?.() ?? entries;
+      resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
+    }
+  }
+  let projection;
+  let summary = "";
+  if (resolution.kind === "cut") {
+    projection = buildCompactionProjection(
+      entries,
+      resolution.cut.foldThroughEntryId,
+      { observationsPoolMaxTokens: observationsPoolMaxTokens(runtime) }
+    );
+    const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, { maxTokens: summaryMaxTokens });
+    summary = rendered.text;
+    const hadRecords = projection.reflections.length + projection.observations.length > 0;
+    if (hadRecords && rendered.reflections.length + rendered.observations.length === 0) {
+      debugLog("compaction.summary_budget_empty", {
+        summaryMaxTokens,
+        reflections: projection.reflections.length,
+        observations: projection.observations.length
+      });
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          `Observational memory: no memory record fits the ~${summaryMaxTokens.toLocaleString()}-token summary budget; delegating to Pi's native summarizer`,
+          "warning"
+        );
+      }
+      summary = "";
+    }
+    if (resolution.gap && resolution.retainedTokens !== void 0) {
+      const summaryTokens = estimateStringTokens(summary);
+      const afterTokens = resolution.retainedTokens + summaryTokens;
+      if (afterTokens > maxRetainedTokens) {
+        resolution = {
+          kind: "delegate",
+          gap: resolution.gap,
+          reason: `retaining ~${resolution.retainedTokens.toLocaleString()} tokens plus a ~${summaryTokens.toLocaleString()}-token memory summary exceeds the ~${maxRetainedTokens.toLocaleString()}-token budget`
+        };
+      }
+    }
+  }
+  if (resolution.gap) {
+    debugLog("compaction.observer_behind", {
+      proposedFirstKeptEntryId: firstKeptEntryId,
+      unobservedEntries: resolution.gap.entryCount,
+      unobservedTokens: resolution.gap.tokens,
+      outcome: resolution.kind,
+      ...resolution.kind === "cut" ? {
+        firstKeptEntryId: resolution.cut.firstKeptEntryId,
+        foldThroughEntryId: resolution.cut.foldThroughEntryId,
+        retainedTokens: resolution.retainedTokens,
+        summaryTokens: estimateStringTokens(summary),
+        maxRetainedTokens
+      } : { reason: resolution.reason }
+    });
+  }
+  if (resolution.kind === "delegate") {
+    if (ctx.hasUI) {
+      ctx.ui.notify(
+        `Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut and they cannot be retained (${resolution.reason}); delegating to Pi's native summarizer`,
+        "warning"
+      );
+    }
+    return void 0;
+  }
+  if (!projection || summary.length === 0) {
+    return void 0;
+  }
+  if (resolution.gap && ctx.hasUI) {
+    ctx.ui.notify(
+      `Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut; keeping them in context until they are observed`,
+      "info"
+    );
+  }
+  return {
+    compaction: {
+      summary,
+      firstKeptEntryId: resolution.cut.firstKeptEntryId,
+      tokensBefore,
+      details: projection.details
+    }
+  };
+}
+function registerCompactionHook(pi, runtime) {
+  pi.on("session_before_compact", async (event, ctx) => {
+    if (runtime.compactHookInFlight) {
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          "Observational memory: another compaction is already in progress; cancelling duplicate",
+          "warning"
+        );
+      }
+      return { cancel: true };
+    }
+    runtime.compactHookInFlight = true;
+    try {
+      runtime.ensureConfig(ctx.cwd);
+      return await withDebugLogContext(debugContext(runtime, ctx), () => handleCompaction(pi, event, ctx, runtime));
+    } finally {
+      runtime.compactHookInFlight = false;
+    }
+  });
 }
 
 // src/evict/markers.ts

@@ -34,7 +34,7 @@ import {
 
 type ResolvedModel = Extract<ResolveResult, { ok: true }>;
 
-type ConsolidationCtx = {
+export type ConsolidationCtx = {
 	cwd: string;
 	hasUI: boolean;
 	ui?: { notify: (message: string, type?: "warning" | "info" | "error") => void };
@@ -173,7 +173,7 @@ function workerHeadersFor(ctx: ConsolidationCtx, resolved: ResolvedModel): Resol
 }
 
 /** Thinking level for the worker call: the fallback's own setting wins when the fallback is active. */
-function workerThinkingLevel(runtime: Runtime, resolved: ResolvedModel) {
+export function workerThinkingLevel(runtime: Runtime, resolved: ResolvedModel) {
 	if (resolved.fallbackUsed === true) {
 		return runtime.config.fallbackModel?.thinking ?? runtime.config.model?.thinking ?? "low";
 	}
@@ -188,7 +188,7 @@ function workerThinkingLevel(runtime: Runtime, resolved: ResolvedModel) {
  * make the retry fail for a reason the fallback cannot fix. When no fallback is
  * configured this is exactly the primary model's window.
  */
-function observerChunkContextWindow(
+export function observerChunkContextWindow(
 	runtime: Runtime,
 	ctx: ConsolidationCtx,
 	resolved: ResolvedModel,
@@ -207,13 +207,13 @@ function observerChunkContextWindow(
 	return Math.min(usablePrimary, usableFallback);
 }
 
-type ModelResolver = {
+export type ModelResolver = {
 	resolve: (stage: ConsolidationPhase) => Promise<ResolvedModel | undefined>;
 	/** Resolve the configured fallback, caching it for the rest of the pass. */
 	resolveFallback: (stage: ConsolidationPhase) => Promise<ResolvedModel | undefined>;
 };
 
-function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolver {
+export function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolver {
 	let cached: ResolveResult | undefined;
 	// Once the fallback proves usable, keep it for the rest of the pass so later
 	// stages do not re-pay a known-broken primary.
@@ -279,7 +279,7 @@ function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolv
  * is final. The last error thrown is what the caller sees, so the existing
  * stream-error classification and failure recording stay intact.
  */
-async function runStageWithFallback<T>(
+export async function runStageWithFallback<T>(
 	ctx: ConsolidationCtx,
 	stage: ConsolidationPhase,
 	resolved: ResolvedModel,

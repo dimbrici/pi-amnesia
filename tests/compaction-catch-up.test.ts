@@ -9,7 +9,13 @@ vi.mock("../src/agents/observer/agent.js", async (importOriginal) => ({
 
 import { registerCompactionHook } from "../src/hooks/compaction-hook.js";
 import { OM_OBSERVATIONS_RECORDED } from "../src/session-ledger/index.js";
-import { compactionEntry, observation, observationsRecordedEntry, rawMessage, type TestEntry } from "./fixtures/session.js";
+import {
+	compactionEntry,
+	observation,
+	observationsRecordedEntry,
+	rawMessage,
+	type TestEntry,
+} from "./fixtures/session.js";
 
 function userMessage(id: string, text = `user ${id}`): TestEntry {
 	return rawMessage(id, text);
@@ -63,14 +69,17 @@ function setup(args: {
 			handler = cb;
 		}),
 		appendEntry: vi.fn((customType: string, data: unknown) => {
-			entries = [...entries, {
-				type: "custom",
-				id: `appended-${pi.appendEntry.mock.calls.length}`,
-				parentId: entries.at(-1)?.id ?? null,
-				timestamp: "2026-05-02T10:00:00.000Z",
-				customType,
-				data,
-			}];
+			entries = [
+				...entries,
+				{
+					type: "custom",
+					id: `appended-${pi.appendEntry.mock.calls.length}`,
+					parentId: entries.at(-1)?.id ?? null,
+					timestamp: "2026-05-02T10:00:00.000Z",
+					customType,
+					data,
+				},
+			];
 		}),
 	};
 	const runtime = {
@@ -85,9 +94,11 @@ function setup(args: {
 		},
 		compactHookInFlight: false,
 		consolidationInFlight: args.consolidationInFlight ?? false,
-		resolveModel: vi.fn(async () => (args.resolveOk === false
-			? { ok: false, reason: "no model" }
-			: { ok: true, model: { provider: "gtr7", id: "memory", contextWindow: 65536 }, apiKey: "key" })),
+		resolveModel: vi.fn(async () =>
+			args.resolveOk === false
+				? { ok: false, reason: "no model" }
+				: { ok: true, model: { provider: "gtr7", id: "memory", contextWindow: 65536 }, apiKey: "key" },
+		),
 		ensureConfig: vi.fn(),
 	};
 	registerCompactionHook(pi as any, runtime as any);
@@ -100,13 +111,17 @@ function setup(args: {
 		modelRegistry: {},
 		sessionManager: { getBranch: vi.fn(() => entries) },
 	};
-	const run = (firstKeptEntryId: string) => handler!({
-		preparation: { firstKeptEntryId, tokensBefore: 123 },
-		branchEntries: args.entries,
-		reason: "threshold",
-		willRetry: false,
-		signal: new AbortController().signal,
-	}, ctx);
+	const run = (firstKeptEntryId: string) =>
+		handler!(
+			{
+				preparation: { firstKeptEntryId, tokensBefore: 123 },
+				branchEntries: args.entries,
+				reason: "threshold",
+				willRetry: false,
+				signal: new AbortController().signal,
+			},
+			ctx,
+		);
 	return { pi, runtime, ctx, run, getEntries: () => entries };
 }
 
@@ -120,16 +135,21 @@ describe("compaction hook synchronous catch-up", () => {
 		mockAgents.runObserver.mockResolvedValueOnce([gapObs]);
 		const { run, pi, runtime, ctx } = setup({ entries: laggingBranch() });
 
-		const result = await run("u2") as any;
+		const result = (await run("u2")) as any;
 
 		expect(runtime.resolveModel).toHaveBeenCalledTimes(1);
 		expect(mockAgents.runObserver).toHaveBeenCalledTimes(1);
-		expect(mockAgents.runObserver).toHaveBeenCalledWith(expect.objectContaining({
-			allowedSourceEntryIds: ["t1", "a2"],
-			maxOutputTokens: 8192,
-			thinkingLevel: "off",
-		}));
-		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, { observations: [gapObs], coversUpToId: "a2" });
+		expect(mockAgents.runObserver).toHaveBeenCalledWith(
+			expect.objectContaining({
+				allowedSourceEntryIds: ["t1", "a2"],
+				maxOutputTokens: 8192,
+				thinkingLevel: "off",
+			}),
+		);
+		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, {
+			observations: [gapObs],
+			coversUpToId: "a2",
+		});
 		expect(result.compaction.firstKeptEntryId).toBe("u2");
 		expect(result.compaction.details.observations.map((obs: any) => obs.id)).toEqual([
 			"aaaaaaaaaaaa",
@@ -147,7 +167,7 @@ describe("compaction hook synchronous catch-up", () => {
 		mockAgents.runObserver.mockResolvedValueOnce([]);
 		const { run, pi } = setup({ entries: laggingBranch() });
 
-		const result = await run("u2") as any;
+		const result = (await run("u2")) as any;
 
 		expect(pi.appendEntry).not.toHaveBeenCalled();
 		expect(result.compaction.firstKeptEntryId).toBe("a1");
@@ -157,11 +177,14 @@ describe("compaction hook synchronous catch-up", () => {
 		mockAgents.runObserver.mockRejectedValueOnce(new Error("Connection error."));
 		const { run, pi, ctx } = setup({ entries: laggingBranch() });
 
-		const result = await run("u2") as any;
+		const result = (await run("u2")) as any;
 
 		expect(pi.appendEntry).not.toHaveBeenCalled();
 		expect(result.compaction.firstKeptEntryId).toBe("a1");
-		expect(ctx.ui.notify).toHaveBeenCalledWith("Observational memory: catch-up observer failed: Connection error.", "warning");
+		expect(ctx.ui.notify).toHaveBeenCalledWith(
+			"Observational memory: catch-up observer failed: Connection error.",
+			"warning",
+		);
 	});
 
 	it("covers one chunk when the chunk cap stops it, then retains the rest", async () => {
@@ -170,10 +193,13 @@ describe("compaction hook synchronous catch-up", () => {
 		// t1 alone exceeds the minimum chunk budget, so each chunk carries one entry.
 		const { run, pi } = setup({ entries: laggingBranch("x".repeat(4000)), maxChunks: 1, observerChunkMaxTokens: 256 });
 
-		const result = await run("u2") as any;
+		const result = (await run("u2")) as any;
 
 		expect(mockAgents.runObserver).toHaveBeenCalledTimes(1);
-		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, expect.objectContaining({ coversUpToId: "t1" }));
+		expect(pi.appendEntry).toHaveBeenCalledWith(
+			OM_OBSERVATIONS_RECORDED,
+			expect.objectContaining({ coversUpToId: "t1" }),
+		);
 		// a2 is still unobserved: the cut lands on it and it stays in context.
 		expect(result.compaction.firstKeptEntryId).toBe("a2");
 	});
@@ -184,10 +210,14 @@ describe("compaction hook synchronous catch-up", () => {
 		// An assistant message with no content renders nothing and is never part
 		// of a chunk; it must not count as a leftover after coverage passes it.
 		const entries = laggingBranch();
-		entries.splice(5, 0, rawMessage("empty", "", { message: { role: "assistant", content: [], stopReason: "aborted" } }));
+		entries.splice(
+			5,
+			0,
+			rawMessage("empty", "", { message: { role: "assistant", content: [], stopReason: "aborted" } }),
+		);
 		const { run } = setup({ entries, maxChunks: 1 });
 
-		const result = await run("u2") as any;
+		const result = (await run("u2")) as any;
 
 		expect(result.compaction.firstKeptEntryId).toBe("u2");
 	});
@@ -195,7 +225,7 @@ describe("compaction hook synchronous catch-up", () => {
 	it("does nothing when disabled", async () => {
 		const { run, runtime } = setup({ entries: laggingBranch(), maxChunks: 0 });
 
-		const result = await run("u2") as any;
+		const result = (await run("u2")) as any;
 
 		expect(runtime.resolveModel).not.toHaveBeenCalled();
 		expect(mockAgents.runObserver).not.toHaveBeenCalled();
@@ -205,7 +235,7 @@ describe("compaction hook synchronous catch-up", () => {
 	it("does not run while a background consolidation is in flight", async () => {
 		const { run, runtime } = setup({ entries: laggingBranch(), consolidationInFlight: true });
 
-		const result = await run("u2") as any;
+		const result = (await run("u2")) as any;
 
 		expect(runtime.resolveModel).not.toHaveBeenCalled();
 		expect(result.compaction.firstKeptEntryId).toBe("a1");
@@ -224,11 +254,49 @@ describe("compaction hook synchronous catch-up", () => {
 	it("falls back when the memory model is unavailable", async () => {
 		const { run, pi } = setup({ entries: laggingBranch(), resolveOk: false });
 
-		const result = await run("u2") as any;
+		const result = (await run("u2")) as any;
 
 		expect(mockAgents.runObserver).not.toHaveBeenCalled();
 		expect(pi.appendEntry).not.toHaveBeenCalled();
 		expect(result.compaction.firstKeptEntryId).toBe("a1");
+	});
+});
+
+describe("catch-up reuses the background fallback model path", () => {
+	it("retries a failed chunk once with the fallback model and its thinking level", async () => {
+		const gapObs = observation("cccccccccccc", { sourceEntryIds: ["t1", "a2"], tokenCount: 12 });
+		mockAgents.runObserver.mockRejectedValueOnce(new Error("primary down")).mockResolvedValueOnce([gapObs]);
+		const { run, pi, runtime } = setup({ entries: laggingBranch() });
+		(runtime.config as any).fallbackModel = { provider: "fb", id: "backup", thinking: "high" };
+		(runtime as any).resolveFallbackModel = vi.fn(async () => ({
+			ok: true,
+			model: { provider: "fb", id: "backup", contextWindow: 65536 },
+			headers: { Authorization: "Bearer fb" },
+		}));
+
+		const result = (await run("u2")) as any;
+
+		expect(mockAgents.runObserver).toHaveBeenCalledTimes(2);
+		expect(mockAgents.runObserver.mock.calls[1][0]).toMatchObject({
+			model: { provider: "fb", id: "backup" },
+			headers: { Authorization: "Bearer fb" },
+			thinkingLevel: "high",
+		});
+		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, {
+			observations: [gapObs],
+			coversUpToId: "a2",
+		});
+		expect(result.compaction.firstKeptEntryId).toBe("u2");
+	});
+
+	it("keeps the old behaviour with no fallback configured", async () => {
+		mockAgents.runObserver.mockRejectedValueOnce(new Error("primary down"));
+		const { run, pi } = setup({ entries: laggingBranch() });
+
+		await run("u2");
+
+		expect(mockAgents.runObserver).toHaveBeenCalledTimes(1);
+		expect(pi.appendEntry).not.toHaveBeenCalled();
 	});
 });
 

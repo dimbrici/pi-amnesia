@@ -18,6 +18,13 @@ import {
 	reflectionToSummaryLine,
 	type UnobservedSourceSpan,
 } from "../session-ledger/index.js";
+import {
+	type ConsolidationCtx,
+	makeModelResolver,
+	observerChunkContextWindow,
+	runStageWithFallback,
+	workerThinkingLevel,
+} from "./consolidation-trigger.js";
 
 export type CatchUpResult = {
 	/** Observer chunks that recorded observations. */
@@ -51,18 +58,25 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 	const result: CatchUpResult = { chunksRecorded: 0 };
 	if (maxChunks <= 0) return result;
 
-	const resolved = await runtime.resolveModel({
-		model: ctx.model,
-		modelRegistry: ctx.modelRegistry,
+	// Same model resolution, fallback retry, worker headers and thinking level
+	// as the background observer stage.
+	const workerCtx: ConsolidationCtx = {
+		cwd: ctx.cwd,
 		hasUI: ctx.hasUI,
 		ui: ctx.ui,
-	});
-	if (!resolved.ok) {
-		debugLog("compaction.catch_up.model_unavailable", { reason: resolved.reason });
+		model: ctx.model,
+		modelRegistry: ctx.modelRegistry,
+		getContextUsage: ctx.getContextUsage,
+		sessionManager: ctx.sessionManager as ConsolidationCtx["sessionManager"],
+	};
+	const resolver = makeModelResolver(runtime, workerCtx);
+	const resolved = await resolver.resolve("observer");
+	if (!resolved) {
+		debugLog("compaction.catch_up.model_unavailable", {});
 		return { ...result, stoppedBecause: "model_unavailable" };
 	}
 
-	const contextWindow = (resolved.model as { contextWindow?: number }).contextWindow;
+	const contextWindow = observerChunkContextWindow(runtime, workerCtx, resolved);
 	const maxChunkTokens = resolveObserverChunkMaxTokens(runtime.config, contextWindow);
 	// Start at the global observation frontier, not at the gap (which begins
 	// at the retained-range start). A coverage marker claims everything before
@@ -105,21 +119,29 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 
 		let observations: Observation[] | undefined;
 		try {
-			observations = await runObserver({
-				model: resolved.model as any,
-				apiKey: resolved.apiKey,
-				headers: resolved.headers,
-				env: resolved.env,
-				priorReflections: memory.reflections.map(reflectionToSummaryLine),
-				priorObservations: memory.observations.map(observationToSummaryLine),
-				chunk,
-				allowedSourceEntryIds: sourceEntryIds,
+			observations = await runStageWithFallback(
+				workerCtx,
+				"observer",
+				resolved,
+				resolver,
+				(worker) =>
+					runObserver({
+						model: worker.model as any,
+						apiKey: worker.apiKey,
+						headers: worker.headers,
+						env: worker.env,
+						priorReflections: memory.reflections.map(reflectionToSummaryLine),
+						priorObservations: memory.observations.map(observationToSummaryLine),
+						chunk,
+						allowedSourceEntryIds: sourceEntryIds,
+						signal,
+						maxTurns: runtime.config.agentMaxTurns,
+						maxOutputTokens: runtime.config.agentMaxTokens,
+						thinkingLevel: workerThinkingLevel(runtime, worker),
+						modelRegistry: ctx.modelRegistry as any,
+					}),
 				signal,
-				maxTurns: runtime.config.agentMaxTurns,
-				maxOutputTokens: runtime.config.agentMaxTokens,
-				thinkingLevel: runtime.config.model?.thinking ?? "low",
-				modelRegistry: ctx.modelRegistry as any,
-			});
+			);
 		} catch (error) {
 			if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
 			if (error instanceof ObserverStreamError && error.partial) {
