@@ -44,7 +44,11 @@ function estimateTokens(text: string): number {
 }
 
 /** Newest-first selection of records whose rendered lines fit `budget`, returned in original order. */
-function selectWithinBudget<T>(records: T[], line: (record: T) => string, budget: number): { kept: T[]; tokens: number } {
+function selectWithinBudget<T>(
+	records: T[],
+	line: (record: T) => string,
+	budget: number,
+): { kept: T[]; tokens: number } {
 	const keptIndexes: number[] = [];
 	let tokens = 0;
 	for (let i = records.length - 1; i >= 0; i--) {
@@ -57,6 +61,13 @@ function selectWithinBudget<T>(records: T[], line: (record: T) => string, budget
 	}
 	keptIndexes.reverse();
 	return { kept: keptIndexes.map((i) => records[i]), tokens };
+}
+
+/** "older " when the kept records are exactly the newest ones, so the omitted are all older; else "". */
+function omittedQualifier<T>(all: T[], kept: T[]): string {
+	if (kept.length === 0) return "";
+	const tail = all.slice(all.length - kept.length);
+	return tail.every((record, i) => record === kept[i]) ? "older " : "";
 }
 
 export function renderSummaryWithBudget(
@@ -72,15 +83,24 @@ export function renderSummaryWithBudget(
 	let keptObservations = observations;
 	const maxTokens = options.maxTokens;
 	if (maxTokens !== undefined && Number.isFinite(maxTokens) && maxTokens > 0) {
-		const fixed = estimateTokens(CONTEXT_USAGE_INSTRUCTIONS) + estimateTokens("## Reflections\n## Observations\n\n\n\n") + 40;
+		const fixed =
+			estimateTokens(CONTEXT_USAGE_INSTRUCTIONS) + estimateTokens("## Reflections\n## Observations\n\n\n\n") + 40;
 		const budget = Math.max(0, maxTokens - fixed);
 		// Observations are the chronological record and must not be crowded out
 		// by verbose reflections: reserve them a share first, give reflections
 		// the remainder, then let observations reclaim whatever reflections left.
-		const reserved = selectWithinBudget(observations, observationToSummaryLine, Math.floor(budget * SUMMARY_OBSERVATIONS_MIN_SHARE));
+		const reserved = selectWithinBudget(
+			observations,
+			observationToSummaryLine,
+			Math.floor(budget * SUMMARY_OBSERVATIONS_MIN_SHARE),
+		);
 		const pickedReflections = selectWithinBudget(reflections, reflectionToSummaryLine, budget - reserved.tokens);
 		keptReflections = pickedReflections.kept;
-		keptObservations = selectWithinBudget(observations, observationToSummaryLine, budget - pickedReflections.tokens).kept;
+		keptObservations = selectWithinBudget(
+			observations,
+			observationToSummaryLine,
+			budget - pickedReflections.tokens,
+		).kept;
 	}
 
 	const omittedReflections = reflections.length - keptReflections.length;
@@ -94,9 +114,19 @@ export function renderSummaryWithBudget(
 	}
 	if (omittedReflections > 0 || omittedObservations > 0) {
 		const omitted: string[] = [];
-		if (omittedReflections > 0) omitted.push(`${omittedReflections} older reflection${omittedReflections === 1 ? "" : "s"}`);
-		if (omittedObservations > 0) omitted.push(`${omittedObservations} older observation${omittedObservations === 1 ? "" : "s"}`);
-		parts.push(`(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`);
+		// "older" is only true when every omitted record predates every kept one;
+		// a skipped long newest record leaves older ones in the summary.
+		if (omittedReflections > 0)
+			omitted.push(
+				`${omittedReflections} ${omittedQualifier(reflections, keptReflections)}reflection${omittedReflections === 1 ? "" : "s"}`,
+			);
+		if (omittedObservations > 0)
+			omitted.push(
+				`${omittedObservations} ${omittedQualifier(observations, keptObservations)}observation${omittedObservations === 1 ? "" : "s"}`,
+			);
+		parts.push(
+			`(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`,
+		);
 	}
 	return {
 		text: parts.join("\n\n"),
@@ -107,6 +137,10 @@ export function renderSummaryWithBudget(
 	};
 }
 
-export function renderSummary(reflections: Reflection[], observations: Observation[], options: RenderSummaryOptions = {}): string {
+export function renderSummary(
+	reflections: Reflection[],
+	observations: Observation[],
+	options: RenderSummaryOptions = {},
+): string {
 	return renderSummaryWithBudget(reflections, observations, options).text;
 }

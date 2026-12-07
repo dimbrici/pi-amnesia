@@ -930,6 +930,11 @@ function selectWithinBudget(records, line, budget) {
   keptIndexes.reverse();
   return { kept: keptIndexes.map((i) => records[i]), tokens };
 }
+function omittedQualifier(all, kept) {
+  if (kept.length === 0) return "";
+  const tail = all.slice(all.length - kept.length);
+  return tail.every((record, i) => record === kept[i]) ? "older " : "";
+}
 function renderSummaryWithBudget(reflections, observations, options = {}) {
   if (reflections.length === 0 && observations.length === 0) {
     return { text: "", reflections: [], observations: [], omittedReflections: 0, omittedObservations: 0 };
@@ -940,10 +945,18 @@ function renderSummaryWithBudget(reflections, observations, options = {}) {
   if (maxTokens !== void 0 && Number.isFinite(maxTokens) && maxTokens > 0) {
     const fixed = estimateTokens(CONTEXT_USAGE_INSTRUCTIONS) + estimateTokens("## Reflections\n## Observations\n\n\n\n") + 40;
     const budget = Math.max(0, maxTokens - fixed);
-    const reserved = selectWithinBudget(observations, observationToSummaryLine, Math.floor(budget * SUMMARY_OBSERVATIONS_MIN_SHARE));
+    const reserved = selectWithinBudget(
+      observations,
+      observationToSummaryLine,
+      Math.floor(budget * SUMMARY_OBSERVATIONS_MIN_SHARE)
+    );
     const pickedReflections = selectWithinBudget(reflections, reflectionToSummaryLine, budget - reserved.tokens);
     keptReflections = pickedReflections.kept;
-    keptObservations = selectWithinBudget(observations, observationToSummaryLine, budget - pickedReflections.tokens).kept;
+    keptObservations = selectWithinBudget(
+      observations,
+      observationToSummaryLine,
+      budget - pickedReflections.tokens
+    ).kept;
   }
   const omittedReflections = reflections.length - keptReflections.length;
   const omittedObservations = observations.length - keptObservations.length;
@@ -958,9 +971,17 @@ ${keptObservations.map(observationToSummaryLine).join("\n")}`);
   }
   if (omittedReflections > 0 || omittedObservations > 0) {
     const omitted = [];
-    if (omittedReflections > 0) omitted.push(`${omittedReflections} older reflection${omittedReflections === 1 ? "" : "s"}`);
-    if (omittedObservations > 0) omitted.push(`${omittedObservations} older observation${omittedObservations === 1 ? "" : "s"}`);
-    parts.push(`(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`);
+    if (omittedReflections > 0)
+      omitted.push(
+        `${omittedReflections} ${omittedQualifier(reflections, keptReflections)}reflection${omittedReflections === 1 ? "" : "s"}`
+      );
+    if (omittedObservations > 0)
+      omitted.push(
+        `${omittedObservations} ${omittedQualifier(observations, keptObservations)}observation${omittedObservations === 1 ? "" : "s"}`
+      );
+    parts.push(
+      `(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`
+    );
   }
   return {
     text: parts.join("\n\n"),
