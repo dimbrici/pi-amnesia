@@ -11,6 +11,11 @@ updates:
         patterns: ["@earendil-works/*"]
       dev:
         dependency-type: development
+        exclude-patterns: ["@earendil-works/*"]
+    ignore:
+      # Node types follow the Node version in .nvmrc, not the newest release.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
