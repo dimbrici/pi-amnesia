@@ -11,15 +11,15 @@ import {
 	oldV2ObservationEntry,
 	reflection,
 	reflectionsRecordedEntry,
-	textCustomMessage,
 	type TestEntry,
+	textCustomMessage,
 } from "./fixtures/session.js";
 
 const COPY_SUCCESS = "Copied /amnesia:view output to clipboard.";
 const COPY_FAILURE = "Warning: failed to copy /amnesia:view output to clipboard.";
 
 function setup(entries: TestEntry[], clipboardResult = true) {
-	let handler: ((args: unknown, ctx: any) => Promise<void>) | undefined;
+	let handler: ((args: unknown, ctx: unknown) => Promise<void>) | undefined;
 	const pi = {
 		registerCommand: vi.fn((name: string, command: { handler: typeof handler }) => {
 			expect(name).toBe("amnesia:view");
@@ -28,12 +28,13 @@ function setup(entries: TestEntry[], clipboardResult = true) {
 	};
 	const runtime = { ensureConfig: vi.fn() };
 	const copyToClipboard = vi.fn(async () => clipboardResult);
-	registerViewCommand(pi as any, runtime as any, { copyToClipboard });
+	registerViewCommand(pi as never, runtime as never, { copyToClipboard });
 	if (!handler) throw new Error("view handler not registered");
 	const notify = vi.fn();
 	const ctx = { cwd: "/tmp/project", ui: { notify }, sessionManager: { getBranch: () => entries } };
 	const run = async (args: unknown = []) => {
-		await handler!(args, ctx);
+		if (!handler) throw new Error("view handler not registered");
+		await handler(args, ctx);
 		return {
 			output: notify.mock.calls.at(-1)?.[0] as string,
 			clipboardText: copyToClipboard.mock.calls.at(-1)?.[0] as string | undefined,
@@ -81,7 +82,10 @@ describe("V3 /amnesia:view", () => {
 		const entries = [
 			textCustomMessage("raw-1", "aaaa"),
 			observationsRecordedEntry("om-obs", { observations: [observation("bbbbbbbbbbbb")], coversUpToId: "raw-1" }),
-			compactionEntry("cmp", { firstKeptEntryId: "raw-1", details: memoryDetails({ observations: [obs], reflections: [ref] }) }),
+			compactionEntry("cmp", {
+				firstKeptEntryId: "raw-1",
+				details: memoryDetails({ observations: [obs], reflections: [ref] }),
+			}),
 		];
 
 		const { output, clipboardText, copyToClipboard } = await setup(entries).run();
@@ -162,6 +166,56 @@ describe("V3 /amnesia:view", () => {
 
 		expect(copyToClipboard).not.toHaveBeenCalled();
 		expect(clipboardText).toBeUndefined();
+		expect(output).toBe("Usage: /amnesia:view [full]");
+	});
+});
+
+describe("/amnesia:view mode argument", () => {
+	const FULL_EMPTY = [
+		"── Reflections ──",
+		"No recorded reflections.",
+		"",
+		"── Observations ──",
+		"No recorded observations.",
+	].join("\n");
+	const VISIBLE_EMPTY = FULL_EMPTY.replaceAll("recorded", "visible");
+
+	async function viewed(args: unknown) {
+		const { clipboardText, copyToClipboard } = await setup([]).run(args);
+		return { clipboardText, copyToClipboard };
+	}
+
+	it("reads the mode from the first word of a text argument", async () => {
+		expect((await viewed("full extra words")).clipboardText).toBe(FULL_EMPTY);
+		expect((await viewed("  full  ")).clipboardText).toBe(FULL_EMPTY);
+		expect((await viewed("visible")).clipboardText).toBe(VISIBLE_EMPTY);
+		expect((await viewed("")).clipboardText).toBe(VISIBLE_EMPTY);
+	});
+
+	it("reads the mode from an object argument with a string mode", async () => {
+		expect((await viewed({ mode: "full" })).clipboardText).toBe(FULL_EMPTY);
+		expect((await viewed({ mode: "visible" })).clipboardText).toBe(VISIBLE_EMPTY);
+	});
+
+	it("treats a non-string mode, a missing mode, and a non-string first list item as the default", async () => {
+		expect((await viewed({ mode: 3 })).clipboardText).toBe(VISIBLE_EMPTY);
+		expect((await viewed({ other: "full" })).clipboardText).toBe(VISIBLE_EMPTY);
+		expect((await viewed([3, "full"])).clipboardText).toBe(VISIBLE_EMPTY);
+		expect((await viewed([])).clipboardText).toBe(VISIBLE_EMPTY);
+		expect((await viewed(null)).clipboardText).toBe(VISIBLE_EMPTY);
+	});
+
+	it("reads the first item of a list argument", async () => {
+		expect((await viewed(["full", "ignored"])).clipboardText).toBe(FULL_EMPTY);
+	});
+
+	it("answers an unknown mode from an object or a text argument with usage and no copy", async () => {
+		for (const args of [{ mode: "diff" }, "diff now"]) {
+			const { clipboardText, copyToClipboard } = await viewed(args);
+			expect(copyToClipboard).not.toHaveBeenCalled();
+			expect(clipboardText).toBeUndefined();
+		}
+		const { output } = await setup([]).run({ mode: "diff" });
 		expect(output).toBe("Usage: /amnesia:view [full]");
 	});
 });
