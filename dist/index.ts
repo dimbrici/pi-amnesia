@@ -315,6 +315,43 @@ function loadConfig(cwd, env = process.env) {
   };
 }
 
+// src/session-ledger/file-ops.ts
+function stringArray(value) {
+  return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+}
+function previousFileLists(entries) {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.type !== "compaction") continue;
+    const details = entry.details;
+    return { readFiles: stringArray(details?.readFiles), modifiedFiles: stringArray(details?.modifiedFiles) };
+  }
+  return { readFiles: [], modifiedFiles: [] };
+}
+function mergeFileLists(fileOps, previous) {
+  const read = new Set(previous.readFiles);
+  const modified = new Set(previous.modifiedFiles);
+  if (fileOps) {
+    for (const file of fileOps.read) read.add(file);
+    for (const file of fileOps.written) modified.add(file);
+    for (const file of fileOps.edited) modified.add(file);
+  }
+  return {
+    readFiles: [...read].filter((file) => !modified.has(file)).sort(),
+    modifiedFiles: [...modified].sort()
+  };
+}
+function formatFileLists(readFiles, modifiedFiles) {
+  const sections = [];
+  if (readFiles.length > 0) sections.push(`<read-files>
+${readFiles.join("\n")}
+</read-files>`);
+  if (modifiedFiles.length > 0) sections.push(`<modified-files>
+${modifiedFiles.join("\n")}
+</modified-files>`);
+  return sections.join("\n\n");
+}
+
 // src/session-ledger/types.ts
 var OM_OBSERVATIONS_RECORDED = "om.observations.recorded";
 var OM_REFLECTIONS_RECORDED = "om.reflections.recorded";
@@ -386,6 +423,61 @@ function buildObservationsDroppedData(observationIds, coversUpToId) {
   return { observationIds, coversUpToId };
 }
 
+// src/session-ledger/fold.ts
+function foldEndIndex(entries, upToEntryId) {
+  if (!upToEntryId) return entries.length - 1;
+  const idx = entries.findIndex((entry) => entry.id === upToEntryId);
+  return idx === -1 ? entries.length - 1 : idx;
+}
+function isCustomEntry(entry, customType) {
+  return entry.type === "custom" && entry.customType === customType;
+}
+function foldLedger(entries, options = {}) {
+  const observationsById = /* @__PURE__ */ new Map();
+  const reflectionsById = /* @__PURE__ */ new Map();
+  const droppedObservationIds = /* @__PURE__ */ new Set();
+  const endIdx = foldEndIndex(entries, options.upToEntryId);
+  for (let i = 0; i <= endIdx; i++) {
+    const entry = entries[i];
+    if (!entry) continue;
+    if (isCustomEntry(entry, OM_OBSERVATIONS_RECORDED)) {
+      if (!isObservationsRecordedData(entry.data)) continue;
+      for (const observation of entry.data.observations) {
+        if (!observationsById.has(observation.id)) {
+          observationsById.set(observation.id, observation);
+        }
+      }
+      continue;
+    }
+    if (isCustomEntry(entry, OM_REFLECTIONS_RECORDED)) {
+      if (!isReflectionsRecordedData(entry.data)) continue;
+      for (const reflection of entry.data.reflections) {
+        if (!reflectionsById.has(reflection.id)) {
+          reflectionsById.set(reflection.id, reflection);
+        }
+      }
+      continue;
+    }
+    if (isCustomEntry(entry, OM_OBSERVATIONS_DROPPED)) {
+      if (!isObservationsDroppedData(entry.data)) continue;
+      for (const observationId of entry.data.observationIds) {
+        droppedObservationIds.add(observationId);
+      }
+    }
+  }
+  const observations = Array.from(observationsById.values());
+  const activeObservations = observations.filter((observation) => !droppedObservationIds.has(observation.id));
+  const reflections = Array.from(reflectionsById.values());
+  return {
+    observations,
+    activeObservations,
+    droppedObservationIds,
+    reflections,
+    observationsById,
+    reflectionsById
+  };
+}
+
 // src/session-ledger/progress.ts
 var SOURCE_ENTRY_TYPES = /* @__PURE__ */ new Set(["message", "custom_message", "branch_summary"]);
 function isSourceEntry(entry) {
@@ -401,18 +493,11 @@ function entryIndexForId(entries, entryId) {
   const idx = entryIndexById(entries).get(entryId);
   return idx ?? -1;
 }
-function isObject(value) {
-  return typeof value === "object" && value !== null;
-}
-function isNonEmptyArray(value) {
-  return Array.isArray(value) && value.length > 0;
-}
 function isValidCoverageEntry(entry, customType) {
   if (entry.type !== "custom" || entry.customType !== customType) return false;
-  if (!isObject(entry.data) || typeof entry.data.coversUpToId !== "string") return false;
-  if (customType === OM_OBSERVATIONS_RECORDED) return isNonEmptyArray(entry.data.observations);
-  if (customType === OM_REFLECTIONS_RECORDED) return isNonEmptyArray(entry.data.reflections);
-  return isNonEmptyArray(entry.data.observationIds);
+  if (customType === OM_OBSERVATIONS_RECORDED) return isObservationsRecordedData(entry.data);
+  if (customType === OM_REFLECTIONS_RECORDED) return isReflectionsRecordedData(entry.data);
+  return isObservationsDroppedData(entry.data);
 }
 function latestCoverageIndex(entries, customType) {
   const idToIndex = entryIndexById(entries);
@@ -505,7 +590,8 @@ function realContextTokensAfterCompaction(entries, compactionIdx) {
   return void 0;
 }
 function realContextTokensAtCoverage(entries, coverageIdx) {
-  for (let i = coverageIdx; i >= 0; i--) {
+  const floor = findLastCompactionIndex(entries);
+  for (let i = coverageIdx; i > floor; i--) {
     const t = validAssistantContextTokens(entries[i]);
     if (t !== void 0) return t;
   }
@@ -563,61 +649,6 @@ function unobservedSourceSpanBefore(entries, cutIndex) {
   }
   if (firstIndex === -1) return void 0;
   return { firstIndex, lastIndex, entryCount, tokens };
-}
-
-// src/session-ledger/fold.ts
-function foldEndIndex(entries, upToEntryId) {
-  if (!upToEntryId) return entries.length - 1;
-  const idx = entries.findIndex((entry) => entry.id === upToEntryId);
-  return idx === -1 ? entries.length - 1 : idx;
-}
-function isCustomEntry(entry, customType) {
-  return entry.type === "custom" && entry.customType === customType;
-}
-function foldLedger(entries, options = {}) {
-  const observationsById = /* @__PURE__ */ new Map();
-  const reflectionsById = /* @__PURE__ */ new Map();
-  const droppedObservationIds = /* @__PURE__ */ new Set();
-  const endIdx = foldEndIndex(entries, options.upToEntryId);
-  for (let i = 0; i <= endIdx; i++) {
-    const entry = entries[i];
-    if (!entry) continue;
-    if (isCustomEntry(entry, OM_OBSERVATIONS_RECORDED)) {
-      if (!isObservationsRecordedData(entry.data)) continue;
-      for (const observation of entry.data.observations) {
-        if (!observationsById.has(observation.id)) {
-          observationsById.set(observation.id, observation);
-        }
-      }
-      continue;
-    }
-    if (isCustomEntry(entry, OM_REFLECTIONS_RECORDED)) {
-      if (!isReflectionsRecordedData(entry.data)) continue;
-      for (const reflection of entry.data.reflections) {
-        if (!reflectionsById.has(reflection.id)) {
-          reflectionsById.set(reflection.id, reflection);
-        }
-      }
-      continue;
-    }
-    if (isCustomEntry(entry, OM_OBSERVATIONS_DROPPED)) {
-      if (!isObservationsDroppedData(entry.data)) continue;
-      for (const observationId of entry.data.observationIds) {
-        droppedObservationIds.add(observationId);
-      }
-    }
-  }
-  const observations = Array.from(observationsById.values());
-  const activeObservations = observations.filter((observation) => !droppedObservationIds.has(observation.id));
-  const reflections = Array.from(reflectionsById.values());
-  return {
-    observations,
-    activeObservations,
-    droppedObservationIds,
-    reflections,
-    observationsById,
-    reflectionsById
-  };
 }
 
 // src/session-ledger/projection.ts
@@ -925,6 +956,7 @@ function observationToSummaryLine(observation) {
 function reflectionToSummaryLine(reflection) {
   return `[${reflection.id}] ${reflection.content}`;
 }
+var SUMMARY_FILES_MAX_SHARE = 0.2;
 var SUMMARY_OBSERVATIONS_MIN_SHARE = 0.5;
 function estimateTokens(text) {
   return Math.ceil(text.length / 4);
@@ -941,6 +973,43 @@ function selectWithinBudget(records, line, budget) {
   keptIndexes.reverse();
   return { kept: keptIndexes.map((i) => records[i]), tokens };
 }
+var FILES_SECTION_TOKENS = 12;
+var FILES_NOTE_TOKENS = 14;
+function selectFilesWithinBudget(files, budget) {
+  const total = files.readFiles.length + files.modifiedFiles.length;
+  if (budget === void 0) return { files, omitted: 0 };
+  if (budget < FILES_NOTE_TOKENS) return { files: { readFiles: [], modifiedFiles: [] }, omitted: total, silent: true };
+  let remaining = budget - FILES_NOTE_TOKENS;
+  const pick2 = (list) => {
+    const kept = [];
+    let opened = false;
+    for (const file of list) {
+      const cost = estimateTokens(file) + 1 + (opened ? 0 : FILES_SECTION_TOKENS);
+      if (cost > remaining) continue;
+      remaining -= cost;
+      opened = true;
+      kept.push(file);
+    }
+    return kept;
+  };
+  const modifiedFiles = pick2(files.modifiedFiles);
+  const readFiles = pick2(files.readFiles);
+  return { files: { readFiles, modifiedFiles }, omitted: total - readFiles.length - modifiedFiles.length };
+}
+function omittedQualifier(all, kept) {
+  if (kept.length === 0) return "";
+  const tail = all.slice(all.length - kept.length);
+  return tail.every((record, i) => record === kept[i]) ? "older " : "";
+}
+function renderFiles(selection) {
+  if (selection.silent) return "";
+  const text = formatFileLists(selection.files.readFiles, selection.files.modifiedFiles);
+  if (selection.omitted === 0) return text;
+  const note = `(${selection.omitted} more file${selection.omitted === 1 ? "" : "s"} omitted to fit the summary budget.)`;
+  return text ? `${text}
+
+${note}` : note;
+}
 function renderSummaryWithBudget(reflections, observations, options = {}) {
   if (reflections.length === 0 && observations.length === 0) {
     return { text: "", reflections: [], observations: [], omittedReflections: 0, omittedObservations: 0 };
@@ -948,13 +1017,33 @@ function renderSummaryWithBudget(reflections, observations, options = {}) {
   let keptReflections = reflections;
   let keptObservations = observations;
   const maxTokens = options.maxTokens;
+  const wantedFiles = options.files && options.files.readFiles.length + options.files.modifiedFiles.length > 0 ? options.files : void 0;
+  let fileSelection;
+  let filesText = "";
   if (maxTokens !== void 0 && Number.isFinite(maxTokens) && maxTokens > 0) {
     const fixed = estimateTokens(CONTEXT_USAGE_INSTRUCTIONS) + estimateTokens("## Reflections\n## Observations\n\n\n\n") + 40;
-    const budget = Math.max(0, maxTokens - fixed);
-    const reserved = selectWithinBudget(observations, observationToSummaryLine, Math.floor(budget * SUMMARY_OBSERVATIONS_MIN_SHARE));
+    let budget = Math.max(0, maxTokens - fixed);
+    if (wantedFiles) {
+      fileSelection = selectFilesWithinBudget(wantedFiles, Math.floor(budget * SUMMARY_FILES_MAX_SHARE));
+      filesText = renderFiles(fileSelection);
+      if (filesText) budget = Math.max(0, budget - estimateTokens(filesText) - 1);
+    }
+    const reserved = selectWithinBudget(
+      observations,
+      observationToSummaryLine,
+      Math.floor(budget * SUMMARY_OBSERVATIONS_MIN_SHARE)
+    );
     const pickedReflections = selectWithinBudget(reflections, reflectionToSummaryLine, budget - reserved.tokens);
     keptReflections = pickedReflections.kept;
-    keptObservations = selectWithinBudget(observations, observationToSummaryLine, budget - pickedReflections.tokens).kept;
+    keptObservations = selectWithinBudget(
+      observations,
+      observationToSummaryLine,
+      budget - pickedReflections.tokens
+    ).kept;
+  }
+  if (wantedFiles && !fileSelection) {
+    fileSelection = { files: wantedFiles, omitted: 0 };
+    filesText = renderFiles(fileSelection);
   }
   const omittedReflections = reflections.length - keptReflections.length;
   const omittedObservations = observations.length - keptObservations.length;
@@ -967,18 +1056,28 @@ ${keptReflections.map(reflectionToSummaryLine).join("\n")}`);
     parts.push(`## Observations
 ${keptObservations.map(observationToSummaryLine).join("\n")}`);
   }
+  if (filesText) parts.push(filesText);
   if (omittedReflections > 0 || omittedObservations > 0) {
     const omitted = [];
-    if (omittedReflections > 0) omitted.push(`${omittedReflections} older reflection${omittedReflections === 1 ? "" : "s"}`);
-    if (omittedObservations > 0) omitted.push(`${omittedObservations} older observation${omittedObservations === 1 ? "" : "s"}`);
-    parts.push(`(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`);
+    if (omittedReflections > 0)
+      omitted.push(
+        `${omittedReflections} ${omittedQualifier(reflections, keptReflections)}reflection${omittedReflections === 1 ? "" : "s"}`
+      );
+    if (omittedObservations > 0)
+      omitted.push(
+        `${omittedObservations} ${omittedQualifier(observations, keptObservations)}observation${omittedObservations === 1 ? "" : "s"}`
+      );
+    parts.push(
+      `(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`
+    );
   }
   return {
     text: parts.join("\n\n"),
     reflections: keptReflections,
     observations: keptObservations,
     omittedReflections,
-    omittedObservations
+    omittedObservations,
+    ...fileSelection ? { files: fileSelection.files, omittedFiles: fileSelection.omitted } : {}
   };
 }
 
@@ -1515,9 +1614,33 @@ function textOnly(content) {
   if (!Array.isArray(content)) return "";
   return content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
 }
+function bashExecutionText(msg) {
+  let text = `Ran \`${msg.command ?? ""}\`
+`;
+  text += msg.output ? `\`\`\`
+${msg.output}
+\`\`\`` : "(no output)";
+  if (msg.cancelled) text += "\n\n(command cancelled)";
+  else if (msg.exitCode !== null && msg.exitCode !== void 0 && msg.exitCode !== 0) {
+    text += `
+
+Command exited with code ${msg.exitCode}`;
+  }
+  if (msg.truncated) text += "\n\n[output truncated]";
+  return text;
+}
+function asBashExecution(msg) {
+  if (typeof msg !== "object" || msg === null) return void 0;
+  return msg.role === "bashExecution" ? msg : void 0;
+}
 function serializeConversation(messages) {
   return messages.map((msg) => {
     const time = formatTimestamp(msg.timestamp);
+    const bash = asBashExecution(msg);
+    if (bash) {
+      if (bash.excludeFromContext) return null;
+      return `[User bash @ ${time}]: ${bashExecutionText(bash)}`;
+    }
     if (msg.role === "user") {
       const text2 = textOnly(msg.content);
       return `[User @ ${time}]: ${text2}`;
@@ -1629,6 +1752,11 @@ function renderRecallMessage(entry) {
   if (!entry.message || typeof entry.message !== "object") return null;
   const msg = entry.message;
   const time = formatRecallTimestamp(msg.timestamp, entry.timestamp);
+  const bash = asBashExecution(msg);
+  if (bash) {
+    const note = bash.excludeFromContext ? " (excluded from context)" : "";
+    return `[User bash${note} @ ${time}]: ${bashExecutionText(bash)}`;
+  }
   if (msg.role === "user") {
     return `[User @ ${time}]: ${textAndPlaceholders(msg.content)}`;
   }
@@ -1837,10 +1965,19 @@ var RecordObservationsSchema = Type.Object({
 });
 var ObserverStreamError = class extends Error {
   stopReason;
-  constructor(stopReason, errorMessage) {
+  /**
+   * Set when the run recorded some observations before it failed or ran out of
+   * turns. `coversUpToId` is the last source entry (in chunk order) that a
+   * recorded observation cites: the only point up to which the partial batch
+   * may claim coverage. Entries after it were not processed and must be read
+   * again.
+   */
+  partial;
+  constructor(stopReason, errorMessage, partial) {
     super(`observer stream ended with stopReason "${stopReason}"${errorMessage ? `: ${errorMessage}` : ""}`);
     this.name = "ObserverStreamError";
     this.stopReason = stopReason;
+    this.partial = partial;
   }
 };
 function joinOrEmpty(items) {
@@ -1935,6 +2072,7 @@ ${conversation}`;
   const thinkingLevel = args.thinkingLevel ?? "low";
   const effectiveMaxTurns = args.maxTurns && args.maxTurns > 0 ? args.maxTurns : void 0;
   let turnCount = 0;
+  let truncatedByTurnLimit = false;
   const config = {
     model,
     apiKey,
@@ -1948,7 +2086,12 @@ ${conversation}`;
       finishTurn: (turn) => {
         if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
         turnCount++;
-        return turnCount >= effectiveMaxTurns ? { action: "end" } : void 0;
+        if (turnCount < effectiveMaxTurns) return void 0;
+        const content = turn.message.content;
+        if (Array.isArray(content) && content.some((block) => block?.type === "toolCall")) {
+          truncatedByTurnLimit = true;
+        }
+        return { action: "end" };
       }
     } : {}
   };
@@ -1973,277 +2116,28 @@ ${conversation}`;
     if (streamError) throw new ObserverStreamError(streamError.stopReason, streamError.errorMessage);
     return void 0;
   }
-  return Array.from(accumulated.values());
-}
-
-// src/hooks/compaction-catch-up.ts
-async function catchUpObserver(args) {
-  const { pi, runtime, ctx, entries, gap, maxChunks, signal } = args;
-  const result = { chunksRecorded: 0 };
-  if (maxChunks <= 0) return result;
-  const resolved = await runtime.resolveModel({
-    model: ctx.model,
-    modelRegistry: ctx.modelRegistry,
-    hasUI: ctx.hasUI,
-    ui: ctx.ui
-  });
-  if (!resolved.ok) {
-    debugLog("compaction.catch_up.model_unavailable", { reason: resolved.reason });
-    return { ...result, stoppedBecause: "model_unavailable" };
-  }
-  const contextWindow = resolved.model.contextWindow;
-  const maxChunkTokens = resolveObserverChunkMaxTokens(runtime.config, contextWindow);
-  const frontierIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
-  let remaining = entries.slice(frontierIndex + 1, gap.lastIndex + 1).filter(isSourceEntry);
-  let branch = entries;
-  for (let chunkIndex = 0; chunkIndex < maxChunks && remaining.length > 0; chunkIndex++) {
-    if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
-    const { text: chunk, sourceEntryIds, estimatedTokens } = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
-    const coversUpToId = sourceEntryIds.at(-1);
-    if (!chunk.trim() || !coversUpToId) break;
-    const fullMemory = fullProjection(branch);
-    const memory = boundWorkerMemory(fullMemory.reflections, fullMemory.observations, resolveWorkerMemoryMaxTokens(runtime.config, contextWindow));
-    if (runtime.config.showWorkerNotifications && ctx.hasUI) {
-      ctx.ui.notify(
-        `Observational memory: observing ${sourceEntryIds.length} unobserved source entr${sourceEntryIds.length === 1 ? "y" : "ies"} (~${estimatedTokens.toLocaleString()} tokens) before compacting`,
-        "info"
-      );
-    }
-    debugLog("compaction.catch_up.chunk", { chunkIndex, sourceEntryCount: sourceEntryIds.length, estimatedTokens, coversUpToId });
-    let observations;
-    try {
-      observations = await runObserver({
-        model: resolved.model,
-        apiKey: resolved.apiKey,
-        headers: resolved.headers,
-        env: resolved.env,
-        priorReflections: memory.reflections.map(reflectionToSummaryLine),
-        priorObservations: memory.observations.map(observationToSummaryLine),
-        chunk,
-        allowedSourceEntryIds: sourceEntryIds,
-        signal,
-        maxTurns: runtime.config.agentMaxTurns,
-        maxOutputTokens: runtime.config.agentMaxTokens,
-        thinkingLevel: runtime.config.model?.thinking ?? "low",
-        modelRegistry: ctx.modelRegistry
-      });
-    } catch (error) {
-      if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      debugLog("compaction.catch_up.error", { chunkIndex, errorMessage });
-      if (ctx.hasUI) ctx.ui.notify(`Observational memory: catch-up observer failed: ${errorMessage}`, "warning");
-      return { ...result, stoppedBecause: "error" };
-    }
-    const data = observations && observations.length > 0 ? buildObservationsRecordedData(observations, coversUpToId) : void 0;
-    if (!data) {
-      debugLog("compaction.catch_up.empty", { chunkIndex, coversUpToId });
-      return { ...result, stoppedBecause: "empty" };
-    }
-    pi.appendEntry(OM_OBSERVATIONS_RECORDED, data);
-    result.chunksRecorded++;
-    debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations.length, coversUpToId });
-    const coveredIndex = entries.findIndex((entry) => entry.id === coversUpToId);
-    remaining = remaining.filter((entry) => entries.indexOf(entry) > coveredIndex);
-    branch = ctx.sessionManager?.getBranch?.() ?? branch;
-  }
-  if (remaining.length > 0 && !result.stoppedBecause) result.stoppedBecause = "max_chunks";
-  return result;
-}
-
-// src/hooks/compaction-hook.ts
-var DEFAULT_OBSERVATIONS_POOL_MAX_TOKENS = 2e4;
-function observationsPoolMaxTokens(runtime) {
-  const value = runtime.config.observationsPoolMaxTokens;
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : DEFAULT_OBSERVATIONS_POOL_MAX_TOKENS;
-}
-var CUT_POINT_ROLES = /* @__PURE__ */ new Set(["user", "assistant", "bashExecution", "custom", "branchSummary", "compactionSummary"]);
-function isCutPointEntry(entry) {
-  if (entry.type === "compaction") return false;
-  try {
-    return sessionEntryToContextMessages(entry).some((message) => CUT_POINT_ROLES.has(message.role));
-  } catch {
-    return false;
-  }
-}
-function findCutPointAtOrBefore(entries, index, startIndex) {
-  for (let i = Math.min(index, entries.length - 1); i >= startIndex && i >= 0; i--) {
-    if (isCutPointEntry(entries[i])) return i;
-  }
-  return -1;
-}
-function resolveCompactionCut(entries, firstKeptEntryId, options) {
-  const cutIndex = entryIndexForId(entries, firstKeptEntryId);
-  if (cutIndex === -1) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
-  const gap = unobservedSourceSpanBefore(entries, cutIndex);
-  if (!gap) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
-  if (options.reason === "overflow") return { kind: "delegate", reason: "overflow recovery", gap };
-  const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
-  if (!coverageMarkerId) return { kind: "delegate", reason: "no observation coverage", gap };
-  const rangeStart = compactionRangeStartIndex(entries);
-  const coverageIndex2 = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
-  if (coverageIndex2 < rangeStart) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
-  const safeCutIndex = findCutPointAtOrBefore(entries, gap.firstIndex, rangeStart);
-  if (safeCutIndex <= rangeStart) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
-  const freedTokens = rawTokensAfterIndex(entries, rangeStart - 1) - rawTokensAfterIndex(entries, safeCutIndex - 1);
-  if (freedTokens <= 0) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
-  const retainedTokens = rawTokensAfterIndex(entries, safeCutIndex - 1);
-  if (retainedTokens > options.maxRetainedTokens) {
-    return {
-      kind: "delegate",
-      reason: `retaining ~${retainedTokens.toLocaleString()} tokens exceeds the ~${options.maxRetainedTokens.toLocaleString()}-token budget`,
-      gap
-    };
-  }
-  return {
-    kind: "cut",
-    cut: { firstKeptEntryId: entries[safeCutIndex].id, foldThroughEntryId: coverageMarkerId },
-    gap,
-    retainedTokens
-  };
-}
-function gapLabel(gap) {
-  return `${gap.entryCount} source entr${gap.entryCount === 1 ? "y" : "ies"} (~${gap.tokens.toLocaleString()} tokens)`;
-}
-function debugContext(runtime, ctx) {
-  let sessionId;
-  let sessionFile;
-  try {
-    const manager = ctx.sessionManager;
-    sessionId = manager?.getSessionId?.();
-    sessionFile = manager?.getSessionFile?.();
-  } catch {
-  }
-  return {
-    enabled: runtime.config.debugLog === true,
-    cwd: ctx.cwd,
-    sessionId,
-    sessionFile,
-    runId: `compaction-${Date.now().toString(36)}`
-  };
-}
-async function handleCompaction(pi, event, ctx, runtime) {
-  const { preparation, branchEntries } = event;
-  const { firstKeptEntryId, tokensBefore } = preparation;
-  let entries = branchEntries;
-  const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : void 0;
-  const maxRetainedTokens = resolveCompactionMaxRetainedTokens(runtime.config, contextWindow);
-  const summaryMaxTokens = resolveCompactionSummaryMaxTokens(runtime.config, contextWindow);
-  const reason = event.reason;
-  let resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
-  if (resolution.gap && runtime.config.compactionCatchUpMaxChunks > 0 && !runtime.consolidationInFlight && latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED) !== void 0) {
-    const catchUp = await catchUpObserver({
-      pi,
-      runtime,
-      ctx,
-      entries,
-      gap: resolution.gap,
-      maxChunks: runtime.config.compactionCatchUpMaxChunks,
-      signal: event.signal
-    });
-    debugLog("compaction.catch_up", { ...catchUp, gapEntries: resolution.gap.entryCount, gapTokens: resolution.gap.tokens });
-    if (catchUp.chunksRecorded > 0) {
-      entries = ctx.sessionManager?.getBranch?.() ?? entries;
-      resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
-    }
-  }
-  let projection;
-  let summary = "";
-  if (resolution.kind === "cut") {
-    projection = buildCompactionProjection(
-      entries,
-      resolution.cut.foldThroughEntryId,
-      { observationsPoolMaxTokens: observationsPoolMaxTokens(runtime) }
-    );
-    const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, { maxTokens: summaryMaxTokens });
-    summary = rendered.text;
-    const hadRecords = projection.reflections.length + projection.observations.length > 0;
-    if (hadRecords && rendered.reflections.length + rendered.observations.length === 0) {
-      debugLog("compaction.summary_budget_empty", {
-        summaryMaxTokens,
-        reflections: projection.reflections.length,
-        observations: projection.observations.length
-      });
-      if (ctx.hasUI) {
-        ctx.ui.notify(
-          `Observational memory: no memory record fits the ~${summaryMaxTokens.toLocaleString()}-token summary budget; delegating to Pi's native summarizer`,
-          "warning"
-        );
-      }
-      summary = "";
-    }
-    if (resolution.gap && resolution.retainedTokens !== void 0) {
-      const summaryTokens = estimateStringTokens(summary);
-      const afterTokens = resolution.retainedTokens + summaryTokens;
-      if (afterTokens > maxRetainedTokens) {
-        resolution = {
-          kind: "delegate",
-          gap: resolution.gap,
-          reason: `retaining ~${resolution.retainedTokens.toLocaleString()} tokens plus a ~${summaryTokens.toLocaleString()}-token memory summary exceeds the ~${maxRetainedTokens.toLocaleString()}-token budget`
-        };
+  const observations = Array.from(accumulated.values());
+  if (streamError || truncatedByTurnLimit) {
+    const order = new Map(allowedSourceEntryIds.map((id, index) => [id, index]));
+    let coversUpToId;
+    let coversIndex = -1;
+    for (const observation of observations) {
+      for (const id of observation.sourceEntryIds) {
+        const index = order.get(id);
+        if (index !== void 0 && index > coversIndex) {
+          coversIndex = index;
+          coversUpToId = id;
+        }
       }
     }
-  }
-  if (resolution.gap) {
-    debugLog("compaction.observer_behind", {
-      proposedFirstKeptEntryId: firstKeptEntryId,
-      unobservedEntries: resolution.gap.entryCount,
-      unobservedTokens: resolution.gap.tokens,
-      outcome: resolution.kind,
-      ...resolution.kind === "cut" ? {
-        firstKeptEntryId: resolution.cut.firstKeptEntryId,
-        foldThroughEntryId: resolution.cut.foldThroughEntryId,
-        retainedTokens: resolution.retainedTokens,
-        summaryTokens: estimateStringTokens(summary),
-        maxRetainedTokens
-      } : { reason: resolution.reason }
-    });
-  }
-  if (resolution.kind === "delegate") {
-    if (ctx.hasUI) {
-      ctx.ui.notify(
-        `Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut and they cannot be retained (${resolution.reason}); delegating to Pi's native summarizer`,
-        "warning"
-      );
-    }
-    return void 0;
-  }
-  if (!projection || summary.length === 0) {
-    return void 0;
-  }
-  if (resolution.gap && ctx.hasUI) {
-    ctx.ui.notify(
-      `Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut; keeping them in context until they are observed`,
-      "info"
+    const partial = coversUpToId ? { observations, coversUpToId } : void 0;
+    throw new ObserverStreamError(
+      streamError?.stopReason ?? "max_turns",
+      streamError?.errorMessage ?? (truncatedByTurnLimit ? "observer hit the turn limit before covering the chunk" : void 0),
+      partial
     );
   }
-  return {
-    compaction: {
-      summary,
-      firstKeptEntryId: resolution.cut.firstKeptEntryId,
-      tokensBefore,
-      details: projection.details
-    }
-  };
-}
-function registerCompactionHook(pi, runtime) {
-  pi.on("session_before_compact", async (event, ctx) => {
-    if (runtime.compactHookInFlight) {
-      if (ctx.hasUI) {
-        ctx.ui.notify(
-          "Observational memory: another compaction is already in progress; cancelling duplicate",
-          "warning"
-        );
-      }
-      return { cancel: true };
-    }
-    runtime.compactHookInFlight = true;
-    try {
-      runtime.ensureConfig(ctx.cwd);
-      return await withDebugLogContext(debugContext(runtime, ctx), () => handleCompaction(pi, event, ctx, runtime));
-    } finally {
-      runtime.compactHookInFlight = false;
-    }
-  });
+  return observations;
 }
 
 // src/agents/dropper/agent.ts
@@ -2942,7 +2836,21 @@ function stageTokens(entries, customType, currentTokens, rawEstimateFn) {
   return real !== void 0 ? Math.max(raw, real) : raw;
 }
 function anyStageDue(entries, runtime, currentTokens) {
-  return stageDue(entries, runtime, currentTokens, OM_OBSERVATIONS_RECORDED, rawTokensSinceObservationCoverage, runtime.config.observeAfterTokens) || stageDue(entries, runtime, currentTokens, OM_REFLECTIONS_RECORDED, observedTokensSinceReflectionCoverage, runtime.config.reflectAfterTokens);
+  return stageDue(
+    entries,
+    runtime,
+    currentTokens,
+    OM_OBSERVATIONS_RECORDED,
+    rawTokensSinceObservationCoverage,
+    runtime.config.observeAfterTokens
+  ) || stageDue(
+    entries,
+    runtime,
+    currentTokens,
+    OM_REFLECTIONS_RECORDED,
+    observedTokensSinceReflectionCoverage,
+    runtime.config.reflectAfterTokens
+  );
 }
 function shouldNotifyWorker(runtime, ctx) {
   return runtime.config.showWorkerNotifications && ctx.hasUI;
@@ -3049,10 +2957,7 @@ async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal
       id: fallback.model?.id
     });
     if (ctx.hasUI && ctx.ui) {
-      ctx.ui.notify(
-        `Observational memory: ${stage} failed (${message}); retrying with fallback model`,
-        "warning"
-      );
+      ctx.ui.notify(`Observational memory: ${stage} failed (${message}); retrying with fallback model`, "warning");
     }
     return await work(fallback);
   }
@@ -3069,10 +2974,11 @@ function registerConsolidationTrigger(pi, runtime, hooks = {}) {
     }
     if (runtime.abortConsolidation?.()) {
       debugLog("consolidation.aborted", { reason: "agent_start" });
-      if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
-        "Observational memory: memory workers paused while the agent runs (consolidateWhenIdle)",
-        "info"
-      );
+      if (shouldNotifyWorker(runtime, ctx))
+        ctx.ui?.notify(
+          "Observational memory: memory workers paused while the agent runs (consolidateWhenIdle)",
+          "info"
+        );
     }
   });
   pi.on("turn_end", (_event, ctx) => {
@@ -3117,14 +3023,20 @@ function maybeLaunchConsolidation(pi, runtime, ctx) {
     sessionManager: ctx.sessionManager
   };
   const sessionMetadata = debugSessionMetadata(ctx);
-  return runtime.launchConsolidationTask(ctx, async () => withDebugLogContext({
-    enabled: runtime.config.debugLog === true,
-    cwd: ctx.cwd,
-    ...sessionMetadata,
-    runId
-  }, async () => {
-    await runConsolidationPipeline(pi, runtime, consolidationCtx);
-  }));
+  return runtime.launchConsolidationTask(
+    ctx,
+    async () => withDebugLogContext(
+      {
+        enabled: runtime.config.debugLog === true,
+        cwd: ctx.cwd,
+        ...sessionMetadata,
+        runId
+      },
+      async () => {
+        await runConsolidationPipeline(pi, runtime, consolidationCtx);
+      }
+    )
+  );
 }
 function consolidationSignal(runtime) {
   return runtime.consolidationAbortController?.signal;
@@ -3157,7 +3069,14 @@ async function runConsolidationPipeline(pi, runtime, ctx) {
   if (wasAborted(runtime)) return;
   runtime.consolidationPhase = "dropper";
   try {
-    await runDropperStage(pi, runtime, ctx, resolver, reflectorResult.sameRunReflections, reflectorResult.effectiveReflectionCoverageId);
+    await runDropperStage(
+      pi,
+      runtime,
+      ctx,
+      resolver,
+      reflectorResult.sameRunReflections,
+      reflectorResult.effectiveReflectionCoverageId
+    );
   } catch (error) {
     if (wasAborted(runtime)) return;
     debugLog("dropper.error", { errorMessage: runtime.recordConsolidationStageError(ctx, "dropper", error) });
@@ -3165,7 +3084,12 @@ async function runConsolidationPipeline(pi, runtime, ctx) {
 }
 async function runObserverStage(pi, runtime, ctx, resolver) {
   const entries = ctx.sessionManager.getBranch();
-  const tokens = stageTokens(entries, OM_OBSERVATIONS_RECORDED, realContextTokens(ctx), rawTokensSinceObservationCoverage);
+  const tokens = stageTokens(
+    entries,
+    OM_OBSERVATIONS_RECORDED,
+    realContextTokens(ctx),
+    rawTokensSinceObservationCoverage
+  );
   if (tokens < runtime.config.observeAfterTokens) return "continue";
   const sessionMetadata = debugSessionMetadata(ctx);
   const sessionIdentity = sessionMetadata.sessionId ?? sessionMetadata.sessionFile;
@@ -3175,7 +3099,10 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
     if (sessionIdentity !== backoff.sessionIdentity || coverageId !== backoff.coverageId || tokens >= backoff.tokensAtEmpty + runtime.config.observeAfterTokens) {
       runtime.observerEmptyBackoff = void 0;
     } else {
-      debugLog("observer.empty_backoff", { tokens, resumeAtTokens: backoff.tokensAtEmpty + runtime.config.observeAfterTokens });
+      debugLog("observer.empty_backoff", {
+        tokens,
+        resumeAtTokens: backoff.tokensAtEmpty + runtime.config.observeAfterTokens
+      });
       return "continue";
     }
   }
@@ -3209,13 +3136,15 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
     });
   }
   const fullMemory = fullProjection(entries);
-  const memory = boundWorkerMemory(fullMemory.reflections, fullMemory.observations, resolveWorkerMemoryMaxTokens(runtime.config, contextWindow));
+  const memory = boundWorkerMemory(
+    fullMemory.reflections,
+    fullMemory.observations,
+    resolveWorkerMemoryMaxTokens(runtime.config, contextWindow)
+  );
   const priorReflections = memory.reflections.map(reflectionToSummaryLine);
   const priorObservations = memory.observations.map(observationToSummaryLine);
-  if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
-    `Observational memory: observer running on ~${chunkTokens.toLocaleString()}-token chunk`,
-    "info"
-  );
+  if (shouldNotifyWorker(runtime, ctx))
+    ctx.ui?.notify(`Observational memory: observer running on ~${chunkTokens.toLocaleString()}-token chunk`, "info");
   debugLog("observer.start", {
     tokens,
     chunkTokens,
@@ -3229,27 +3158,46 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
   });
   let observations;
   try {
-    observations = await runStageWithFallback(ctx, "observer", resolved, resolver, (worker) => runObserver({
-      model: worker.model,
-      apiKey: worker.apiKey,
-      headers: worker.headers,
-      env: worker.env,
-      priorReflections,
-      priorObservations,
-      chunk,
-      allowedSourceEntryIds: sourceEntryIds,
-      maxTurns: runtime.config.agentMaxTurns,
-      maxOutputTokens: runtime.config.agentMaxTokens,
-      signal: consolidationSignal(runtime),
-      thinkingLevel: workerThinkingLevel(runtime, worker),
-      modelRegistry: ctx.modelRegistry
-    }), consolidationSignal(runtime));
+    observations = await runStageWithFallback(
+      ctx,
+      "observer",
+      resolved,
+      resolver,
+      (worker) => runObserver({
+        model: worker.model,
+        apiKey: worker.apiKey,
+        headers: worker.headers,
+        env: worker.env,
+        priorReflections,
+        priorObservations,
+        chunk,
+        allowedSourceEntryIds: sourceEntryIds,
+        maxTurns: runtime.config.agentMaxTurns,
+        maxOutputTokens: runtime.config.agentMaxTokens,
+        signal: consolidationSignal(runtime),
+        thinkingLevel: workerThinkingLevel(runtime, worker),
+        modelRegistry: ctx.modelRegistry
+      }),
+      consolidationSignal(runtime)
+    );
   } catch (error) {
     if (wasAborted(runtime)) {
       debugLog("observer.aborted", { coversUpToId });
       return "abort";
     }
     if (error instanceof ObserverStreamError) {
+      if (error.partial) {
+        const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
+        if (partialData) {
+          debugLog("observer.partial", {
+            count: error.partial.observations.length,
+            coversUpToId: error.partial.coversUpToId,
+            chunkCoversUpToId: coversUpToId
+          });
+          appendEntry(pi, OM_OBSERVATIONS_RECORDED, partialData);
+          runtime.observerEmptyBackoff = void 0;
+        }
+      }
       runtime.recordConsolidationStageError(ctx, "observer", error);
       return "abort";
     }
@@ -3262,10 +3210,11 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
   if (!observations || observations.length === 0) {
     debugLog("observer.empty", { coversUpToId });
     runtime.observerEmptyBackoff = { sessionIdentity, coverageId, tokensAtEmpty: tokens };
-    if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
-      "Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
-      "info"
-    );
+    if (shouldNotifyWorker(runtime, ctx))
+      ctx.ui?.notify(
+        "Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
+        "info"
+      );
     return "continue";
   }
   runtime.observerEmptyBackoff = void 0;
@@ -3278,22 +3227,26 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
   });
   appendEntry(pi, OM_OBSERVATIONS_RECORDED, data);
   debugLog("observer.appended", { count: observations.length, coversUpToId });
-  if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
-    `Observational memory: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`,
-    "info"
-  );
+  if (shouldNotifyWorker(runtime, ctx))
+    ctx.ui?.notify(
+      `Observational memory: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`,
+      "info"
+    );
   return "continue";
 }
 async function runReflectorStage(pi, runtime, ctx, resolver) {
   const entries = ctx.sessionManager.getBranch();
-  const reflectionTokens = stageTokens(entries, OM_REFLECTIONS_RECORDED, realContextTokens(ctx), observedTokensSinceReflectionCoverage);
+  const reflectionTokens = stageTokens(
+    entries,
+    OM_REFLECTIONS_RECORDED,
+    realContextTokens(ctx),
+    observedTokensSinceReflectionCoverage
+  );
   if (reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
   const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
   if (!observationCoverageId) return { outcome: "continue", sameRunReflections: [] };
-  if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
-    `Observational memory: reflector running (~${reflectionTokens.toLocaleString()} tokens)`,
-    "info"
-  );
+  if (shouldNotifyWorker(runtime, ctx))
+    ctx.ui?.notify(`Observational memory: reflector running (~${reflectionTokens.toLocaleString()} tokens)`, "info");
   const resolved = await resolver.resolve("reflector");
   if (!resolved) return { outcome: "abort", sameRunReflections: [] };
   if (wasAborted(runtime)) {
@@ -3301,26 +3254,33 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
     return { outcome: "abort", sameRunReflections: [] };
   }
   const folded = foldLedger(entries);
-  const reflections = await runStageWithFallback(ctx, "reflector", resolved, resolver, (worker) => {
-    const reflectorMemory = boundWorkerMemory(
-      folded.reflections,
-      folded.activeObservations,
-      resolveWorkerMemoryMaxTokens(runtime.config, worker.model.contextWindow)
-    );
-    return runReflector({
-      model: worker.model,
-      apiKey: worker.apiKey,
-      headers: worker.headers,
-      env: worker.env,
-      reflections: reflectorMemory.reflections,
-      observations: reflectorMemory.observations,
-      maxTurns: runtime.config.agentMaxTurns,
-      maxOutputTokens: runtime.config.agentMaxTokens,
-      signal: consolidationSignal(runtime),
-      thinkingLevel: workerThinkingLevel(runtime, worker),
-      modelRegistry: ctx.modelRegistry
-    });
-  }, consolidationSignal(runtime));
+  const reflections = await runStageWithFallback(
+    ctx,
+    "reflector",
+    resolved,
+    resolver,
+    (worker) => {
+      const reflectorMemory = boundWorkerMemory(
+        folded.reflections,
+        folded.activeObservations,
+        resolveWorkerMemoryMaxTokens(runtime.config, worker.model.contextWindow)
+      );
+      return runReflector({
+        model: worker.model,
+        apiKey: worker.apiKey,
+        headers: worker.headers,
+        env: worker.env,
+        reflections: reflectorMemory.reflections,
+        observations: reflectorMemory.observations,
+        maxTurns: runtime.config.agentMaxTurns,
+        maxOutputTokens: runtime.config.agentMaxTokens,
+        signal: consolidationSignal(runtime),
+        thinkingLevel: workerThinkingLevel(runtime, worker),
+        modelRegistry: ctx.modelRegistry
+      });
+    },
+    consolidationSignal(runtime)
+  );
   if (wasAborted(runtime)) {
     debugLog("reflector.aborted", {});
     return { outcome: "abort", sameRunReflections: [] };
@@ -3368,10 +3328,11 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
     fullness: metrics.fullness,
     maxDropsAllowed: metrics.maxDropsAllowed
   });
-  if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(
-    `Observational memory: dropper running after reflection \u2014 active observation pool ~${metrics.observationTokens.toLocaleString()} / ${metrics.targetTokens.toLocaleString()} target tokens (${Math.round(metrics.fullness * 100).toLocaleString()}%)`,
-    "info"
-  );
+  if (shouldNotifyWorker(runtime, ctx))
+    ctx.ui?.notify(
+      `Observational memory: dropper running after reflection \u2014 active observation pool ~${metrics.observationTokens.toLocaleString()} / ${metrics.targetTokens.toLocaleString()} target tokens (${Math.round(metrics.fullness * 100).toLocaleString()}%)`,
+      "info"
+    );
   const resolved = await resolver.resolve("dropper");
   if (!resolved) return "abort";
   if (wasAborted(runtime)) {
@@ -3379,28 +3340,35 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
     return "abort";
   }
   const reflectionsForDropper = mergeReflections(folded.reflections, sameRunReflections);
-  const droppedIds = await runStageWithFallback(ctx, "dropper", resolved, resolver, (worker) => {
-    const dropperMemory = boundWorkerMemory(
-      reflectionsForDropper,
-      folded.activeObservations,
-      resolveWorkerMemoryMaxTokens(runtime.config, worker.model.contextWindow),
-      { observationsFrom: "oldest" }
-    );
-    return runDropper({
-      model: worker.model,
-      apiKey: worker.apiKey,
-      headers: worker.headers,
-      env: worker.env,
-      reflections: dropperMemory.reflections,
-      observations: dropperMemory.observations,
-      targetTokens: runtime.config.observationsPoolTargetTokens,
-      maxTurns: runtime.config.agentMaxTurns,
-      maxOutputTokens: runtime.config.agentMaxTokens,
-      signal: consolidationSignal(runtime),
-      thinkingLevel: workerThinkingLevel(runtime, worker),
-      modelRegistry: ctx.modelRegistry
-    });
-  }, consolidationSignal(runtime));
+  const droppedIds = await runStageWithFallback(
+    ctx,
+    "dropper",
+    resolved,
+    resolver,
+    (worker) => {
+      const dropperMemory = boundWorkerMemory(
+        reflectionsForDropper,
+        folded.activeObservations,
+        resolveWorkerMemoryMaxTokens(runtime.config, worker.model.contextWindow),
+        { observationsFrom: "oldest" }
+      );
+      return runDropper({
+        model: worker.model,
+        apiKey: worker.apiKey,
+        headers: worker.headers,
+        env: worker.env,
+        reflections: dropperMemory.reflections,
+        observations: dropperMemory.observations,
+        targetTokens: runtime.config.observationsPoolTargetTokens,
+        maxTurns: runtime.config.agentMaxTurns,
+        maxOutputTokens: runtime.config.agentMaxTokens,
+        signal: consolidationSignal(runtime),
+        thinkingLevel: workerThinkingLevel(runtime, worker),
+        modelRegistry: ctx.modelRegistry
+      });
+    },
+    consolidationSignal(runtime)
+  );
   if (wasAborted(runtime)) {
     debugLog("dropper.aborted", {});
     return "abort";
@@ -3415,6 +3383,327 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
   });
   if (data) appendEntry(pi, OM_OBSERVATIONS_DROPPED, data);
   return "continue";
+}
+
+// src/hooks/compaction-catch-up.ts
+async function catchUpObserver(args) {
+  const { pi, runtime, ctx, entries, gap, maxChunks, signal } = args;
+  const result = { chunksRecorded: 0 };
+  if (maxChunks <= 0) return result;
+  const workerCtx = {
+    cwd: ctx.cwd,
+    hasUI: ctx.hasUI,
+    ui: ctx.ui,
+    model: ctx.model,
+    modelRegistry: ctx.modelRegistry,
+    getContextUsage: ctx.getContextUsage,
+    sessionManager: ctx.sessionManager
+  };
+  const resolver = makeModelResolver(runtime, workerCtx);
+  const resolved = await resolver.resolve("observer");
+  if (!resolved) {
+    debugLog("compaction.catch_up.model_unavailable", {});
+    return { ...result, stoppedBecause: "model_unavailable" };
+  }
+  const contextWindow = observerChunkContextWindow(runtime, workerCtx, resolved);
+  const maxChunkTokens = resolveObserverChunkMaxTokens(runtime.config, contextWindow);
+  const frontierIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+  let remaining = entries.slice(frontierIndex + 1, gap.lastIndex + 1).filter(isSourceEntry);
+  let branch = entries;
+  for (let chunkIndex = 0; chunkIndex < maxChunks && remaining.length > 0; chunkIndex++) {
+    if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
+    const {
+      text: chunk,
+      sourceEntryIds,
+      estimatedTokens
+    } = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
+    const coversUpToId = sourceEntryIds.at(-1);
+    if (!chunk.trim() || !coversUpToId) break;
+    const fullMemory = fullProjection(branch);
+    const memory = boundWorkerMemory(
+      fullMemory.reflections,
+      fullMemory.observations,
+      resolveWorkerMemoryMaxTokens(runtime.config, contextWindow)
+    );
+    if (runtime.config.showWorkerNotifications && ctx.hasUI) {
+      ctx.ui.notify(
+        `Observational memory: observing ${sourceEntryIds.length} unobserved source entr${sourceEntryIds.length === 1 ? "y" : "ies"} (~${estimatedTokens.toLocaleString()} tokens) before compacting`,
+        "info"
+      );
+    }
+    debugLog("compaction.catch_up.chunk", {
+      chunkIndex,
+      sourceEntryCount: sourceEntryIds.length,
+      estimatedTokens,
+      coversUpToId
+    });
+    let observations;
+    try {
+      observations = await runStageWithFallback(
+        workerCtx,
+        "observer",
+        resolved,
+        resolver,
+        (worker) => runObserver({
+          model: worker.model,
+          apiKey: worker.apiKey,
+          headers: worker.headers,
+          env: worker.env,
+          priorReflections: memory.reflections.map(reflectionToSummaryLine),
+          priorObservations: memory.observations.map(observationToSummaryLine),
+          chunk,
+          allowedSourceEntryIds: sourceEntryIds,
+          signal,
+          maxTurns: runtime.config.agentMaxTurns,
+          maxOutputTokens: runtime.config.agentMaxTokens,
+          thinkingLevel: workerThinkingLevel(runtime, worker),
+          modelRegistry: ctx.modelRegistry
+        }),
+        signal
+      );
+    } catch (error) {
+      if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
+      if (error instanceof ObserverStreamError && error.partial) {
+        const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
+        if (partialData) {
+          pi.appendEntry(OM_OBSERVATIONS_RECORDED, partialData);
+          result.chunksRecorded++;
+          debugLog("compaction.catch_up.partial", {
+            chunkIndex,
+            count: error.partial.observations.length,
+            coversUpToId: error.partial.coversUpToId
+          });
+        }
+      }
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      debugLog("compaction.catch_up.error", { chunkIndex, errorMessage });
+      if (ctx.hasUI) ctx.ui.notify(`Observational memory: catch-up observer failed: ${errorMessage}`, "warning");
+      return { ...result, stoppedBecause: "error" };
+    }
+    const data = observations && observations.length > 0 ? buildObservationsRecordedData(observations, coversUpToId) : void 0;
+    if (!data) {
+      debugLog("compaction.catch_up.empty", { chunkIndex, coversUpToId });
+      return { ...result, stoppedBecause: "empty" };
+    }
+    pi.appendEntry(OM_OBSERVATIONS_RECORDED, data);
+    result.chunksRecorded++;
+    debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations.length, coversUpToId });
+    const coveredIndex = entries.findIndex((entry) => entry.id === coversUpToId);
+    remaining = remaining.filter((entry) => entries.indexOf(entry) > coveredIndex);
+    branch = ctx.sessionManager?.getBranch?.() ?? branch;
+  }
+  if (remaining.length > 0 && !result.stoppedBecause) result.stoppedBecause = "max_chunks";
+  return result;
+}
+
+// src/hooks/compaction-hook.ts
+var DEFAULT_OBSERVATIONS_POOL_MAX_TOKENS = 2e4;
+function observationsPoolMaxTokens(runtime) {
+  const value = runtime.config.observationsPoolMaxTokens;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : DEFAULT_OBSERVATIONS_POOL_MAX_TOKENS;
+}
+var CUT_POINT_ROLES = /* @__PURE__ */ new Set(["user", "assistant", "bashExecution", "custom", "branchSummary", "compactionSummary"]);
+function isCutPointEntry(entry) {
+  if (entry.type === "compaction") return false;
+  try {
+    return sessionEntryToContextMessages(entry).some(
+      (message) => CUT_POINT_ROLES.has(message.role)
+    );
+  } catch {
+    return false;
+  }
+}
+function findCutPointAtOrBefore(entries, index, startIndex) {
+  for (let i = Math.min(index, entries.length - 1); i >= startIndex && i >= 0; i--) {
+    if (isCutPointEntry(entries[i])) return i;
+  }
+  return -1;
+}
+function resolveCompactionCut(entries, firstKeptEntryId, options) {
+  const cutIndex = entryIndexForId(entries, firstKeptEntryId);
+  if (cutIndex === -1) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
+  const gap = unobservedSourceSpanBefore(entries, cutIndex);
+  if (!gap) {
+    if (latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) > cutIndex) {
+      const coverageMarkerId2 = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+      if (coverageMarkerId2) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: coverageMarkerId2 } };
+    }
+    return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
+  }
+  if (options.reason === "overflow") return { kind: "delegate", reason: "overflow recovery", gap };
+  const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+  if (!coverageMarkerId) return { kind: "delegate", reason: "no observation coverage", gap };
+  const rangeStart = compactionRangeStartIndex(entries);
+  const coverageIndex2 = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+  if (coverageIndex2 < rangeStart) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
+  const safeCutIndex = findCutPointAtOrBefore(entries, gap.firstIndex, rangeStart);
+  if (safeCutIndex <= rangeStart) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
+  const freedTokens = rawTokensAfterIndex(entries, rangeStart - 1) - rawTokensAfterIndex(entries, safeCutIndex - 1);
+  if (freedTokens <= 0) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
+  const retainedTokens = rawTokensAfterIndex(entries, safeCutIndex - 1);
+  if (retainedTokens > options.maxRetainedTokens) {
+    return {
+      kind: "delegate",
+      reason: `retaining ~${retainedTokens.toLocaleString()} tokens exceeds the ~${options.maxRetainedTokens.toLocaleString()}-token budget`,
+      gap
+    };
+  }
+  return {
+    kind: "cut",
+    cut: { firstKeptEntryId: entries[safeCutIndex].id, foldThroughEntryId: coverageMarkerId },
+    gap,
+    retainedTokens
+  };
+}
+function gapLabel(gap) {
+  return `${gap.entryCount} source entr${gap.entryCount === 1 ? "y" : "ies"} (~${gap.tokens.toLocaleString()} tokens)`;
+}
+function debugContext(runtime, ctx) {
+  let sessionId;
+  let sessionFile;
+  try {
+    const manager = ctx.sessionManager;
+    sessionId = manager?.getSessionId?.();
+    sessionFile = manager?.getSessionFile?.();
+  } catch {
+  }
+  return {
+    enabled: runtime.config.debugLog === true,
+    cwd: ctx.cwd,
+    sessionId,
+    sessionFile,
+    runId: `compaction-${Date.now().toString(36)}`
+  };
+}
+async function handleCompaction(pi, event, ctx, runtime) {
+  const { preparation, branchEntries } = event;
+  const { firstKeptEntryId, tokensBefore } = preparation;
+  let entries = branchEntries;
+  const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : void 0;
+  const maxRetainedTokens = resolveCompactionMaxRetainedTokens(runtime.config, contextWindow);
+  const summaryMaxTokens = resolveCompactionSummaryMaxTokens(runtime.config, contextWindow);
+  const reason = event.reason;
+  let resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
+  if (resolution.gap && runtime.config.compactionCatchUpMaxChunks > 0 && !runtime.consolidationInFlight && latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED) !== void 0) {
+    const catchUp = await catchUpObserver({
+      pi,
+      runtime,
+      ctx,
+      entries,
+      gap: resolution.gap,
+      maxChunks: runtime.config.compactionCatchUpMaxChunks,
+      signal: event.signal
+    });
+    debugLog("compaction.catch_up", {
+      ...catchUp,
+      gapEntries: resolution.gap.entryCount,
+      gapTokens: resolution.gap.tokens
+    });
+    if (catchUp.chunksRecorded > 0) {
+      entries = ctx.sessionManager?.getBranch?.() ?? entries;
+      resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
+    }
+  }
+  let projection;
+  let summary = "";
+  const files = mergeFileLists(preparation.fileOps, previousFileLists(entries));
+  if (resolution.kind === "cut") {
+    projection = buildCompactionProjection(entries, resolution.cut.foldThroughEntryId, {
+      observationsPoolMaxTokens: observationsPoolMaxTokens(runtime)
+    });
+    const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, {
+      maxTokens: summaryMaxTokens,
+      files
+    });
+    summary = rendered.text;
+    const hadRecords = projection.reflections.length + projection.observations.length > 0;
+    if (hadRecords && rendered.reflections.length + rendered.observations.length === 0) {
+      debugLog("compaction.summary_budget_empty", {
+        summaryMaxTokens,
+        reflections: projection.reflections.length,
+        observations: projection.observations.length
+      });
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          `Observational memory: no memory record fits the ~${summaryMaxTokens.toLocaleString()}-token summary budget; delegating to Pi's native summarizer`,
+          "warning"
+        );
+      }
+      summary = "";
+    }
+    if (resolution.gap && resolution.retainedTokens !== void 0) {
+      const summaryTokens = estimateStringTokens(summary);
+      const afterTokens = resolution.retainedTokens + summaryTokens;
+      if (afterTokens > maxRetainedTokens) {
+        resolution = {
+          kind: "delegate",
+          gap: resolution.gap,
+          reason: `retaining ~${resolution.retainedTokens.toLocaleString()} tokens plus a ~${summaryTokens.toLocaleString()}-token memory summary exceeds the ~${maxRetainedTokens.toLocaleString()}-token budget`
+        };
+      }
+    }
+  }
+  if (resolution.gap) {
+    debugLog("compaction.observer_behind", {
+      proposedFirstKeptEntryId: firstKeptEntryId,
+      unobservedEntries: resolution.gap.entryCount,
+      unobservedTokens: resolution.gap.tokens,
+      outcome: resolution.kind,
+      ...resolution.kind === "cut" ? {
+        firstKeptEntryId: resolution.cut.firstKeptEntryId,
+        foldThroughEntryId: resolution.cut.foldThroughEntryId,
+        retainedTokens: resolution.retainedTokens,
+        summaryTokens: estimateStringTokens(summary),
+        maxRetainedTokens
+      } : { reason: resolution.reason }
+    });
+  }
+  if (resolution.kind === "delegate") {
+    if (ctx.hasUI) {
+      ctx.ui.notify(
+        `Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut and they cannot be retained (${resolution.reason}); delegating to Pi's native summarizer`,
+        "warning"
+      );
+    }
+    return void 0;
+  }
+  if (!projection || summary.length === 0) {
+    return void 0;
+  }
+  if (resolution.gap && ctx.hasUI) {
+    ctx.ui.notify(
+      `Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut; keeping them in context until they are observed`,
+      "info"
+    );
+  }
+  return {
+    compaction: {
+      summary,
+      firstKeptEntryId: resolution.cut.firstKeptEntryId,
+      tokensBefore,
+      details: { ...projection.details, readFiles: files.readFiles, modifiedFiles: files.modifiedFiles }
+    }
+  };
+}
+function registerCompactionHook(pi, runtime) {
+  pi.on("session_before_compact", async (event, ctx) => {
+    if (runtime.compactHookInFlight) {
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          "Observational memory: another compaction is already in progress; cancelling duplicate",
+          "warning"
+        );
+      }
+      return { cancel: true };
+    }
+    runtime.compactHookInFlight = true;
+    try {
+      runtime.ensureConfig(ctx.cwd);
+      return await withDebugLogContext(debugContext(runtime, ctx), () => handleCompaction(pi, event, ctx, runtime));
+    } finally {
+      runtime.compactHookInFlight = false;
+    }
+  });
 }
 
 // src/evict/markers.ts
@@ -4940,6 +5229,11 @@ function* branchTexts(entries) {
     }
     if (entry.type === "custom_message") {
       yield* blockTexts(entry.content);
+      continue;
+    }
+    if (entry.type === "context_edit") {
+      const replacement = entry.replacement;
+      yield* blockTexts(replacement?.content);
       continue;
     }
     if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
