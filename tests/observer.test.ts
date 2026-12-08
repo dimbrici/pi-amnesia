@@ -1,9 +1,17 @@
 import { describe, expect, it } from "vitest";
 
-import { normalizeSourceEntryIds, OBSERVATION_TIMESTAMP_PATTERN, ObserverStreamError, runObserver } from "../src/agents/observer/agent.js";
+import {
+	normalizeSourceEntryIds,
+	OBSERVATION_TIMESTAMP_PATTERN,
+	ObserverStreamError,
+	runObserver,
+} from "../src/agents/observer/agent.js";
 import { AGENT_LOOP_MAX_TOKENS } from "../src/model-budget.js";
 
-function fakeAgentLoop(handler: (prompts: any[], context: any, config: any) => Promise<void> | void, events: any[] = []): any {
+function fakeAgentLoop(
+	handler: (prompts: any[], context: any, config: any) => Promise<void> | void,
+	events: any[] = [],
+): any {
 	return ((prompts: any[], context: any, config: any) => ({
 		async *[Symbol.asyncIterator]() {
 			for (const event of events) yield event;
@@ -155,7 +163,9 @@ describe("runObserver", () => {
 	it("rejects invented source ids and returns no observations", async () => {
 		const loop = fakeAgentLoop(async (_prompts, context) => {
 			await context.tools[0].execute("tool-1", {
-				observations: [{ timestamp: "2026-05-02 10:30", content: "Bad source", relevance: "medium", sourceEntryIds: ["missing"] }],
+				observations: [
+					{ timestamp: "2026-05-02 10:30", content: "Bad source", relevance: "medium", sourceEntryIds: ["missing"] },
+				],
 			});
 		});
 
@@ -193,17 +203,29 @@ describe("runObserver", () => {
 		}
 	});
 
-	it("keeps partial observations when the stream errors after recording", async () => {
-		const loop = fakeAgentLoop(async (_prompts, context) => {
-			await context.tools[0].execute("tool-1", {
-				observations: [{ timestamp: "2026-05-02 10:30", content: "Kept despite later error", relevance: "high", sourceEntryIds: ["entry-a"] }],
-			});
-		}, [assistantEndEvent("error", "gateway timeout")]);
+	it("reports a stream error after recording as a partial failure instead of a complete result", async () => {
+		const loop = fakeAgentLoop(
+			async (_prompts, context) => {
+				await context.tools[0].execute("tool-1", {
+					observations: [
+						{
+							timestamp: "2026-05-02 10:30",
+							content: "Kept despite later error",
+							relevance: "high",
+							sourceEntryIds: ["entry-a"],
+						},
+					],
+				});
+			},
+			[assistantEndEvent("error", "gateway timeout")],
+		);
 
-		const observations = await runObserver({ ...baseArgs, agentLoop: loop });
+		const error = await runObserver({ ...baseArgs, agentLoop: loop }).catch((e) => e);
 
-		expect(observations).toHaveLength(1);
-		expect(observations?.[0].content).toBe("Kept despite later error");
+		expect(error).toBeInstanceOf(ObserverStreamError);
+		expect(error.partial.observations).toHaveLength(1);
+		expect(error.partial.observations[0].content).toBe("Kept despite later error");
+		expect(error.partial.coversUpToId).toBe("entry-a");
 	});
 
 	it("uses finishTurn as an observer turn cap without overriding hard exits", async () => {
@@ -219,6 +241,25 @@ describe("runObserver", () => {
 		expect(finishTurn({ message: { stopReason: "aborted" } })).toBeUndefined();
 		expect(finishTurn({ message: { stopReason: "toolUse" } })).toBeUndefined();
 		expect(finishTurn({ message: { stopReason: "stop" } })).toEqual({ action: "end" });
+	});
+
+	it("reports a run cut off by the turn limit while it still wanted to record as partial", async () => {
+		const loop = fakeAgentLoop(async (_prompts, context, config) => {
+			await context.tools[0].execute("tool-1", {
+				observations: [
+					{ timestamp: "2026-05-02 10:30", content: "First batch", relevance: "high", sourceEntryIds: ["entry-a"] },
+				],
+			});
+			config.finishTurn?.({
+				message: { stopReason: "toolUse", content: [{ type: "toolCall", name: "record_observations" }] },
+			});
+		});
+
+		const error = await runObserver({ ...baseArgs, agentLoop: loop, maxTurns: 1 }).catch((e) => e);
+
+		expect(error).toBeInstanceOf(ObserverStreamError);
+		expect(error.stopReason).toBe("max_turns");
+		expect(error.partial.coversUpToId).toBe("entry-a");
 	});
 
 	it("uses configured observer thinking level for reasoning models", async () => {
