@@ -21,9 +21,11 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.16.0
+          # Release jobs never restore a dependency cache: a poisoned cache would ship in the package.
+          package-manager-cache: false
       - name: Verify release identity
         env:
           EXPECTED_REPOSITORY: dimbrici/pi-amnesia
@@ -79,9 +81,11 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.16.0
+          # Release jobs never restore a dependency cache: a poisoned cache would ship in the package.
+          package-manager-cache: false
       - name: Verify release identity
         env:
           EXPECTED_REPOSITORY: dimbrici/pi-amnesia
