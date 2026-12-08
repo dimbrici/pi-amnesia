@@ -304,6 +304,43 @@ function loadConfig(cwd, env = process.env) {
   };
 }
 
+// src/session-ledger/file-ops.ts
+function stringArray(value) {
+  return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+}
+function previousFileLists(entries) {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.type !== "compaction") continue;
+    const details = entry.details;
+    return { readFiles: stringArray(details?.readFiles), modifiedFiles: stringArray(details?.modifiedFiles) };
+  }
+  return { readFiles: [], modifiedFiles: [] };
+}
+function mergeFileLists(fileOps, previous) {
+  const read = new Set(previous.readFiles);
+  const modified = new Set(previous.modifiedFiles);
+  if (fileOps) {
+    for (const file of fileOps.read) read.add(file);
+    for (const file of fileOps.written) modified.add(file);
+    for (const file of fileOps.edited) modified.add(file);
+  }
+  return {
+    readFiles: [...read].filter((file) => !modified.has(file)).sort(),
+    modifiedFiles: [...modified].sort()
+  };
+}
+function formatFileLists(readFiles, modifiedFiles) {
+  const sections = [];
+  if (readFiles.length > 0) sections.push(`<read-files>
+${readFiles.join("\n")}
+</read-files>`);
+  if (modifiedFiles.length > 0) sections.push(`<modified-files>
+${modifiedFiles.join("\n")}
+</modified-files>`);
+  return sections.join("\n\n");
+}
+
 // src/session-ledger/types.ts
 var OM_OBSERVATIONS_RECORDED = "om.observations.recorded";
 var OM_REFLECTIONS_RECORDED = "om.reflections.recorded";
@@ -373,6 +410,61 @@ function buildReflectionsRecordedData(reflections, coversUpToId) {
 function buildObservationsDroppedData(observationIds, coversUpToId) {
   if (observationIds.length === 0 || !isNonEmptyString(coversUpToId)) return void 0;
   return { observationIds, coversUpToId };
+}
+
+// src/session-ledger/fold.ts
+function foldEndIndex(entries, upToEntryId) {
+  if (!upToEntryId) return entries.length - 1;
+  const idx = entries.findIndex((entry) => entry.id === upToEntryId);
+  return idx === -1 ? entries.length - 1 : idx;
+}
+function isCustomEntry(entry, customType) {
+  return entry.type === "custom" && entry.customType === customType;
+}
+function foldLedger(entries, options = {}) {
+  const observationsById = /* @__PURE__ */ new Map();
+  const reflectionsById = /* @__PURE__ */ new Map();
+  const droppedObservationIds = /* @__PURE__ */ new Set();
+  const endIdx = foldEndIndex(entries, options.upToEntryId);
+  for (let i = 0; i <= endIdx; i++) {
+    const entry = entries[i];
+    if (!entry) continue;
+    if (isCustomEntry(entry, OM_OBSERVATIONS_RECORDED)) {
+      if (!isObservationsRecordedData(entry.data)) continue;
+      for (const observation of entry.data.observations) {
+        if (!observationsById.has(observation.id)) {
+          observationsById.set(observation.id, observation);
+        }
+      }
+      continue;
+    }
+    if (isCustomEntry(entry, OM_REFLECTIONS_RECORDED)) {
+      if (!isReflectionsRecordedData(entry.data)) continue;
+      for (const reflection of entry.data.reflections) {
+        if (!reflectionsById.has(reflection.id)) {
+          reflectionsById.set(reflection.id, reflection);
+        }
+      }
+      continue;
+    }
+    if (isCustomEntry(entry, OM_OBSERVATIONS_DROPPED)) {
+      if (!isObservationsDroppedData(entry.data)) continue;
+      for (const observationId of entry.data.observationIds) {
+        droppedObservationIds.add(observationId);
+      }
+    }
+  }
+  const observations = Array.from(observationsById.values());
+  const activeObservations = observations.filter((observation) => !droppedObservationIds.has(observation.id));
+  const reflections = Array.from(reflectionsById.values());
+  return {
+    observations,
+    activeObservations,
+    droppedObservationIds,
+    reflections,
+    observationsById,
+    reflectionsById
+  };
 }
 
 // src/session-ledger/progress.ts
@@ -552,61 +644,6 @@ function unobservedSourceSpanBefore(entries, cutIndex) {
   }
   if (firstIndex === -1) return void 0;
   return { firstIndex, lastIndex, entryCount, tokens };
-}
-
-// src/session-ledger/fold.ts
-function foldEndIndex(entries, upToEntryId) {
-  if (!upToEntryId) return entries.length - 1;
-  const idx = entries.findIndex((entry) => entry.id === upToEntryId);
-  return idx === -1 ? entries.length - 1 : idx;
-}
-function isCustomEntry(entry, customType) {
-  return entry.type === "custom" && entry.customType === customType;
-}
-function foldLedger(entries, options = {}) {
-  const observationsById = /* @__PURE__ */ new Map();
-  const reflectionsById = /* @__PURE__ */ new Map();
-  const droppedObservationIds = /* @__PURE__ */ new Set();
-  const endIdx = foldEndIndex(entries, options.upToEntryId);
-  for (let i = 0; i <= endIdx; i++) {
-    const entry = entries[i];
-    if (!entry) continue;
-    if (isCustomEntry(entry, OM_OBSERVATIONS_RECORDED)) {
-      if (!isObservationsRecordedData(entry.data)) continue;
-      for (const observation of entry.data.observations) {
-        if (!observationsById.has(observation.id)) {
-          observationsById.set(observation.id, observation);
-        }
-      }
-      continue;
-    }
-    if (isCustomEntry(entry, OM_REFLECTIONS_RECORDED)) {
-      if (!isReflectionsRecordedData(entry.data)) continue;
-      for (const reflection of entry.data.reflections) {
-        if (!reflectionsById.has(reflection.id)) {
-          reflectionsById.set(reflection.id, reflection);
-        }
-      }
-      continue;
-    }
-    if (isCustomEntry(entry, OM_OBSERVATIONS_DROPPED)) {
-      if (!isObservationsDroppedData(entry.data)) continue;
-      for (const observationId of entry.data.observationIds) {
-        droppedObservationIds.add(observationId);
-      }
-    }
-  }
-  const observations = Array.from(observationsById.values());
-  const activeObservations = observations.filter((observation) => !droppedObservationIds.has(observation.id));
-  const reflections = Array.from(reflectionsById.values());
-  return {
-    observations,
-    activeObservations,
-    droppedObservationIds,
-    reflections,
-    observationsById,
-    reflectionsById
-  };
 }
 
 // src/session-ledger/projection.ts
@@ -914,6 +951,7 @@ function observationToSummaryLine(observation) {
 function reflectionToSummaryLine(reflection) {
   return `[${reflection.id}] ${reflection.content}`;
 }
+var SUMMARY_FILES_MAX_SHARE = 0.2;
 var SUMMARY_OBSERVATIONS_MIN_SHARE = 0.5;
 function estimateTokens(text) {
   return Math.ceil(text.length / 4);
@@ -930,6 +968,43 @@ function selectWithinBudget(records, line, budget) {
   keptIndexes.reverse();
   return { kept: keptIndexes.map((i) => records[i]), tokens };
 }
+var FILES_SECTION_TOKENS = 12;
+var FILES_NOTE_TOKENS = 14;
+function selectFilesWithinBudget(files, budget) {
+  const total = files.readFiles.length + files.modifiedFiles.length;
+  if (budget === void 0) return { files, omitted: 0 };
+  if (budget < FILES_NOTE_TOKENS) return { files: { readFiles: [], modifiedFiles: [] }, omitted: total, silent: true };
+  let remaining = budget - FILES_NOTE_TOKENS;
+  const pick2 = (list) => {
+    const kept = [];
+    let opened = false;
+    for (const file of list) {
+      const cost = estimateTokens(file) + 1 + (opened ? 0 : FILES_SECTION_TOKENS);
+      if (cost > remaining) continue;
+      remaining -= cost;
+      opened = true;
+      kept.push(file);
+    }
+    return kept;
+  };
+  const modifiedFiles = pick2(files.modifiedFiles);
+  const readFiles = pick2(files.readFiles);
+  return { files: { readFiles, modifiedFiles }, omitted: total - readFiles.length - modifiedFiles.length };
+}
+function omittedQualifier(all, kept) {
+  if (kept.length === 0) return "";
+  const tail = all.slice(all.length - kept.length);
+  return tail.every((record, i) => record === kept[i]) ? "older " : "";
+}
+function renderFiles(selection) {
+  if (selection.silent) return "";
+  const text = formatFileLists(selection.files.readFiles, selection.files.modifiedFiles);
+  if (selection.omitted === 0) return text;
+  const note = `(${selection.omitted} more file${selection.omitted === 1 ? "" : "s"} omitted to fit the summary budget.)`;
+  return text ? `${text}
+
+${note}` : note;
+}
 function renderSummaryWithBudget(reflections, observations, options = {}) {
   if (reflections.length === 0 && observations.length === 0) {
     return { text: "", reflections: [], observations: [], omittedReflections: 0, omittedObservations: 0 };
@@ -937,13 +1012,33 @@ function renderSummaryWithBudget(reflections, observations, options = {}) {
   let keptReflections = reflections;
   let keptObservations = observations;
   const maxTokens = options.maxTokens;
+  const wantedFiles = options.files && options.files.readFiles.length + options.files.modifiedFiles.length > 0 ? options.files : void 0;
+  let fileSelection;
+  let filesText = "";
   if (maxTokens !== void 0 && Number.isFinite(maxTokens) && maxTokens > 0) {
     const fixed = estimateTokens(CONTEXT_USAGE_INSTRUCTIONS) + estimateTokens("## Reflections\n## Observations\n\n\n\n") + 40;
-    const budget = Math.max(0, maxTokens - fixed);
-    const reserved = selectWithinBudget(observations, observationToSummaryLine, Math.floor(budget * SUMMARY_OBSERVATIONS_MIN_SHARE));
+    let budget = Math.max(0, maxTokens - fixed);
+    if (wantedFiles) {
+      fileSelection = selectFilesWithinBudget(wantedFiles, Math.floor(budget * SUMMARY_FILES_MAX_SHARE));
+      filesText = renderFiles(fileSelection);
+      if (filesText) budget = Math.max(0, budget - estimateTokens(filesText) - 1);
+    }
+    const reserved = selectWithinBudget(
+      observations,
+      observationToSummaryLine,
+      Math.floor(budget * SUMMARY_OBSERVATIONS_MIN_SHARE)
+    );
     const pickedReflections = selectWithinBudget(reflections, reflectionToSummaryLine, budget - reserved.tokens);
     keptReflections = pickedReflections.kept;
-    keptObservations = selectWithinBudget(observations, observationToSummaryLine, budget - pickedReflections.tokens).kept;
+    keptObservations = selectWithinBudget(
+      observations,
+      observationToSummaryLine,
+      budget - pickedReflections.tokens
+    ).kept;
+  }
+  if (wantedFiles && !fileSelection) {
+    fileSelection = { files: wantedFiles, omitted: 0 };
+    filesText = renderFiles(fileSelection);
   }
   const omittedReflections = reflections.length - keptReflections.length;
   const omittedObservations = observations.length - keptObservations.length;
@@ -956,18 +1051,28 @@ ${keptReflections.map(reflectionToSummaryLine).join("\n")}`);
     parts.push(`## Observations
 ${keptObservations.map(observationToSummaryLine).join("\n")}`);
   }
+  if (filesText) parts.push(filesText);
   if (omittedReflections > 0 || omittedObservations > 0) {
     const omitted = [];
-    if (omittedReflections > 0) omitted.push(`${omittedReflections} older reflection${omittedReflections === 1 ? "" : "s"}`);
-    if (omittedObservations > 0) omitted.push(`${omittedObservations} older observation${omittedObservations === 1 ? "" : "s"}`);
-    parts.push(`(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`);
+    if (omittedReflections > 0)
+      omitted.push(
+        `${omittedReflections} ${omittedQualifier(reflections, keptReflections)}reflection${omittedReflections === 1 ? "" : "s"}`
+      );
+    if (omittedObservations > 0)
+      omitted.push(
+        `${omittedObservations} ${omittedQualifier(observations, keptObservations)}observation${omittedObservations === 1 ? "" : "s"}`
+      );
+    parts.push(
+      `(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`
+    );
   }
   return {
     text: parts.join("\n\n"),
     reflections: keptReflections,
     observations: keptObservations,
     omittedReflections,
-    omittedObservations
+    omittedObservations,
+    ...fileSelection ? { files: fileSelection.files, omittedFiles: fileSelection.omitted } : {}
   };
 }
 
@@ -3367,7 +3472,9 @@ var CUT_POINT_ROLES = /* @__PURE__ */ new Set(["user", "assistant", "bashExecuti
 function isCutPointEntry(entry) {
   if (entry.type === "compaction") return false;
   try {
-    return sessionEntryToContextMessages(entry).some((message) => CUT_POINT_ROLES.has(message.role));
+    return sessionEntryToContextMessages(entry).some(
+      (message) => CUT_POINT_ROLES.has(message.role)
+    );
   } catch {
     return false;
   }
@@ -3382,7 +3489,13 @@ function resolveCompactionCut(entries, firstKeptEntryId, options) {
   const cutIndex = entryIndexForId(entries, firstKeptEntryId);
   if (cutIndex === -1) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
   const gap = unobservedSourceSpanBefore(entries, cutIndex);
-  if (!gap) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
+  if (!gap) {
+    if (latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) > cutIndex) {
+      const coverageMarkerId2 = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+      if (coverageMarkerId2) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: coverageMarkerId2 } };
+    }
+    return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
+  }
   if (options.reason === "overflow") return { kind: "delegate", reason: "overflow recovery", gap };
   const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
   if (!coverageMarkerId) return { kind: "delegate", reason: "no observation coverage", gap };
@@ -3447,7 +3560,11 @@ async function handleCompaction(pi, event, ctx, runtime) {
       maxChunks: runtime.config.compactionCatchUpMaxChunks,
       signal: event.signal
     });
-    debugLog("compaction.catch_up", { ...catchUp, gapEntries: resolution.gap.entryCount, gapTokens: resolution.gap.tokens });
+    debugLog("compaction.catch_up", {
+      ...catchUp,
+      gapEntries: resolution.gap.entryCount,
+      gapTokens: resolution.gap.tokens
+    });
     if (catchUp.chunksRecorded > 0) {
       entries = ctx.sessionManager?.getBranch?.() ?? entries;
       resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
@@ -3455,13 +3572,15 @@ async function handleCompaction(pi, event, ctx, runtime) {
   }
   let projection;
   let summary = "";
+  const files = mergeFileLists(preparation.fileOps, previousFileLists(entries));
   if (resolution.kind === "cut") {
-    projection = buildCompactionProjection(
-      entries,
-      resolution.cut.foldThroughEntryId,
-      { observationsPoolMaxTokens: observationsPoolMaxTokens(runtime) }
-    );
-    const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, { maxTokens: summaryMaxTokens });
+    projection = buildCompactionProjection(entries, resolution.cut.foldThroughEntryId, {
+      observationsPoolMaxTokens: observationsPoolMaxTokens(runtime)
+    });
+    const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, {
+      maxTokens: summaryMaxTokens,
+      files
+    });
     summary = rendered.text;
     const hadRecords = projection.reflections.length + projection.observations.length > 0;
     if (hadRecords && rendered.reflections.length + rendered.observations.length === 0) {
@@ -3528,7 +3647,7 @@ async function handleCompaction(pi, event, ctx, runtime) {
       summary,
       firstKeptEntryId: resolution.cut.firstKeptEntryId,
       tokensBefore,
-      details: projection.details
+      details: { ...projection.details, readFiles: files.readFiles, modifiedFiles: files.modifiedFiles }
     }
   };
 }
