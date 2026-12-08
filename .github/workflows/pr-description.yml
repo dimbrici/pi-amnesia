@@ -1,0 +1,45 @@
+name: PR description
+
+# Pull request descriptions follow the same rule as commits: tools are not credited.
+# Some tools append an attribution footer every time they write a description, so this
+# removes those lines after each write. Run it by hand for an older pull request.
+on:
+  pull_request:
+    types: [opened, edited, reopened]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to clean
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  strip-attribution:
+    # Same-repository branches only: a fork's pull request gets no write token, and
+    # Dependabot writes its own descriptions.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login != 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+      - name: Remove AI attribution lines from the description
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+        run: |
+          [[ "$PR" =~ ^[0-9]+$ ]] || { echo "not a pull request number: $PR"; exit 1; }
+          gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json body --jq .body > body.md
+          node scripts/check-ai-attribution.mjs --strip body.md > clean.md
+          if cmp -s body.md clean.md; then echo "description is clean"; exit 0; fi
+          [[ -s clean.md || ! -s body.md ]] || { echo "refusing to blank a non-empty description"; exit 1; }
+          gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --body-file clean.md
+          echo "removed attribution lines:"
+          diff body.md clean.md || true
