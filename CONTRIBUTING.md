@@ -23,7 +23,8 @@ CI runs the same checks on every pull request, so `--no-verify` only moves the f
   release-please turns them into versions and `CHANGELOG.md`.
 - Each commit says why, what changed, and how it was proven.
 - No AI attribution: no `Co-authored-by`, `Signed-off-by` or `Generated with` lines naming an AI tool, and no AI
-  session links. `scripts/check-ai-attribution.mjs` enforces this in the commit-msg hook and in CI.
+  session links. `scripts/check-ai-attribution.mjs` enforces this in the commit-msg hook and in CI. The same rule holds
+  for pull request descriptions: the `PR description` workflow removes such lines after every write.
 
 ## Quality gates
 

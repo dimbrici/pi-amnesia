@@ -40,7 +40,8 @@ extension and the host packages external — `scripts/build.js` explains why.
 
 Conventional Commits, enforced by commitlint in the commit-msg hook and in CI. Never add AI attribution
 (`Co-authored-by`/`Signed-off-by`/`Generated with` naming an AI tool, or AI session links):
-`scripts/check-ai-attribution.mjs` rejects the commit. Hooks live in `lefthook.yml`; `CONTRIBUTING.md` has the rest.
+`scripts/check-ai-attribution.mjs` rejects the commit. PR descriptions follow the same rule; some tools append a footer on
+every write, and `.github/workflows/pr-description.yml` strips it. Hooks live in `lefthook.yml`; `CONTRIBUTING.md` has the rest.
 
 ## Eviction (pi-amnesia)
 
