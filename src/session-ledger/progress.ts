@@ -1,9 +1,12 @@
 import { estimateEntryTokens } from "../tokens.js";
 import {
+	type Entry,
+	isObservationsDroppedData,
+	isObservationsRecordedData,
+	isReflectionsRecordedData,
 	OM_OBSERVATIONS_DROPPED,
 	OM_OBSERVATIONS_RECORDED,
 	OM_REFLECTIONS_RECORDED,
-	type Entry,
 	type V3MemoryCustomType,
 } from "./types.js";
 
@@ -25,21 +28,15 @@ export function entryIndexForId(entries: Entry[], entryId: string | undefined): 
 	return idx ?? -1;
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
-}
-
-function isNonEmptyArray(value: unknown): value is unknown[] {
-	return Array.isArray(value) && value.length > 0;
-}
-
-function isValidCoverageEntry(entry: Entry, customType: V3MemoryCustomType): entry is Entry & { data: { coversUpToId: string } } {
+function isValidCoverageEntry(
+	entry: Entry,
+	customType: V3MemoryCustomType,
+): entry is Entry & { data: { coversUpToId: string } } {
 	if (entry.type !== "custom" || entry.customType !== customType) return false;
-	if (!isObject(entry.data) || typeof entry.data.coversUpToId !== "string") return false;
-
-	if (customType === OM_OBSERVATIONS_RECORDED) return isNonEmptyArray(entry.data.observations);
-	if (customType === OM_REFLECTIONS_RECORDED) return isNonEmptyArray(entry.data.reflections);
-	return isNonEmptyArray(entry.data.observationIds);
+	// Same validators as the fold: a marker the fold ignores must not move the frontier.
+	if (customType === OM_OBSERVATIONS_RECORDED) return isObservationsRecordedData(entry.data);
+	if (customType === OM_REFLECTIONS_RECORDED) return isReflectionsRecordedData(entry.data);
+	return isObservationsDroppedData(entry.data);
 }
 
 export function latestCoverageIndex(entries: Entry[], customType: V3MemoryCustomType): number {
@@ -74,7 +71,11 @@ export function latestCoverageMarkerId(entries: Entry[], customType: V3MemoryCus
 	return latestMarkerId;
 }
 
-export function earlierCoverageMarkerId(entries: Entry[], firstId: string | undefined, secondId: string | undefined): string | undefined {
+export function earlierCoverageMarkerId(
+	entries: Entry[],
+	firstId: string | undefined,
+	secondId: string | undefined,
+): string | undefined {
 	if (!firstId) return secondId;
 	if (!secondId) return firstId;
 
@@ -153,7 +154,10 @@ type UsageLike = {
 export function contextTokensFromUsage(usage: unknown): number | undefined {
 	if (!usage || typeof usage !== "object") return undefined;
 	const u = usage as UsageLike;
-	const total = typeof u.totalTokens === "number" && Number.isFinite(u.totalTokens) && u.totalTokens > 0 ? u.totalTokens : undefined;
+	const total =
+		typeof u.totalTokens === "number" && Number.isFinite(u.totalTokens) && u.totalTokens > 0
+			? u.totalTokens
+			: undefined;
 	if (total !== undefined) return total;
 	const parts = [u.input, u.output, u.cacheRead, u.cacheWrite];
 	if (parts.every((p) => typeof p === "number" && Number.isFinite(p))) {
@@ -196,7 +200,9 @@ export function realContextTokensAfterCompaction(entries: Entry[], compactionIdx
  * full context as "growth" and re-fire stages every turn.
  */
 export function realContextTokensAtCoverage(entries: Entry[], coverageIdx: number): number | undefined {
-	for (let i = coverageIdx; i >= 0; i--) {
+	// Usage at/before the latest compaction is pre-compaction scale: never a baseline.
+	const floor = findLastCompactionIndex(entries);
+	for (let i = coverageIdx; i > floor; i--) {
 		const t = validAssistantContextTokens(entries[i]);
 		if (t !== undefined) return t;
 	}

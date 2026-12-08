@@ -482,18 +482,11 @@ function entryIndexForId(entries, entryId) {
   const idx = entryIndexById(entries).get(entryId);
   return idx ?? -1;
 }
-function isObject(value) {
-  return typeof value === "object" && value !== null;
-}
-function isNonEmptyArray(value) {
-  return Array.isArray(value) && value.length > 0;
-}
 function isValidCoverageEntry(entry, customType) {
   if (entry.type !== "custom" || entry.customType !== customType) return false;
-  if (!isObject(entry.data) || typeof entry.data.coversUpToId !== "string") return false;
-  if (customType === OM_OBSERVATIONS_RECORDED) return isNonEmptyArray(entry.data.observations);
-  if (customType === OM_REFLECTIONS_RECORDED) return isNonEmptyArray(entry.data.reflections);
-  return isNonEmptyArray(entry.data.observationIds);
+  if (customType === OM_OBSERVATIONS_RECORDED) return isObservationsRecordedData(entry.data);
+  if (customType === OM_REFLECTIONS_RECORDED) return isReflectionsRecordedData(entry.data);
+  return isObservationsDroppedData(entry.data);
 }
 function latestCoverageIndex(entries, customType) {
   const idToIndex = entryIndexById(entries);
@@ -586,7 +579,8 @@ function realContextTokensAfterCompaction(entries, compactionIdx) {
   return void 0;
 }
 function realContextTokensAtCoverage(entries, coverageIdx) {
-  for (let i = coverageIdx; i >= 0; i--) {
+  const floor = findLastCompactionIndex(entries);
+  for (let i = coverageIdx; i > floor; i--) {
     const t = validAssistantContextTokens(entries[i]);
     if (t !== void 0) return t;
   }
@@ -1609,9 +1603,33 @@ function textOnly(content) {
   if (!Array.isArray(content)) return "";
   return content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
 }
+function bashExecutionText(msg) {
+  let text = `Ran \`${msg.command ?? ""}\`
+`;
+  text += msg.output ? `\`\`\`
+${msg.output}
+\`\`\`` : "(no output)";
+  if (msg.cancelled) text += "\n\n(command cancelled)";
+  else if (msg.exitCode !== null && msg.exitCode !== void 0 && msg.exitCode !== 0) {
+    text += `
+
+Command exited with code ${msg.exitCode}`;
+  }
+  if (msg.truncated) text += "\n\n[output truncated]";
+  return text;
+}
+function asBashExecution(msg) {
+  if (typeof msg !== "object" || msg === null) return void 0;
+  return msg.role === "bashExecution" ? msg : void 0;
+}
 function serializeConversation(messages) {
   return messages.map((msg) => {
     const time = formatTimestamp(msg.timestamp);
+    const bash = asBashExecution(msg);
+    if (bash) {
+      if (bash.excludeFromContext) return null;
+      return `[User bash @ ${time}]: ${bashExecutionText(bash)}`;
+    }
     if (msg.role === "user") {
       const text2 = textOnly(msg.content);
       return `[User @ ${time}]: ${text2}`;
@@ -1723,6 +1741,11 @@ function renderRecallMessage(entry) {
   if (!entry.message || typeof entry.message !== "object") return null;
   const msg = entry.message;
   const time = formatRecallTimestamp(msg.timestamp, entry.timestamp);
+  const bash = asBashExecution(msg);
+  if (bash) {
+    const note = bash.excludeFromContext ? " (excluded from context)" : "";
+    return `[User bash${note} @ ${time}]: ${bashExecutionText(bash)}`;
+  }
   if (msg.role === "user") {
     return `[User @ ${time}]: ${textAndPlaceholders(msg.content)}`;
   }
@@ -5195,6 +5218,11 @@ function* branchTexts(entries) {
     }
     if (entry.type === "custom_message") {
       yield* blockTexts(entry.content);
+      continue;
+    }
+    if (entry.type === "context_edit") {
+      const replacement = entry.replacement;
+      yield* blockTexts(replacement?.content);
       continue;
     }
     if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
