@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mock = vi.hoisted(() => ({ agentDir: "" }));
@@ -10,9 +10,10 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
 	estimateTokens: () => 0,
 }));
 
-import { logAgentStreamError } from "../src/agents/stream-errors.js";
+import { agentLog, setAgentLog } from "../src/agents/log.js";
 import { ObserverStreamError, runObserver } from "../src/agents/observer/agent.js";
-import { debugLogRelativePath, withDebugLogContext } from "../src/debug-log.js";
+import { logAgentStreamError } from "../src/agents/stream-errors.js";
+import { debugLog, debugLogRelativePath, withDebugLogContext } from "../src/debug-log.js";
 
 describe("agent stream error logging", () => {
 	let root: string;
@@ -21,9 +22,11 @@ describe("agent stream error logging", () => {
 		root = `${tmpdir()}/om-stream-errors-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 		mock.agentDir = join(root, "agent");
 		mkdirSync(mock.agentDir, { recursive: true });
+		setAgentLog(debugLog);
 	});
 
 	afterEach(() => {
+		setAgentLog();
 		rmSync(root, { recursive: true, force: true });
 	});
 
@@ -35,6 +38,15 @@ describe("agent stream error logging", () => {
 			.filter(Boolean)
 			.map((line) => JSON.parse(line));
 	}
+
+	it("drops agent events until a sink is installed", () => {
+		setAgentLog();
+		const seen: string[] = [];
+		agentLog("observer.dropped");
+		setAgentLog((event) => seen.push(event));
+		agentLog("observer.kept");
+		expect(seen).toEqual(["observer.kept"]);
+	});
 
 	it("logs assistant message_end with stopReason error, prefixed with the stage", () => {
 		withDebugLogContext({ enabled: true, sessionId: "session-stream-1" }, () => {
@@ -107,15 +119,17 @@ describe("agent stream error logging", () => {
 		})) as any;
 
 		await withDebugLogContext({ enabled: true, sessionId: "session-stream-4" }, async () => {
-			await expect(runObserver({
-				model: {} as any,
-				apiKey: "test",
-				priorReflections: [],
-				priorObservations: [],
-				chunk: "[Source entry id: entry-a]\nSome content.",
-				allowedSourceEntryIds: ["entry-a"],
-				agentLoop: failingLoop,
-			})).rejects.toBeInstanceOf(ObserverStreamError);
+			await expect(
+				runObserver({
+					model: {} as any,
+					apiKey: "test",
+					priorReflections: [],
+					priorObservations: [],
+					chunk: "[Source entry id: entry-a]\nSome content.",
+					allowedSourceEntryIds: ["entry-a"],
+					agentLoop: failingLoop,
+				}),
+			).rejects.toBeInstanceOf(ObserverStreamError);
 		});
 
 		const events = readLoggedEvents("session-stream-4");

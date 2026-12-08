@@ -1,5 +1,5 @@
 import type { AgentEvent } from "@earendil-works/pi-agent-core";
-import { debugLog } from "../debug-log.js";
+import { agentLog } from "./log.js";
 
 /**
  * Surface LLM failures from an agent-loop event stream.
@@ -15,7 +15,7 @@ export function logAgentStreamError(stage: "observer" | "reflector" | "dropper",
 	const message = event.message;
 	if (message.role !== "assistant") return;
 	if (message.stopReason !== "error" && message.stopReason !== "aborted") return;
-	debugLog(`${stage}.stream_error`, {
+	agentLog(`${stage}.stream_error`, {
 		stopReason: message.stopReason,
 		errorMessage: message.errorMessage,
 	});

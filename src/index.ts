@@ -1,6 +1,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { setAgentLog } from "./agents/log.js";
 import { registerStatusCommand } from "./commands/status.js";
 import { registerViewCommand } from "./commands/view.js";
+import { debugLog } from "./debug-log.js";
 import { Store } from "./guard/store.js";
 import { registerCompactionHook } from "./hooks/compaction-hook.js";
 import { maybeTriggerCompaction, registerCompactionTrigger } from "./hooks/compaction-trigger.js";
@@ -20,11 +22,13 @@ import { registerRecallTool } from "./tools/recall-observation.js";
  *   - request guard: a per-request safety net for provider size limits (off unless configured).
  */
 export default function piAmnesia(pi: ExtensionAPI) {
+	setAgentLog(debugLog);
 	const runtime = new Runtime();
 	const guardStore = new Store();
 
 	registerConsolidationTrigger(pi, runtime, {
-		afterIdleConsolidation: (ctx) => maybeTriggerCompaction(runtime, ctx as Parameters<typeof maybeTriggerCompaction>[1]),
+		afterIdleConsolidation: (ctx) =>
+			maybeTriggerCompaction(runtime, ctx as Parameters<typeof maybeTriggerCompaction>[1]),
 	});
 	registerCompactionTrigger(pi, runtime);
 	registerCompactionHook(pi, runtime);
