@@ -11,8 +11,8 @@ import {
 	oldV2ObservationEntry,
 	reflection,
 	reflectionsRecordedEntry,
-	textCustomMessage,
 	type TestEntry,
+	textCustomMessage,
 } from "./fixtures/session.js";
 
 function setup(args: { entries: TestEntry[]; observationsPoolMaxTokens?: number; compactHookInFlight?: boolean }) {
@@ -43,11 +43,15 @@ function setup(args: { entries: TestEntry[]; observationsPoolMaxTokens?: number;
 		ui: { notify: vi.fn() },
 		sessionManager: { getBranch: vi.fn(() => args.entries) },
 	};
-	const run = (firstKeptEntryId = args.entries.at(-1)?.id ?? "missing") => handler!({
-		preparation: { firstKeptEntryId, tokensBefore: 123 },
-		branchEntries: args.entries,
-		signal: undefined,
-	}, ctx);
+	const run = (firstKeptEntryId = args.entries.at(-1)?.id ?? "missing") =>
+		handler!(
+			{
+				preparation: { firstKeptEntryId, tokensBefore: 123 },
+				branchEntries: args.entries,
+				signal: undefined,
+			},
+			ctx,
+		);
 	return { pi, runtime, ctx, run };
 }
 
@@ -74,7 +78,7 @@ describe("V3 compaction hook", () => {
 		];
 		const { run } = setup({ entries, observationsPoolMaxTokens: 100 });
 
-		const result = await run("raw-1") as any;
+		const result = (await run("raw-1")) as any;
 
 		expect(result.compaction.details.fullFold).toBe(false);
 		expect(result.compaction.details.observations.map((obs: any) => obs.id)).toEqual(["aaaaaaaaaaaa"]);
@@ -92,7 +96,10 @@ describe("V3 compaction hook", () => {
 			textCustomMessage("raw-1", "aaaa"),
 			observationsRecordedEntry("om-aaaaaaaaaaaa", { observations: [obs1], coversUpToId: "raw-1" }),
 			reflectionsRecordedEntry("om-eeeeeeeeeeee", { reflections: [ref1], coversUpToId: "raw-1" }),
-			compactionEntry("cmp-full", { firstKeptEntryId: "raw-1", details: memoryDetails({ fullFold: true, observations: [obs1], reflections: [ref1] }) }),
+			compactionEntry("cmp-full", {
+				firstKeptEntryId: "raw-1",
+				details: memoryDetails({ fullFold: true, observations: [obs1], reflections: [ref1] }),
+			}),
 			textCustomMessage("raw-2", "bbbb"),
 			observationsRecordedEntry("om-bbbbbbbbbbbb", { observations: [obs2], coversUpToId: "raw-2" }),
 			reflectionsRecordedEntry("om-ffffffffffff", { reflections: [ref2], coversUpToId: "raw-2" }),
@@ -100,9 +107,9 @@ describe("V3 compaction hook", () => {
 		];
 		const { run } = setup({ entries, observationsPoolMaxTokens: 100 });
 
-		const result = await run("raw-2") as any;
+		const result = (await run("raw-2")) as any;
 
-		expect(result.compaction.details).toMatchObject({ type: "om.folded", version: 1, fullFold: false });
+		expect(result.compaction.details).toMatchObject({ type: "amnesia.folded", version: 1, fullFold: false });
 		expect(result.compaction.details.observations.map((obs: any) => obs.id)).toEqual(["aaaaaaaaaaaa", "bbbbbbbbbbbb"]);
 		expect(result.compaction.details.reflections.map((ref: any) => ref.id)).toEqual(["eeeeeeeeeeee"]);
 		expect(result.compaction.summary).toContain("## Reflections\n[eeeeeeeeeeee]");
@@ -118,7 +125,10 @@ describe("V3 compaction hook", () => {
 			textCustomMessage("raw-1", "aaaa"),
 			observationsRecordedEntry("om-aaaaaaaaaaaa", { observations: [obs1], coversUpToId: "raw-1" }),
 			reflectionsRecordedEntry("om-eeeeeeeeeeee", { reflections: [ref1], coversUpToId: "raw-1" }),
-			compactionEntry("cmp-full", { firstKeptEntryId: "raw-1", details: memoryDetails({ fullFold: true, observations: [obs1], reflections: [ref1] }) }),
+			compactionEntry("cmp-full", {
+				firstKeptEntryId: "raw-1",
+				details: memoryDetails({ fullFold: true, observations: [obs1], reflections: [ref1] }),
+			}),
 			textCustomMessage("raw-2", "bbbb"),
 			observationsRecordedEntry("om-bbbbbbbbbbbb", { observations: [obs2], coversUpToId: "raw-2" }),
 			reflectionsRecordedEntry("om-ffffffffffff", { reflections: [ref2], coversUpToId: "raw-2" }),
@@ -126,7 +136,7 @@ describe("V3 compaction hook", () => {
 		];
 		const { run } = setup({ entries, observationsPoolMaxTokens: 100 });
 
-		const result = await run("raw-2") as any;
+		const result = (await run("raw-2")) as any;
 
 		expect(result.compaction.details.fullFold).toBe(true);
 		expect(result.compaction.details.observations.map((obs: any) => obs.id)).toEqual(["bbbbbbbbbbbb"]);
@@ -165,7 +175,7 @@ describe("V3 compaction hook", () => {
 
 		await expect(run("raw-1")).resolves.toEqual({ cancel: true });
 		expect(ctx.ui.notify).toHaveBeenCalledWith(
-			"Observational memory: another compaction is already in progress; cancelling duplicate",
+			"Amnesia: another compaction is already in progress; cancelling duplicate",
 			"warning",
 		);
 	});

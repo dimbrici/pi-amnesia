@@ -48,7 +48,7 @@ Also covered by: 0c9d8e7f6a5b
 pi install git:github.com/dimbrici/pi-amnesia
 ```
 
-Remove `pi-observational-memory` first: both register a `recall` tool and compaction hooks. Sessions started with pi-observational-memory keep their memory, since the `om.*` entries are unchanged.
+Remove `pi-observational-memory` first: both register a `recall` tool and compaction hooks. Ledger entries use the `amnesia.*` prefix (`amnesia.observations.recorded`, `amnesia.reflections.recorded`, `amnesia.observations.dropped`, `amnesia.folded`).
 
 Requires pi 0.87 or newer (`context_edit` entries and the `agent_before_settle` boundary); developed and tested against pi 1.8.
 

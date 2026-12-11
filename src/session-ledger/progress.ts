@@ -1,13 +1,13 @@
 import { estimateEntryTokens } from "../tokens.js";
 import {
+	AMNESIA_OBSERVATIONS_DROPPED,
+	AMNESIA_OBSERVATIONS_RECORDED,
+	AMNESIA_REFLECTIONS_RECORDED,
+	type AmnesiaLedgerCustomType,
 	type Entry,
 	isObservationsDroppedData,
 	isObservationsRecordedData,
 	isReflectionsRecordedData,
-	OM_OBSERVATIONS_DROPPED,
-	OM_OBSERVATIONS_RECORDED,
-	OM_REFLECTIONS_RECORDED,
-	type V3MemoryCustomType,
 } from "./types.js";
 
 const SOURCE_ENTRY_TYPES = new Set(["message", "custom_message", "branch_summary"]);
@@ -30,16 +30,16 @@ export function entryIndexForId(entries: Entry[], entryId: string | undefined): 
 
 function isValidCoverageEntry(
 	entry: Entry,
-	customType: V3MemoryCustomType,
+	customType: AmnesiaLedgerCustomType,
 ): entry is Entry & { data: { coversUpToId: string } } {
 	if (entry.type !== "custom" || entry.customType !== customType) return false;
 	// Same validators as the fold: a marker the fold ignores must not move the frontier.
-	if (customType === OM_OBSERVATIONS_RECORDED) return isObservationsRecordedData(entry.data);
-	if (customType === OM_REFLECTIONS_RECORDED) return isReflectionsRecordedData(entry.data);
+	if (customType === AMNESIA_OBSERVATIONS_RECORDED) return isObservationsRecordedData(entry.data);
+	if (customType === AMNESIA_REFLECTIONS_RECORDED) return isReflectionsRecordedData(entry.data);
 	return isObservationsDroppedData(entry.data);
 }
 
-export function latestCoverageIndex(entries: Entry[], customType: V3MemoryCustomType): number {
+export function latestCoverageIndex(entries: Entry[], customType: AmnesiaLedgerCustomType): number {
 	const idToIndex = entryIndexById(entries);
 	let latest = -1;
 
@@ -53,7 +53,7 @@ export function latestCoverageIndex(entries: Entry[], customType: V3MemoryCustom
 	return latest;
 }
 
-export function latestCoverageMarkerId(entries: Entry[], customType: V3MemoryCustomType): string | undefined {
+export function latestCoverageMarkerId(entries: Entry[], customType: AmnesiaLedgerCustomType): string | undefined {
 	const idToIndex = entryIndexById(entries);
 	let latestIndex = -1;
 	let latestMarkerId: string | undefined;
@@ -95,16 +95,16 @@ export function rawTokensAfterIndex(entries: Entry[], index: number): number {
 	return total;
 }
 
-export function rawTokensSinceCoverage(entries: Entry[], customType: V3MemoryCustomType): number {
+export function rawTokensSinceCoverage(entries: Entry[], customType: AmnesiaLedgerCustomType): number {
 	return rawTokensAfterIndex(entries, latestCoverageIndex(entries, customType));
 }
 
 export function rawTokensSinceObservationCoverage(entries: Entry[]): number {
-	return rawTokensSinceCoverage(entries, OM_OBSERVATIONS_RECORDED);
+	return rawTokensSinceCoverage(entries, AMNESIA_OBSERVATIONS_RECORDED);
 }
 
 export function rawTokensSinceReflectionCoverage(entries: Entry[]): number {
-	return rawTokensSinceCoverage(entries, OM_REFLECTIONS_RECORDED);
+	return rawTokensSinceCoverage(entries, AMNESIA_REFLECTIONS_RECORDED);
 }
 
 /**
@@ -115,8 +115,8 @@ export function rawTokensSinceReflectionCoverage(entries: Entry[]): number {
  * due after every small observer chunk.
  */
 export function observedTokensSinceReflectionCoverage(entries: Entry[]): number {
-	const reflectionIndex = latestCoverageIndex(entries, OM_REFLECTIONS_RECORDED);
-	const observationIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+	const reflectionIndex = latestCoverageIndex(entries, AMNESIA_REFLECTIONS_RECORDED);
+	const observationIndex = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
 	if (observationIndex <= reflectionIndex) return 0;
 
 	let total = 0;
@@ -127,7 +127,7 @@ export function observedTokensSinceReflectionCoverage(entries: Entry[]): number 
 }
 
 export function rawTokensSinceDropCoverage(entries: Entry[]): number {
-	return rawTokensSinceCoverage(entries, OM_OBSERVATIONS_DROPPED);
+	return rawTokensSinceCoverage(entries, AMNESIA_OBSERVATIONS_DROPPED);
 }
 
 export function findLastCompactionIndex(entries: Entry[]): number {
@@ -225,7 +225,7 @@ export function realContextTokensAtCoverage(entries: Entry[], coverageIdx: numbe
  */
 export function realTokensSinceAnchor(
 	entries: Entry[],
-	customType: V3MemoryCustomType | undefined,
+	customType: AmnesiaLedgerCustomType | undefined,
 	currentContextTokens: number,
 ): number | undefined {
 	const coverageIdx = customType ? latestCoverageIndex(entries, customType) : -1;
@@ -270,7 +270,7 @@ export function rawTokensSinceLastCompaction(entries: Entry[]): number {
  */
 export function observedTokensSinceLastCompaction(entries: Entry[]): number {
 	const start = compactionRangeStartIndex(entries);
-	const coverageIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+	const coverageIndex = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
 	if (coverageIndex < start) return 0;
 
 	let total = 0;
@@ -296,7 +296,7 @@ export type UnobservedSourceSpan = {
  * representation. Returns undefined when coverage reaches the cut.
  */
 export function unobservedSourceSpanBefore(entries: Entry[], cutIndex: number): UnobservedSourceSpan | undefined {
-	const coverageIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+	const coverageIndex = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
 	const start = Math.max(coverageIndex + 1, compactionRangeStartIndex(entries));
 	let firstIndex = -1;
 	let lastIndex = -1;

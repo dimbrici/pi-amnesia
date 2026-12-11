@@ -40,7 +40,10 @@ describe("session-ledger V3 projections", () => {
 	it("visible projection is empty when there is no V3 compaction", () => {
 		const entries = [
 			textCustomMessage("raw-1", "aaaa"),
-			observationsRecordedEntry("om-aaaaaaaaaaaa", { observations: [observation("aaaaaaaaaaaa")], coversUpToId: "raw-1" }),
+			observationsRecordedEntry("om-aaaaaaaaaaaa", {
+				observations: [observation("aaaaaaaaaaaa")],
+				coversUpToId: "raw-1",
+			}),
 		];
 
 		expect(visibleProjection(entries)).toEqual({ observations: [], reflections: [] });
@@ -52,9 +55,15 @@ describe("session-ledger V3 projections", () => {
 		const obs2 = observation("bbbbbbbbbbbb");
 		const entries = [
 			textCustomMessage("raw-1", "aaaa"),
-			compactionEntry("cmp-1", { firstKeptEntryId: "raw-1", details: memoryDetails({ observations: [obs1], reflections: [] }) }),
+			compactionEntry("cmp-1", {
+				firstKeptEntryId: "raw-1",
+				details: memoryDetails({ observations: [obs1], reflections: [] }),
+			}),
 			textCustomMessage("raw-2", "bbbb"),
-			compactionEntry("cmp-2", { firstKeptEntryId: "raw-2", details: memoryDetails({ fullFold: true, observations: [obs2], reflections: [ref1] }) }),
+			compactionEntry("cmp-2", {
+				firstKeptEntryId: "raw-2",
+				details: memoryDetails({ fullFold: true, observations: [obs2], reflections: [ref1] }),
+			}),
 		];
 
 		expect(visibleProjection(entries)).toEqual({ observations: [obs2], reflections: [ref1] });
@@ -98,7 +107,7 @@ describe("session-ledger V3 projections", () => {
 		expect(result.fullFold).toBe(false);
 		expect(result.observations.map((obs) => obs.id)).toEqual(["aaaaaaaaaaaa"]);
 		expect(result.reflections).toEqual([]);
-		expect(result.details).toMatchObject({ type: "om.folded", version: 1, fullFold: false });
+		expect(result.details).toMatchObject({ type: "amnesia.folded", version: 1, fullFold: false });
 	});
 
 	it("normal compaction projection includes current observations but keeps reflections and drops at latest full-fold boundary", () => {
@@ -110,7 +119,10 @@ describe("session-ledger V3 projections", () => {
 			textCustomMessage("raw-1", "aaaa"),
 			observationsRecordedEntry("om-aaaaaaaaaaaa", { observations: [obs1], coversUpToId: "raw-1" }),
 			reflectionsRecordedEntry("om-eeeeeeeeeeee", { reflections: [ref1], coversUpToId: "raw-1" }),
-			compactionEntry("cmp-full", { firstKeptEntryId: "raw-1", details: memoryDetails({ fullFold: true, observations: [obs1], reflections: [ref1] }) }),
+			compactionEntry("cmp-full", {
+				firstKeptEntryId: "raw-1",
+				details: memoryDetails({ fullFold: true, observations: [obs1], reflections: [ref1] }),
+			}),
 			textCustomMessage("raw-2", "bbbb"),
 			observationsRecordedEntry("om-bbbbbbbbbbbb", { observations: [obs2], coversUpToId: "raw-2" }),
 			reflectionsRecordedEntry("om-ffffffffffff", { reflections: [ref2], coversUpToId: "raw-2" }),
@@ -122,7 +134,7 @@ describe("session-ledger V3 projections", () => {
 		expect(result.fullFold).toBe(false);
 		expect(result.observations.map((obs) => obs.id)).toEqual(["aaaaaaaaaaaa", "bbbbbbbbbbbb"]);
 		expect(result.reflections.map((ref) => ref.id)).toEqual(["eeeeeeeeeeee"]);
-		expect(result.details).toMatchObject({ type: "om.folded", version: 1, fullFold: false });
+		expect(result.details).toMatchObject({ type: "amnesia.folded", version: 1, fullFold: false });
 	});
 
 	it("full compaction projection applies reflections and drops through current boundary by coverage", () => {
@@ -134,7 +146,10 @@ describe("session-ledger V3 projections", () => {
 			textCustomMessage("raw-1", "aaaa"),
 			observationsRecordedEntry("om-aaaaaaaaaaaa", { observations: [obs1], coversUpToId: "raw-1" }),
 			reflectionsRecordedEntry("om-eeeeeeeeeeee", { reflections: [ref1], coversUpToId: "raw-1" }),
-			compactionEntry("cmp-full", { firstKeptEntryId: "raw-1", details: memoryDetails({ fullFold: true, observations: [obs1], reflections: [ref1] }) }),
+			compactionEntry("cmp-full", {
+				firstKeptEntryId: "raw-1",
+				details: memoryDetails({ fullFold: true, observations: [obs1], reflections: [ref1] }),
+			}),
 			textCustomMessage("raw-2", "bbbb"),
 			observationsRecordedEntry("om-bbbbbbbbbbbb", { observations: [obs2], coversUpToId: "raw-2" }),
 			reflectionsRecordedEntry("om-ffffffffffff", { reflections: [ref2], coversUpToId: "raw-2" }),
@@ -146,7 +161,7 @@ describe("session-ledger V3 projections", () => {
 		expect(result.fullFold).toBe(true);
 		expect(result.observations.map((obs) => obs.id)).toEqual(["bbbbbbbbbbbb"]);
 		expect(result.reflections.map((ref) => ref.id)).toEqual(["eeeeeeeeeeee", "ffffffffffff"]);
-		expect(result.details).toMatchObject({ type: "om.folded", version: 1, fullFold: true });
+		expect(result.details).toMatchObject({ type: "amnesia.folded", version: 1, fullFold: true });
 	});
 
 	it("ignores dangling coversUpToId markers during projection", () => {
@@ -238,7 +253,10 @@ describe("fold boundary persisted by a moved-cut full fold (PR #81 review, issue
 	});
 
 	it("uses the recorded fold boundary, not the retention boundary, for later maintenance", () => {
-		const details = { ...(memoryDetails({ fullFold: true, observations: [obsB], reflections: [refR] }) as object), foldThroughEntryId: "raw-3" };
+		const details = {
+			...(memoryDetails({ fullFold: true, observations: [obsB], reflections: [refR] }) as object),
+			foldThroughEntryId: "raw-3",
+		};
 		const entries = branch(details);
 
 		expect(latestFullFoldBoundaryId(entries)).toBe("raw-3");
@@ -250,7 +268,9 @@ describe("fold boundary persisted by a moved-cut full fold (PR #81 review, issue
 	});
 
 	it("still falls back to firstKeptEntryId for older compactions without the field", () => {
-		const entries = branch(memoryDetails({ fullFold: true, observations: [obsB], reflections: [refR] }) as Record<string, unknown>);
+		const entries = branch(
+			memoryDetails({ fullFold: true, observations: [obsB], reflections: [refR] }) as Record<string, unknown>,
+		);
 
 		expect(latestFullFoldBoundaryId(entries)).toBe("raw-2");
 	});

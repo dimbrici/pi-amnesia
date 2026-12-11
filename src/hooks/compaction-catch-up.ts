@@ -7,6 +7,7 @@ import { debugLog } from "../debug-log.js";
 import type { ResolveResult, Runtime } from "../runtime.js";
 import { serializeSourceAddressedBranchEntries } from "../serialize.js";
 import {
+	AMNESIA_OBSERVATIONS_RECORDED,
 	boundWorkerMemory,
 	buildObservationsRecordedData,
 	type Entry,
@@ -14,7 +15,6 @@ import {
 	isSourceEntry,
 	latestCoverageIndex,
 	type Observation,
-	OM_OBSERVATIONS_RECORDED,
 	observationToSummaryLine,
 	reflectionToSummaryLine,
 	type UnobservedSourceSpan,
@@ -68,7 +68,7 @@ function notifyCatchUpChunk(options: {
 	const { runtime, ctx, count, estimatedTokens } = options;
 	if (!runtime.config.showWorkerNotifications || !ctx.hasUI) return;
 	ctx.ui.notify(
-		`Observational memory: observing ${count} unobserved source entr${count === 1 ? "y" : "ies"} (~${estimatedTokens.toLocaleString()} tokens) before compacting`,
+		`Amnesia: observing ${count} unobserved source entr${count === 1 ? "y" : "ies"} (~${estimatedTokens.toLocaleString()} tokens) before compacting`,
 		"info",
 	);
 }
@@ -79,7 +79,7 @@ function persistPartialCatchUp(pi: ExtensionAPI, error: unknown, chunkIndex: num
 	// the last entry a recorded observation cites; the rest is re-read.
 	const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
 	if (!partialData) return false;
-	pi.appendEntry(OM_OBSERVATIONS_RECORDED, partialData);
+	pi.appendEntry(AMNESIA_OBSERVATIONS_RECORDED, partialData);
 	debugLog("compaction.catch_up.partial", {
 		chunkIndex,
 		count: error.partial.observations.length,
@@ -105,7 +105,7 @@ function handleCatchUpError(options: {
 	const recordedPartial = persistPartialCatchUp(pi, error, chunkIndex);
 	const errorMessage = error instanceof Error ? error.message : String(error);
 	debugLog("compaction.catch_up.error", { chunkIndex, errorMessage });
-	if (ctx.hasUI) ctx.ui.notify(`Observational memory: catch-up observer failed: ${errorMessage}`, "warning");
+	if (ctx.hasUI) ctx.ui.notify(`Amnesia: catch-up observer failed: ${errorMessage}`, "warning");
 	return { kind: "error", recordedPartial };
 }
 
@@ -168,7 +168,7 @@ async function runCatchUpChunk(options: {
 		return { kind: "empty" };
 	}
 
-	pi.appendEntry(OM_OBSERVATIONS_RECORDED, data);
+	pi.appendEntry(AMNESIA_OBSERVATIONS_RECORDED, data);
 	debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations.length, coversUpToId });
 	return { kind: "recorded", coversUpToId };
 }
@@ -281,7 +281,7 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 	// it, so starting later would mark unread source between the frontier and
 	// the range start as observed and the background observer would never
 	// revisit it.
-	const frontierIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+	const frontierIndex = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
 	const initialRemaining = entries.slice(frontierIndex + 1, gap.lastIndex + 1).filter(isSourceEntry);
 
 	return runCatchUpChunks(

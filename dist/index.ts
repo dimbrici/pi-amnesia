@@ -375,10 +375,10 @@ ${modifiedFiles.join("\n")}
 }
 
 // src/session-ledger/types.ts
-var OM_OBSERVATIONS_RECORDED = "om.observations.recorded";
-var OM_REFLECTIONS_RECORDED = "om.reflections.recorded";
-var OM_OBSERVATIONS_DROPPED = "om.observations.dropped";
-var OM_FOLDED = "om.folded";
+var AMNESIA_OBSERVATIONS_RECORDED = "amnesia.observations.recorded";
+var AMNESIA_REFLECTIONS_RECORDED = "amnesia.reflections.recorded";
+var AMNESIA_OBSERVATIONS_DROPPED = "amnesia.observations.dropped";
+var AMNESIA_FOLDED = "amnesia.folded";
 var RELEVANCE_VALUES = ["low", "medium", "high", "critical"];
 var MEMORY_ID_PATTERN = /^[a-f0-9]{12}$/;
 function isRelevance(value) {
@@ -421,16 +421,16 @@ function isObservationsDroppedData(value) {
 }
 function isMemoryDetails(value) {
   if (!isPlainRecord(value)) return false;
-  return value.type === OM_FOLDED && value.version === 1 && typeof value.fullFold === "boolean" && Array.isArray(value.observations) && value.observations.every(isObservation) && Array.isArray(value.reflections) && value.reflections.every(isReflection) && (value.foldThroughEntryId === void 0 || typeof value.foldThroughEntryId === "string");
+  return value.type === AMNESIA_FOLDED && value.version === 1 && typeof value.fullFold === "boolean" && Array.isArray(value.observations) && value.observations.every(isObservation) && Array.isArray(value.reflections) && value.reflections.every(isReflection) && (value.foldThroughEntryId === void 0 || typeof value.foldThroughEntryId === "string");
 }
 function isObservationsRecordedEntry(entry) {
-  return entry.type === "custom" && entry.customType === OM_OBSERVATIONS_RECORDED && isObservationsRecordedData(entry.data);
+  return entry.type === "custom" && entry.customType === AMNESIA_OBSERVATIONS_RECORDED && isObservationsRecordedData(entry.data);
 }
 function isReflectionsRecordedEntry(entry) {
-  return entry.type === "custom" && entry.customType === OM_REFLECTIONS_RECORDED && isReflectionsRecordedData(entry.data);
+  return entry.type === "custom" && entry.customType === AMNESIA_REFLECTIONS_RECORDED && isReflectionsRecordedData(entry.data);
 }
 function isObservationsDroppedEntry(entry) {
-  return entry.type === "custom" && entry.customType === OM_OBSERVATIONS_DROPPED && isObservationsDroppedData(entry.data);
+  return entry.type === "custom" && entry.customType === AMNESIA_OBSERVATIONS_DROPPED && isObservationsDroppedData(entry.data);
 }
 function buildObservationsRecordedData(observations, coversUpToId) {
   if (observations.length === 0 || !isNonEmptyString(coversUpToId)) return void 0;
@@ -460,15 +460,15 @@ function addFirstById(target, items) {
   }
 }
 function applyLedgerEntry(entry, observationsById, reflectionsById, droppedObservationIds) {
-  if (isCustomEntry(entry, OM_OBSERVATIONS_RECORDED)) {
+  if (isCustomEntry(entry, AMNESIA_OBSERVATIONS_RECORDED)) {
     if (isObservationsRecordedData(entry.data)) addFirstById(observationsById, entry.data.observations);
     return;
   }
-  if (isCustomEntry(entry, OM_REFLECTIONS_RECORDED)) {
+  if (isCustomEntry(entry, AMNESIA_REFLECTIONS_RECORDED)) {
     if (isReflectionsRecordedData(entry.data)) addFirstById(reflectionsById, entry.data.reflections);
     return;
   }
-  if (isCustomEntry(entry, OM_OBSERVATIONS_DROPPED) && isObservationsDroppedData(entry.data)) {
+  if (isCustomEntry(entry, AMNESIA_OBSERVATIONS_DROPPED) && isObservationsDroppedData(entry.data)) {
     for (const observationId of entry.data.observationIds) droppedObservationIds.add(observationId);
   }
 }
@@ -511,8 +511,8 @@ function entryIndexForId(entries, entryId) {
 }
 function isValidCoverageEntry(entry, customType) {
   if (entry.type !== "custom" || entry.customType !== customType) return false;
-  if (customType === OM_OBSERVATIONS_RECORDED) return isObservationsRecordedData(entry.data);
-  if (customType === OM_REFLECTIONS_RECORDED) return isReflectionsRecordedData(entry.data);
+  if (customType === AMNESIA_OBSERVATIONS_RECORDED) return isObservationsRecordedData(entry.data);
+  if (customType === AMNESIA_REFLECTIONS_RECORDED) return isReflectionsRecordedData(entry.data);
   return isObservationsDroppedData(entry.data);
 }
 function latestCoverageIndex(entries, customType) {
@@ -562,11 +562,11 @@ function rawTokensSinceCoverage(entries, customType) {
   return rawTokensAfterIndex(entries, latestCoverageIndex(entries, customType));
 }
 function rawTokensSinceObservationCoverage(entries) {
-  return rawTokensSinceCoverage(entries, OM_OBSERVATIONS_RECORDED);
+  return rawTokensSinceCoverage(entries, AMNESIA_OBSERVATIONS_RECORDED);
 }
 function observedTokensSinceReflectionCoverage(entries) {
-  const reflectionIndex = latestCoverageIndex(entries, OM_REFLECTIONS_RECORDED);
-  const observationIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+  const reflectionIndex = latestCoverageIndex(entries, AMNESIA_REFLECTIONS_RECORDED);
+  const observationIndex = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
   if (observationIndex <= reflectionIndex) return 0;
   let total = 0;
   for (let i = reflectionIndex + 1; i <= observationIndex; i++) {
@@ -645,7 +645,7 @@ function rawTokensSinceLastCompaction(entries) {
 }
 function observedTokensSinceLastCompaction(entries) {
   const start = compactionRangeStartIndex(entries);
-  const coverageIndex2 = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+  const coverageIndex2 = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
   if (coverageIndex2 < start) return 0;
   let total = 0;
   for (let i = start; i <= coverageIndex2; i++) {
@@ -654,7 +654,7 @@ function observedTokensSinceLastCompaction(entries) {
   return total;
 }
 function unobservedSourceSpanBefore(entries, cutIndex) {
-  const coverageIndex2 = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+  const coverageIndex2 = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
   const start = Math.max(coverageIndex2 + 1, compactionRangeStartIndex(entries));
   let firstIndex = -1;
   let lastIndex = -1;
@@ -743,7 +743,7 @@ function projectionFromMemoryDetails(details) {
     reflections: [...details.reflections]
   };
 }
-function latestV3CompactionDetails(entries) {
+function latestAmnesiaCompactionDetails(entries) {
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (entry.type !== "compaction") continue;
@@ -761,7 +761,7 @@ function fullProjection(entries, upToEntryId) {
 }
 function visibleProjection(entries, upToEntryId) {
   if (!upToEntryId) {
-    const details = latestV3CompactionDetails(entries);
+    const details = latestAmnesiaCompactionDetails(entries);
     return details ? projectionFromMemoryDetails(details) : { observations: [], reflections: [] };
   }
   return buildCompactionProjection(entries, upToEntryId, { observationsPoolMaxTokens: Number.POSITIVE_INFINITY });
@@ -796,7 +796,7 @@ function buildCompactionProjection(entries, firstKeptEntryId, config) {
   const fullFold = observationTokens >= config.observationsPoolMaxTokens;
   const projection = fullFold ? fullProjection(entries, firstKeptEntryId) : normalProjection;
   const details = {
-    type: OM_FOLDED,
+    type: AMNESIA_FOLDED,
     version: 1,
     fullFold,
     observations: projection.observations,
@@ -1174,13 +1174,18 @@ function messageOf(entry) {
 function textOfContent(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
-  return content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text).join("\n");
+  return content.filter(
+    (block) => block?.type === "text" && typeof block.text === "string"
+  ).map((block) => block.text).join("\n");
 }
 function toolOutputOf(entry) {
   const message = messageOf(entry);
   if (!message) return void 0;
   if (message.role === "toolResult") {
-    return { toolName: typeof message.toolName === "string" ? message.toolName : "tool", text: textOfContent(message.content) };
+    return {
+      toolName: typeof message.toolName === "string" ? message.toolName : "tool",
+      text: textOfContent(message.content)
+    };
   }
   if (message.role === "bashExecution" && typeof message.output === "string") {
     return { toolName: "bash", text: message.output };
@@ -1202,7 +1207,7 @@ function editedEntryTokens(entry, edits) {
 }
 function observedContextTokensSinceLastCompaction(entries) {
   const start = compactionRangeStartIndex(entries);
-  const coverageIndex2 = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+  const coverageIndex2 = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
   if (coverageIndex2 < start) return 0;
   const edits = latestEdits(entries);
   let total = 0;
@@ -1237,29 +1242,26 @@ function buildCompactCallbacks(runtime, notify) {
   return {
     onComplete: () => {
       runtime.compactInFlight = false;
-      notify("Observational memory: compaction complete", "info");
+      notify("Amnesia: compaction complete", "info");
     },
     onError: (error) => {
       runtime.compactInFlight = false;
       if (error.message === "Compaction cancelled") {
         return;
       }
-      notify(`Observational memory: ${error.message}`, "error");
+      notify(`Amnesia: ${error.message}`, "error");
     }
   };
 }
 function shouldRunDeferredCompaction(runtime, ctx, threshold, notify) {
   if (!ctx.isIdle()) {
-    notify("Observational memory: compaction deferred \u2014 agent became busy before compaction", "info");
+    notify("Amnesia: compaction deferred \u2014 agent became busy before compaction", "info");
     return false;
   }
   const currentEntries = branchEntries(ctx);
   if (!currentEntries) return false;
   if (compactionProgress(runtime, currentEntries) < threshold) {
-    notify(
-      "Observational memory: compaction skipped \u2014 another compaction already ran before deferred compaction",
-      "info"
-    );
+    notify("Amnesia: compaction skipped \u2014 another compaction already ran before deferred compaction", "info");
     return false;
   }
   return true;
@@ -1274,7 +1276,7 @@ function runDeferredCompaction(runtime, ctx, threshold, notify) {
   } catch (error) {
     runtime.compactInFlight = false;
     const msg = error instanceof Error ? error.message : String(error);
-    notify(`Observational memory: compact threw: ${msg}`, "error");
+    notify(`Amnesia: compact threw: ${msg}`, "error");
   }
 }
 function maybeTriggerCompaction(runtime, ctx) {
@@ -1288,7 +1290,7 @@ function maybeTriggerCompaction(runtime, ctx) {
   if (progress < threshold) return;
   const notify = createNotifier(ctx);
   notify(
-    `Observational memory: compaction threshold reached (~${progress.toLocaleString()} ${progressLabel(runtime)} source tokens); triggering compaction`,
+    `Amnesia: compaction threshold reached (~${progress.toLocaleString()} ${progressLabel(runtime)} source tokens); triggering compaction`,
     "info"
   );
   runtime.compactInFlight = true;
@@ -1388,7 +1390,7 @@ function formatStatusReport(entries, runtime, contextWindow) {
 }
 function registerStatusCommand(pi, runtime) {
   pi.registerCommand("amnesia:status", {
-    description: "Show observational memory status",
+    description: "Show amnesia memory status",
     handler: async (_args, ctx) => {
       runtime.ensureConfig(ctx.cwd);
       const entries = ctx.sessionManager.getBranch();
@@ -1472,7 +1474,7 @@ function renderContentOnlyProjection(projection, emptyScope) {
 function registerViewCommand(pi, runtime, options = {}) {
   const copyToClipboard = options.copyToClipboard ?? copyTextToClipboard;
   pi.registerCommand("amnesia:view", {
-    description: "Print and copy observational memory content (visible by default, full for recorded memory)",
+    description: "Print and copy amnesia memory content (visible by default, full for recorded memory)",
     handler: async (args, ctx) => {
       runtime.ensureConfig(ctx.cwd);
       const entries = ctx.sessionManager.getBranch();
@@ -2944,14 +2946,14 @@ function anyStageDue(entries, runtime, currentTokens) {
     entries,
     runtime,
     currentTokens,
-    OM_OBSERVATIONS_RECORDED,
+    AMNESIA_OBSERVATIONS_RECORDED,
     rawTokensSinceObservationCoverage,
     runtime.config.observeAfterTokens
   ) || stageDue(
     entries,
     runtime,
     currentTokens,
-    OM_REFLECTIONS_RECORDED,
+    AMNESIA_REFLECTIONS_RECORDED,
     observedTokensSinceReflectionCoverage,
     runtime.config.reflectAfterTokens
   );
@@ -3010,7 +3012,7 @@ function toResolveCtx(ctx) {
 function notifyModelUnavailable(runtime, ctx, stage, reason) {
   debugLog(`${stage}.model_unavailable`, { reason });
   if (!runtime.resolveFailureNotified && ctx.hasUI && ctx.ui) {
-    ctx.ui.notify(`Observational memory: ${stage} skipped \u2014 ${reason}`, "warning");
+    ctx.ui.notify(`Amnesia: ${stage} skipped \u2014 ${reason}`, "warning");
     runtime.resolveFailureNotified = true;
   }
 }
@@ -3063,7 +3065,7 @@ function notifyFallbackRetry(ctx, stage, fallback, primaryError) {
     id: fallback.model?.id
   });
   if (ctx.hasUI && ctx.ui) {
-    ctx.ui.notify(`Observational memory: ${stage} failed (${message}); retrying with fallback model`, "warning");
+    ctx.ui.notify(`Amnesia: ${stage} failed (${message}); retrying with fallback model`, "warning");
   }
 }
 async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal) {
@@ -3088,11 +3090,7 @@ function handleAgentStart(pi, runtime, ctx) {
   }
   if (runtime.abortConsolidation?.()) {
     debugLog("consolidation.aborted", { reason: "agent_start" });
-    notifyWorker(
-      runtime,
-      ctx,
-      "Observational memory: memory workers paused while the agent runs (consolidateWhenIdle)"
-    );
+    notifyWorker(runtime, ctx, "Amnesia: memory workers paused while the agent runs (consolidateWhenIdle)");
   }
 }
 function handleAgentSettled(pi, runtime, ctx, hooks) {
@@ -3217,7 +3215,7 @@ function shouldBackoffObserverEmpty(runtime, sessionIdentity, coverageId, tokens
   return true;
 }
 function prepareObserverChunk(runtime, entries, contextWindow, tokens) {
-  const lastCoverageIdx = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+  const lastCoverageIdx = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
   const backlogEntries = sourceEntriesAfter(entries, lastCoverageIdx);
   const maxChunkTokens = resolveObserverChunkMaxTokens(runtime.config, contextWindow);
   const {
@@ -3264,7 +3262,7 @@ function persistPartialObserverBatch(pi, runtime, error, chunkCoversUpToId) {
     coversUpToId: error.partial.coversUpToId,
     chunkCoversUpToId
   });
-  appendEntry(pi, OM_OBSERVATIONS_RECORDED, partialData);
+  appendEntry(pi, AMNESIA_OBSERVATIONS_RECORDED, partialData);
   runtime.observerEmptyBackoff = void 0;
 }
 function handleObserverError(options) {
@@ -3288,7 +3286,7 @@ function recordObserverOutcome(options) {
     notifyWorker(
       runtime,
       ctx,
-      "Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)"
+      "Amnesia: observer found nothing new in this chunk (coverage unchanged; will retry later)"
     );
     return "continue";
   }
@@ -3300,12 +3298,12 @@ function recordObserverOutcome(options) {
     observationTokens: observations.reduce((sum, observation) => sum + observation.tokenCount, 0),
     coversUpToId
   });
-  appendEntry(pi, OM_OBSERVATIONS_RECORDED, data);
+  appendEntry(pi, AMNESIA_OBSERVATIONS_RECORDED, data);
   debugLog("observer.appended", { count: observations.length, coversUpToId });
   notifyWorker(
     runtime,
     ctx,
-    `Observational memory: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`
+    `Amnesia: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`
   );
   return "continue";
 }
@@ -3313,14 +3311,14 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
   const entries = ctx.sessionManager.getBranch();
   const tokens = stageTokens(
     entries,
-    OM_OBSERVATIONS_RECORDED,
+    AMNESIA_OBSERVATIONS_RECORDED,
     realContextTokens(ctx),
     rawTokensSinceObservationCoverage
   );
   if (tokens < runtime.config.observeAfterTokens) return "continue";
   const sessionMetadata = debugSessionMetadata(ctx);
   const sessionIdentity = sessionMetadata.sessionId ?? sessionMetadata.sessionFile;
-  const coverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+  const coverageId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
   if (shouldBackoffObserverEmpty(runtime, sessionIdentity, coverageId, tokens)) return "continue";
   const resolved = await resolveStageModel(runtime, resolver, "observer");
   if (!resolved) return "abort";
@@ -3336,7 +3334,7 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
     omittedReflections,
     omittedObservations
   } = prepared;
-  notifyWorker(runtime, ctx, `Observational memory: observer running on ~${chunkTokens.toLocaleString()}-token chunk`);
+  notifyWorker(runtime, ctx, `Amnesia: observer running on ~${chunkTokens.toLocaleString()}-token chunk`);
   debugLog("observer.start", {
     tokens,
     chunkTokens,
@@ -3423,14 +3421,14 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
   const entries = ctx.sessionManager.getBranch();
   const reflectionTokens = stageTokens(
     entries,
-    OM_REFLECTIONS_RECORDED,
+    AMNESIA_REFLECTIONS_RECORDED,
     realContextTokens(ctx),
     observedTokensSinceReflectionCoverage
   );
   if (reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
-  const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+  const observationCoverageId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
   if (!observationCoverageId) return { outcome: "continue", sameRunReflections: [] };
-  notifyWorker(runtime, ctx, `Observational memory: reflector running (~${reflectionTokens.toLocaleString()} tokens)`);
+  notifyWorker(runtime, ctx, `Amnesia: reflector running (~${reflectionTokens.toLocaleString()} tokens)`);
   const resolved = await resolveStageModel(runtime, resolver, "reflector");
   if (!resolved) return { outcome: "abort", sameRunReflections: [] };
   const reflections = await invokeReflectorWorker(runtime, ctx, resolved, resolver, foldLedger(entries));
@@ -3440,7 +3438,7 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
   }
   const data = reflections ? buildReflectionsRecordedData(reflections, observationCoverageId) : void 0;
   if (!data) return { outcome: "continue", sameRunReflections: [] };
-  appendEntry(pi, OM_REFLECTIONS_RECORDED, data);
+  appendEntry(pi, AMNESIA_REFLECTIONS_RECORDED, data);
   return {
     outcome: "continue",
     sameRunReflections: data.reflections,
@@ -3453,7 +3451,7 @@ function prepareDropperRun(runtime, ctx, sameRunReflections, sameRunReflectionCo
     return void 0;
   }
   const entries = ctx.sessionManager.getBranch();
-  const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+  const observationCoverageId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
   if (!observationCoverageId) return void 0;
   const folded = foldLedger(entries);
   const metrics = observationPoolMetrics(folded.activeObservations, runtime.config.observationsPoolTargetTokens);
@@ -3523,7 +3521,7 @@ function appendDropperOutcome(pi, entries, observationCoverageId, sameRunReflect
     dataBuilt: data !== void 0,
     appended: data !== void 0
   });
-  if (data) appendEntry(pi, OM_OBSERVATIONS_DROPPED, data);
+  if (data) appendEntry(pi, AMNESIA_OBSERVATIONS_DROPPED, data);
 }
 async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, sameRunReflectionCoverageId) {
   const prepared = prepareDropperRun(runtime, ctx, sameRunReflections, sameRunReflectionCoverageId);
@@ -3532,7 +3530,7 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
   notifyWorker(
     runtime,
     ctx,
-    `Observational memory: dropper running after reflection \u2014 active observation pool ~${metrics.observationTokens.toLocaleString()} / ${metrics.targetTokens.toLocaleString()} target tokens (${Math.round(metrics.fullness * 100).toLocaleString()}%)`
+    `Amnesia: dropper running after reflection \u2014 active observation pool ~${metrics.observationTokens.toLocaleString()} / ${metrics.targetTokens.toLocaleString()} target tokens (${Math.round(metrics.fullness * 100).toLocaleString()}%)`
   );
   const resolved = await resolveStageModel(runtime, resolver, "dropper");
   if (!resolved) return "abort";
@@ -3561,7 +3559,7 @@ function notifyCatchUpChunk(options) {
   const { runtime, ctx, count, estimatedTokens } = options;
   if (!runtime.config.showWorkerNotifications || !ctx.hasUI) return;
   ctx.ui.notify(
-    `Observational memory: observing ${count} unobserved source entr${count === 1 ? "y" : "ies"} (~${estimatedTokens.toLocaleString()} tokens) before compacting`,
+    `Amnesia: observing ${count} unobserved source entr${count === 1 ? "y" : "ies"} (~${estimatedTokens.toLocaleString()} tokens) before compacting`,
     "info"
   );
 }
@@ -3569,7 +3567,7 @@ function persistPartialCatchUp(pi, error, chunkIndex) {
   if (!(error instanceof ObserverStreamError) || !error.partial) return false;
   const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
   if (!partialData) return false;
-  pi.appendEntry(OM_OBSERVATIONS_RECORDED, partialData);
+  pi.appendEntry(AMNESIA_OBSERVATIONS_RECORDED, partialData);
   debugLog("compaction.catch_up.partial", {
     chunkIndex,
     count: error.partial.observations.length,
@@ -3583,7 +3581,7 @@ function handleCatchUpError(options) {
   const recordedPartial = persistPartialCatchUp(pi, error, chunkIndex);
   const errorMessage = error instanceof Error ? error.message : String(error);
   debugLog("compaction.catch_up.error", { chunkIndex, errorMessage });
-  if (ctx.hasUI) ctx.ui.notify(`Observational memory: catch-up observer failed: ${errorMessage}`, "warning");
+  if (ctx.hasUI) ctx.ui.notify(`Amnesia: catch-up observer failed: ${errorMessage}`, "warning");
   return { kind: "error", recordedPartial };
 }
 async function runCatchUpChunk(options) {
@@ -3635,7 +3633,7 @@ async function runCatchUpChunk(options) {
     debugLog("compaction.catch_up.empty", { chunkIndex, coversUpToId });
     return { kind: "empty" };
   }
-  pi.appendEntry(OM_OBSERVATIONS_RECORDED, data);
+  pi.appendEntry(AMNESIA_OBSERVATIONS_RECORDED, data);
   debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations.length, coversUpToId });
   return { kind: "recorded", coversUpToId };
 }
@@ -3691,7 +3689,7 @@ async function catchUpObserver(args) {
   }
   const contextWindow = observerChunkContextWindow(runtime, workerCtx, resolved);
   const maxChunkTokens = resolveObserverChunkMaxTokens(runtime.config, contextWindow);
-  const frontierIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+  const frontierIndex = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
   const initialRemaining = entries.slice(frontierIndex + 1, gap.lastIndex + 1).filter(isSourceEntry);
   return runCatchUpChunks(
     { pi, runtime, ctx, workerCtx, resolved, resolver, entries, contextWindow, maxChunkTokens, maxChunks, signal },
@@ -3723,15 +3721,15 @@ function findCutPointAtOrBefore(entries, index, startIndex) {
   return -1;
 }
 function resolveCoveredCut(entries, firstKeptEntryId, cutIndex) {
-  if (latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) > cutIndex) {
-    const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+  if (latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED) > cutIndex) {
+    const coverageMarkerId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
     if (coverageMarkerId) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: coverageMarkerId } };
   }
   return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
 }
 function findCompactableCutIndex(entries, gap) {
   const rangeStart = compactionRangeStartIndex(entries);
-  if (latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) < rangeStart) return void 0;
+  if (latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED) < rangeStart) return void 0;
   const safeCutIndex = findCutPointAtOrBefore(entries, gap.firstIndex, rangeStart);
   if (safeCutIndex <= rangeStart) return void 0;
   const freedTokens = rawTokensAfterIndex(entries, rangeStart - 1) - rawTokensAfterIndex(entries, safeCutIndex - 1);
@@ -3739,7 +3737,7 @@ function findCompactableCutIndex(entries, gap) {
 }
 function resolveRetainedCut(entries, gap, options) {
   if (options.reason === "overflow") return { kind: "delegate", reason: "overflow recovery", gap };
-  const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+  const coverageMarkerId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
   if (!coverageMarkerId) return { kind: "delegate", reason: "no observation coverage", gap };
   const safeCutIndex = findCompactableCutIndex(entries, gap);
   if (safeCutIndex === void 0) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
@@ -3789,7 +3787,7 @@ function notifyCompaction(ctx, message, level) {
   if (ctx.hasUI) ctx.ui.notify(message, level);
 }
 function canRunCompactionCatchUp(runtime, entries) {
-  return runtime.config.compactionCatchUpMaxChunks > 0 && !runtime.consolidationInFlight && latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED) !== void 0;
+  return runtime.config.compactionCatchUpMaxChunks > 0 && !runtime.consolidationInFlight && latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED) !== void 0;
 }
 async function maybeCatchUpBeforeCompaction(options) {
   const { pi, event, ctx, runtime, entries, resolution, firstKeptEntryId, maxRetainedTokens, reason } = options;
@@ -3846,7 +3844,7 @@ function renderCutMemory(options) {
     });
     notifyCompaction(
       ctx,
-      `Observational memory: no memory record fits the ~${summaryMaxTokens.toLocaleString()}-token summary budget; delegating to Pi's native summarizer`,
+      `Amnesia: no memory record fits the ~${summaryMaxTokens.toLocaleString()}-token summary budget; delegating to Pi's native summarizer`,
       "warning"
     );
     summary = "";
@@ -3916,7 +3914,7 @@ async function handleCompaction(pi, event, ctx, runtime) {
   if (resolution.kind === "delegate") {
     notifyCompaction(
       ctx,
-      `Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut and they cannot be retained (${resolution.reason}); delegating to Pi's native summarizer`,
+      `Amnesia: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut and they cannot be retained (${resolution.reason}); delegating to Pi's native summarizer`,
       "warning"
     );
     return void 0;
@@ -3927,7 +3925,7 @@ async function handleCompaction(pi, event, ctx, runtime) {
   if (resolution.gap) {
     notifyCompaction(
       ctx,
-      `Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut; keeping them in context until they are observed`,
+      `Amnesia: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut; keeping them in context until they are observed`,
       "info"
     );
   }
@@ -3944,10 +3942,7 @@ function registerCompactionHook(pi, runtime) {
   pi.on("session_before_compact", async (event, ctx) => {
     if (runtime.compactHookInFlight) {
       if (ctx.hasUI) {
-        ctx.ui.notify(
-          "Observational memory: another compaction is already in progress; cancelling duplicate",
-          "warning"
-        );
+        ctx.ui.notify("Amnesia: another compaction is already in progress; cancelling duplicate", "warning");
       }
       return { cancel: true };
     }
@@ -4067,7 +4062,7 @@ function planEvictions(entries, options) {
     return { drafts: [], beforeTokens, afterTokens: beforeTokens, reason: "under-watermark" };
   }
   const limit = Math.min(
-    latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) + 1,
+    latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED) + 1,
     protectedFrom(entries, options.protectTurns)
   );
   const bySource = observationsBySource(entries);
@@ -4809,11 +4804,11 @@ var MIN_KEEP = 2e3;
 var MARKER_ROOM = 200;
 var HEAD_SHARE = 0.7;
 var REFLECTION_LINE = /^\[[0-9a-f]{12}\] /;
-var OM_HEADER = "## Reflections";
+var REFLECTIONS_HEADER = "## Reflections";
 function cutMarker(lines, chars, id) {
   return `[\u2026 ${lines} lines, ${chars} chars hidden; search them with recall id=${id} grep="<word>" or lines="a-b"]`;
 }
-function omMarker(count, id) {
+function reflectionsMarker(count, id) {
   return `[${count} older reflections hidden; they may hold facts, decisions or codes you need. Search them with recall id=${id} grep="<word>" before saying something is unknown]`;
 }
 function charCut(text, kept, id) {
@@ -4862,7 +4857,7 @@ function cutLinesRaw(text, need, id) {
   return [...lines.slice(0, headN), marker2, ...lines.slice(lines.length - tailN)].join("\n");
 }
 function findReflections(lines) {
-  const header = lines.indexOf(OM_HEADER);
+  const header = lines.indexOf(REFLECTIONS_HEADER);
   if (header < 0) return null;
   let end = header + 1;
   while (end < lines.length && !lines[end].startsWith("## ")) end++;
@@ -4878,7 +4873,7 @@ function dropOldestReflections(lines, reflections, need, id) {
   while (dropped < reflections.length - 1) {
     removed += lines[reflections[dropped]].length + 1;
     dropped++;
-    if (removed - omMarker(dropped, id).length - 1 >= need) return { dropped, removed, enough: true };
+    if (removed - reflectionsMarker(dropped, id).length - 1 >= need) return { dropped, removed, enough: true };
   }
   return { dropped, removed, enough: false };
 }
@@ -4901,7 +4896,7 @@ function cutOmSummaryRaw(text, need, id) {
   const found = findReflections(lines);
   if (!found) return cutLines(text, need, id);
   const { dropped, removed, enough } = dropOldestReflections(lines, found.reflections, need, id);
-  const marker2 = omMarker(dropped, id);
+  const marker2 = reflectionsMarker(dropped, id);
   const result = withReflectionMarker(lines, found.first, found.reflections.slice(0, dropped), marker2);
   if (enough) return result;
   const saved = removed - marker2.length - 1;
@@ -5303,7 +5298,7 @@ var Runtime = class {
     const id = fallbackField(candidate.id, target?.id);
     if (ctx.hasUI && ctx.ui) {
       ctx.ui.notify(
-        `Observational memory: primary model unavailable (${primaryFailure}); using fallback ${provider}/${id}`,
+        `Amnesia: primary model unavailable (${primaryFailure}); using fallback ${provider}/${id}`,
         "warning"
       );
     }
@@ -5336,7 +5331,7 @@ var Runtime = class {
         model = configured;
       } else if (ctx.hasUI && ctx.ui) {
         ctx.ui.notify(
-          `Observational memory: configured model ${this.config.model.provider}/${this.config.model.id} not found, using session model`,
+          `Amnesia: configured model ${this.config.model.provider}/${this.config.model.id} not found, using session model`,
           "warning"
         );
       }
@@ -5503,8 +5498,7 @@ var Runtime = class {
     if (phase === "observer") this.lastObserverError = message;
     if (phase === "reflector") this.lastReflectorError = message;
     if (phase === "dropper") this.lastDropperError = message;
-    if (ctx.hasUI && ctx.ui)
-      ctx.ui.notify(`Observational memory: ${phase} failed: ${formatNotifyError(message)}`, "warning");
+    if (ctx.hasUI && ctx.ui) ctx.ui.notify(`Amnesia: ${phase} failed: ${formatNotifyError(message)}`, "warning");
     return message;
   }
   launchTrackedTask(ctx, label, work, onFinally) {
@@ -5516,8 +5510,7 @@ var Runtime = class {
         await work();
       } catch (error) {
         errorMessage = error instanceof Error ? error.message : String(error);
-        if (hasUI && ui)
-          ui.notify(`Observational memory: ${label} failed: ${formatNotifyError(errorMessage)}`, "warning");
+        if (hasUI && ui) ui.notify(`Amnesia: ${label} failed: ${formatNotifyError(errorMessage)}`, "warning");
       } finally {
         onFinally(errorMessage);
       }
@@ -5525,7 +5518,7 @@ var Runtime = class {
   }
 };
 
-// src/tools/recall-observation.ts
+// src/tools/recall.ts
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type as Type4 } from "typebox";
@@ -5680,8 +5673,8 @@ function recallText(params, entries, store) {
   return selectText(original, params);
 }
 
-// src/tools/recall-observation.ts
-var RECALL_OBSERVATION_TOOL_NAME = "recall";
+// src/tools/recall.ts
+var RECALL_TOOL_NAME = "recall";
 var MEMORY_ID_PATTERN2 = /^[a-f0-9]{12}$/;
 function textContentBlocks(content) {
   return Array.isArray(content) ? content.filter((block) => !!block && typeof block === "object") : [];
@@ -6091,7 +6084,7 @@ ${body}` : "";
 }
 function createRecallTool(store) {
   return defineTool({
-    name: RECALL_OBSERVATION_TOOL_NAME,
+    name: RECALL_TOOL_NAME,
     label: "Recall memory evidence",
     description: 'Recover what memory or context trimming hid, by id. A 12-character id (observation or reflection in compacted memory) returns its evidence and sources. An 8-character id from an [amnesia \u2026] marker returns that tool output in full; a 10-character id from a [compressed \u2026], [old \u2026 output \u2026] or [\u2026 hidden \u2026] marker returns the text that was cut. For the 8- and 10-character ids, pass lines ("120-200", "120-") or grep to fetch only the part you need; a long text comes back in pages of about 20000 chars, and a page ending with "offset=N" is continued by calling again with that offset.',
     promptSnippet: "Use recall(<id>) to recover exact source context behind compacted memory, evicted tool output, or trimmed text when precision matters.",
@@ -6151,9 +6144,9 @@ function createRecallTool(store) {
     }
   });
 }
-var recallObservationTool = createRecallTool(new Store());
+var recallTool = createRecallTool(new Store());
 function registerRecallTool(pi, store) {
-  pi.registerTool(store ? createRecallTool(store) : recallObservationTool);
+  pi.registerTool(store ? createRecallTool(store) : recallTool);
 }
 
 // src/index.ts

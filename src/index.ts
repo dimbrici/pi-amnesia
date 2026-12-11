@@ -10,7 +10,7 @@ import { registerConsolidationTrigger } from "./hooks/consolidation-trigger.js";
 import { registerEvictionHook } from "./hooks/eviction-hook.js";
 import { registerGuardHook } from "./hooks/guard-hook.js";
 import { Runtime } from "./runtime.js";
-import { registerRecallTool } from "./tools/recall-observation.js";
+import { registerRecallTool } from "./tools/recall.js";
 
 /**
  * pi-amnesia, as MemGPT's tiers:

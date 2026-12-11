@@ -10,6 +10,7 @@ import { resolveCompactionMaxRetainedTokens, resolveCompactionSummaryMaxTokens }
 import { type DebugLogContext, debugLog, withDebugLogContext } from "../debug-log.js";
 import type { Runtime } from "../runtime.js";
 import {
+	AMNESIA_OBSERVATIONS_RECORDED,
 	buildCompactionProjection,
 	compactionRangeStartIndex,
 	type Entry,
@@ -17,7 +18,6 @@ import {
 	latestCoverageIndex,
 	latestCoverageMarkerId,
 	mergeFileLists,
-	OM_OBSERVATIONS_RECORDED,
 	previousFileLists,
 	rawTokensAfterIndex,
 	renderSummaryWithBudget,
@@ -79,8 +79,8 @@ function resolveCoveredCut(entries: Entry[], firstKeptEntryId: string, cutIndex:
 	// would leave that chunk out, so fold through the coverage frontier (a
 	// kept source that an observation also describes is redundant, never
 	// lost). `foldThroughEntryId` is what a later compaction replays.
-	if (latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) > cutIndex) {
-		const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+	if (latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED) > cutIndex) {
+		const coverageMarkerId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
 		if (coverageMarkerId) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: coverageMarkerId } };
 	}
 	return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
@@ -93,7 +93,7 @@ function findCompactableCutIndex(entries: Entry[], gap: UnobservedSourceSpan): n
 	// tokens), and cutting one entry past it would free nothing while writing a
 	// new compaction entry every time Pi's threshold fires.
 	const rangeStart = compactionRangeStartIndex(entries);
-	if (latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) < rangeStart) return undefined;
+	if (latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED) < rangeStart) return undefined;
 	const safeCutIndex = findCutPointAtOrBefore(entries, gap.firstIndex, rangeStart);
 	if (safeCutIndex <= rangeStart) return undefined;
 	const freedTokens = rawTokensAfterIndex(entries, rangeStart - 1) - rawTokensAfterIndex(entries, safeCutIndex - 1);
@@ -109,7 +109,7 @@ function resolveRetainedCut(
 	// for risks overflowing again on the retried turn.
 	if (options.reason === "overflow") return { kind: "delegate", reason: "overflow recovery", gap };
 
-	const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+	const coverageMarkerId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
 	if (!coverageMarkerId) return { kind: "delegate", reason: "no observation coverage", gap };
 
 	const safeCutIndex = findCompactableCutIndex(entries, gap);
@@ -193,7 +193,7 @@ function canRunCompactionCatchUp(runtime: Runtime, entries: Entry[]): boolean {
 	return (
 		runtime.config.compactionCatchUpMaxChunks > 0 &&
 		!runtime.consolidationInFlight &&
-		latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED) !== undefined
+		latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED) !== undefined
 	);
 }
 
@@ -290,7 +290,7 @@ function renderCutMemory(options: {
 		});
 		notifyCompaction(
 			ctx,
-			`Observational memory: no memory record fits the ~${summaryMaxTokens.toLocaleString()}-token summary budget; delegating to Pi's native summarizer`,
+			`Amnesia: no memory record fits the ~${summaryMaxTokens.toLocaleString()}-token summary budget; delegating to Pi's native summarizer`,
 			"warning",
 		);
 		summary = "";
@@ -380,7 +380,7 @@ async function handleCompaction(
 	if (resolution.kind === "delegate") {
 		notifyCompaction(
 			ctx,
-			`Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut and they cannot be retained (${resolution.reason}); delegating to Pi's native summarizer`,
+			`Amnesia: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut and they cannot be retained (${resolution.reason}); delegating to Pi's native summarizer`,
 			"warning",
 		);
 		// Decline ownership so Pi's native summarizer preserves the pre-cut context.
@@ -395,7 +395,7 @@ async function handleCompaction(
 	if (resolution.gap) {
 		notifyCompaction(
 			ctx,
-			`Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut; keeping them in context until they are observed`,
+			`Amnesia: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut; keeping them in context until they are observed`,
 			"info",
 		);
 	}
@@ -414,10 +414,7 @@ export function registerCompactionHook(pi: ExtensionAPI, runtime: Runtime): void
 	pi.on("session_before_compact", async (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => {
 		if (runtime.compactHookInFlight) {
 			if (ctx.hasUI) {
-				ctx.ui.notify(
-					"Observational memory: another compaction is already in progress; cancelling duplicate",
-					"warning",
-				);
+				ctx.ui.notify("Amnesia: another compaction is already in progress; cancelling duplicate", "warning");
 			}
 			return { cancel: true };
 		}

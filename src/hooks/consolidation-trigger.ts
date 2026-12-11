@@ -8,6 +8,10 @@ import { debugLog, withDebugLogContext } from "../debug-log.js";
 import type { ConsolidationPhase, ResolveCtx, ResolveResult, Runtime } from "../runtime.js";
 import { serializeSourceAddressedBranchEntries } from "../serialize.js";
 import {
+	AMNESIA_OBSERVATIONS_DROPPED,
+	AMNESIA_OBSERVATIONS_RECORDED,
+	AMNESIA_REFLECTIONS_RECORDED,
+	type AmnesiaLedgerCustomType,
 	boundWorkerMemory,
 	buildObservationsDroppedData,
 	buildObservationsRecordedData,
@@ -20,16 +24,12 @@ import {
 	latestCoverageIndex,
 	latestCoverageMarkerId,
 	type Observation,
-	OM_OBSERVATIONS_DROPPED,
-	OM_OBSERVATIONS_RECORDED,
-	OM_REFLECTIONS_RECORDED,
 	observationToSummaryLine,
 	observedTokensSinceReflectionCoverage,
 	type Reflection,
 	rawTokensSinceObservationCoverage,
 	realTokensSinceAnchor,
 	reflectionToSummaryLine,
-	type V3MemoryCustomType,
 } from "../session-ledger/index.js";
 
 type ResolvedModel = Extract<ResolveResult, { ok: true }>;
@@ -91,7 +91,7 @@ function stageDue(
 	entries: Entry[],
 	runtime: Runtime,
 	currentTokens: number | undefined,
-	customType: V3MemoryCustomType,
+	customType: AmnesiaLedgerCustomType,
 	rawEstimateFn: (entries: Entry[]) => number,
 	threshold: number,
 ): boolean {
@@ -115,7 +115,7 @@ function stageDue(
 /** Stage progress: the larger of the raw uncovered backlog and the provider-reported growth. */
 function stageTokens(
 	entries: Entry[],
-	customType: V3MemoryCustomType,
+	customType: AmnesiaLedgerCustomType,
 	currentTokens: number | undefined,
 	rawEstimateFn: (entries: Entry[]) => number,
 ): number {
@@ -130,7 +130,7 @@ function anyStageDue(entries: Entry[], runtime: Runtime, currentTokens: number |
 			entries,
 			runtime,
 			currentTokens,
-			OM_OBSERVATIONS_RECORDED,
+			AMNESIA_OBSERVATIONS_RECORDED,
 			rawTokensSinceObservationCoverage,
 			runtime.config.observeAfterTokens,
 		) ||
@@ -138,7 +138,7 @@ function anyStageDue(entries: Entry[], runtime: Runtime, currentTokens: number |
 			entries,
 			runtime,
 			currentTokens,
-			OM_REFLECTIONS_RECORDED,
+			AMNESIA_REFLECTIONS_RECORDED,
 			observedTokensSinceReflectionCoverage,
 			runtime.config.reflectAfterTokens,
 		)
@@ -236,7 +236,7 @@ function notifyModelUnavailable(
 ): void {
 	debugLog(`${stage}.model_unavailable`, { reason });
 	if (!runtime.resolveFailureNotified && ctx.hasUI && ctx.ui) {
-		ctx.ui.notify(`Observational memory: ${stage} skipped — ${reason}`, "warning");
+		ctx.ui.notify(`Amnesia: ${stage} skipped — ${reason}`, "warning");
 		runtime.resolveFailureNotified = true;
 	}
 }
@@ -306,7 +306,7 @@ function notifyFallbackRetry(
 		id: (fallback.model as { id?: string })?.id,
 	});
 	if (ctx.hasUI && ctx.ui) {
-		ctx.ui.notify(`Observational memory: ${stage} failed (${message}); retrying with fallback model`, "warning");
+		ctx.ui.notify(`Amnesia: ${stage} failed (${message}); retrying with fallback model`, "warning");
 	}
 }
 
@@ -362,11 +362,7 @@ function handleAgentStart(pi: ExtensionAPI, runtime: Runtime, ctx: Consolidation
 	// aborted run simply retries after the next settled event.
 	if (runtime.abortConsolidation?.()) {
 		debugLog("consolidation.aborted", { reason: "agent_start" });
-		notifyWorker(
-			runtime,
-			ctx,
-			"Observational memory: memory workers paused while the agent runs (consolidateWhenIdle)",
-		);
+		notifyWorker(runtime, ctx, "Amnesia: memory workers paused while the agent runs (consolidateWhenIdle)");
 	}
 }
 
@@ -553,7 +549,7 @@ function prepareObserverChunk(
 	contextWindow: number | undefined,
 	tokens: number,
 ): PreparedObserverChunk | undefined {
-	const lastCoverageIdx = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+	const lastCoverageIdx = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
 	const backlogEntries = sourceEntriesAfter(entries, lastCoverageIdx);
 	// Budget the text that is actually sent to the observer, including source
 	// labels and rendered message content. Complete entries are kept intact.
@@ -612,7 +608,7 @@ function persistPartialObserverBatch(
 		coversUpToId: error.partial.coversUpToId,
 		chunkCoversUpToId,
 	});
-	appendEntry(pi, OM_OBSERVATIONS_RECORDED, partialData);
+	appendEntry(pi, AMNESIA_OBSERVATIONS_RECORDED, partialData);
 	runtime.observerEmptyBackoff = undefined;
 }
 
@@ -659,7 +655,7 @@ function recordObserverOutcome(options: {
 		notifyWorker(
 			runtime,
 			ctx,
-			"Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
+			"Amnesia: observer found nothing new in this chunk (coverage unchanged; will retry later)",
 		);
 		return "continue";
 	}
@@ -672,12 +668,12 @@ function recordObserverOutcome(options: {
 		observationTokens: observations.reduce((sum, observation) => sum + observation.tokenCount, 0),
 		coversUpToId,
 	});
-	appendEntry(pi, OM_OBSERVATIONS_RECORDED, data);
+	appendEntry(pi, AMNESIA_OBSERVATIONS_RECORDED, data);
 	debugLog("observer.appended", { count: observations.length, coversUpToId });
 	notifyWorker(
 		runtime,
 		ctx,
-		`Observational memory: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`,
+		`Amnesia: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`,
 	);
 	return "continue";
 }
@@ -691,7 +687,7 @@ async function runObserverStage(
 	const entries = ctx.sessionManager.getBranch() as Entry[];
 	const tokens = stageTokens(
 		entries,
-		OM_OBSERVATIONS_RECORDED,
+		AMNESIA_OBSERVATIONS_RECORDED,
 		realContextTokens(ctx),
 		rawTokensSinceObservationCoverage,
 	);
@@ -699,7 +695,7 @@ async function runObserverStage(
 
 	const sessionMetadata = debugSessionMetadata(ctx);
 	const sessionIdentity = sessionMetadata.sessionId ?? sessionMetadata.sessionFile;
-	const coverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+	const coverageId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
 	if (shouldBackoffObserverEmpty(runtime, sessionIdentity, coverageId, tokens)) return "continue";
 
 	// Resolve the model before building the chunk: the default chunk cap
@@ -720,7 +716,7 @@ async function runObserverStage(
 		omittedObservations,
 	} = prepared;
 
-	notifyWorker(runtime, ctx, `Observational memory: observer running on ~${chunkTokens.toLocaleString()}-token chunk`);
+	notifyWorker(runtime, ctx, `Amnesia: observer running on ~${chunkTokens.toLocaleString()}-token chunk`);
 	debugLog("observer.start", {
 		tokens,
 		chunkTokens,
@@ -822,16 +818,16 @@ async function runReflectorStage(
 	const entries = ctx.sessionManager.getBranch() as Entry[];
 	const reflectionTokens = stageTokens(
 		entries,
-		OM_REFLECTIONS_RECORDED,
+		AMNESIA_REFLECTIONS_RECORDED,
 		realContextTokens(ctx),
 		observedTokensSinceReflectionCoverage,
 	);
 	if (reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
 
-	const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+	const observationCoverageId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
 	if (!observationCoverageId) return { outcome: "continue", sameRunReflections: [] };
 
-	notifyWorker(runtime, ctx, `Observational memory: reflector running (~${reflectionTokens.toLocaleString()} tokens)`);
+	notifyWorker(runtime, ctx, `Amnesia: reflector running (~${reflectionTokens.toLocaleString()} tokens)`);
 	const resolved = await resolveStageModel(runtime, resolver, "reflector");
 	if (!resolved) return { outcome: "abort", sameRunReflections: [] };
 
@@ -842,7 +838,7 @@ async function runReflectorStage(
 	}
 	const data = reflections ? buildReflectionsRecordedData(reflections, observationCoverageId) : undefined;
 	if (!data) return { outcome: "continue", sameRunReflections: [] };
-	appendEntry(pi, OM_REFLECTIONS_RECORDED, data);
+	appendEntry(pi, AMNESIA_REFLECTIONS_RECORDED, data);
 	return {
 		outcome: "continue",
 		sameRunReflections: data.reflections,
@@ -869,7 +865,7 @@ function prepareDropperRun(
 		return undefined;
 	}
 	const entries = ctx.sessionManager.getBranch() as Entry[];
-	const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+	const observationCoverageId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
 	if (!observationCoverageId) return undefined;
 
 	const folded = foldLedger(entries);
@@ -956,7 +952,7 @@ function appendDropperOutcome(
 		dataBuilt: data !== undefined,
 		appended: data !== undefined,
 	});
-	if (data) appendEntry(pi, OM_OBSERVATIONS_DROPPED, data);
+	if (data) appendEntry(pi, AMNESIA_OBSERVATIONS_DROPPED, data);
 }
 
 async function runDropperStage(
@@ -974,7 +970,7 @@ async function runDropperStage(
 	notifyWorker(
 		runtime,
 		ctx,
-		`Observational memory: dropper running after reflection — active observation pool ~${metrics.observationTokens.toLocaleString()} / ${metrics.targetTokens.toLocaleString()} target tokens (${Math.round(metrics.fullness * 100).toLocaleString()}%)`,
+		`Amnesia: dropper running after reflection — active observation pool ~${metrics.observationTokens.toLocaleString()} / ${metrics.targetTokens.toLocaleString()} target tokens (${Math.round(metrics.fullness * 100).toLocaleString()}%)`,
 	);
 	const resolved = await resolveStageModel(runtime, resolver, "dropper");
 	if (!resolved) return "abort";

@@ -181,7 +181,7 @@ export class Runtime {
 		const id = fallbackField(candidate.id, target?.id);
 		if (ctx.hasUI && ctx.ui) {
 			ctx.ui.notify(
-				`Observational memory: primary model unavailable (${primaryFailure}); using fallback ${provider}/${id}`,
+				`Amnesia: primary model unavailable (${primaryFailure}); using fallback ${provider}/${id}`,
 				"warning",
 			);
 		}
@@ -216,7 +216,7 @@ export class Runtime {
 				model = configured;
 			} else if (ctx.hasUI && ctx.ui) {
 				ctx.ui.notify(
-					`Observational memory: configured model ${this.config.model.provider}/${this.config.model.id} not found, using session model`,
+					`Amnesia: configured model ${this.config.model.provider}/${this.config.model.id} not found, using session model`,
 					"warning",
 				);
 			}
@@ -460,8 +460,7 @@ export class Runtime {
 		if (phase === "observer") this.lastObserverError = message;
 		if (phase === "reflector") this.lastReflectorError = message;
 		if (phase === "dropper") this.lastDropperError = message;
-		if (ctx.hasUI && ctx.ui)
-			ctx.ui.notify(`Observational memory: ${phase} failed: ${formatNotifyError(message)}`, "warning");
+		if (ctx.hasUI && ctx.ui) ctx.ui.notify(`Amnesia: ${phase} failed: ${formatNotifyError(message)}`, "warning");
 		return message;
 	}
 
@@ -479,8 +478,7 @@ export class Runtime {
 				await work();
 			} catch (error) {
 				errorMessage = error instanceof Error ? error.message : String(error);
-				if (hasUI && ui)
-					ui.notify(`Observational memory: ${label} failed: ${formatNotifyError(errorMessage)}`, "warning");
+				if (hasUI && ui) ui.notify(`Amnesia: ${label} failed: ${formatNotifyError(errorMessage)}`, "warning");
 			} finally {
 				onFinally(errorMessage);
 			}

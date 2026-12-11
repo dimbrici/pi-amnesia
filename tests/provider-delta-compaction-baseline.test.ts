@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { type Entry, OM_OBSERVATIONS_RECORDED, realTokensSinceAnchor } from "../src/session-ledger/index.js";
+import { AMNESIA_OBSERVATIONS_RECORDED, type Entry, realTokensSinceAnchor } from "../src/session-ledger/index.js";
 import { compactionEntry, observation, observationsRecordedEntry, rawMessage } from "./fixtures/session.js";
 
 function assistant(id: string, totalTokens: number) {
@@ -31,7 +31,7 @@ describe("BUG: realContextTokensAtCoverage takes its baseline from before the la
 			assistant("a1", 30_000),
 		] as unknown as Entry[];
 
-		const delta = realTokensSinceAnchor(entries, OM_OBSERVATIONS_RECORDED, 50_000);
+		const delta = realTokensSinceAnchor(entries, AMNESIA_OBSERVATIONS_RECORDED, 50_000);
 
 		// Docstring of realContextTokensAfterCompaction: usage at/before a compaction is
 		// PRE-compaction scale and must not be a baseline. The growth since coverage is at most

@@ -1,7 +1,7 @@
-export const OM_OBSERVATIONS_RECORDED = "om.observations.recorded";
-export const OM_REFLECTIONS_RECORDED = "om.reflections.recorded";
-export const OM_OBSERVATIONS_DROPPED = "om.observations.dropped";
-export const OM_FOLDED = "om.folded";
+export const AMNESIA_OBSERVATIONS_RECORDED = "amnesia.observations.recorded";
+export const AMNESIA_REFLECTIONS_RECORDED = "amnesia.reflections.recorded";
+export const AMNESIA_OBSERVATIONS_DROPPED = "amnesia.observations.dropped";
+export const AMNESIA_FOLDED = "amnesia.folded";
 
 export const RELEVANCE_VALUES = ["low", "medium", "high", "critical"] as const;
 export type Relevance = (typeof RELEVANCE_VALUES)[number];
@@ -54,7 +54,7 @@ export type ObservationsDroppedEntryData = {
 };
 
 export type MemoryDetails = {
-	type: typeof OM_FOLDED;
+	type: typeof AMNESIA_FOLDED;
 	version: 1;
 	fullFold: boolean;
 	observations: Observation[];
@@ -72,10 +72,10 @@ export type MemoryDetails = {
 	modifiedFiles?: string[];
 };
 
-export type V3MemoryCustomType =
-	| typeof OM_OBSERVATIONS_RECORDED
-	| typeof OM_REFLECTIONS_RECORDED
-	| typeof OM_OBSERVATIONS_DROPPED;
+export type AmnesiaLedgerCustomType =
+	| typeof AMNESIA_OBSERVATIONS_RECORDED
+	| typeof AMNESIA_REFLECTIONS_RECORDED
+	| typeof AMNESIA_OBSERVATIONS_DROPPED;
 
 export function isRelevance(value: unknown): value is Relevance {
 	return typeof value === "string" && (RELEVANCE_VALUES as readonly string[]).includes(value);
@@ -152,7 +152,7 @@ export function isObservationsDroppedData(value: unknown): value is Observations
 export function isMemoryDetails(value: unknown): value is MemoryDetails {
 	if (!isPlainRecord(value)) return false;
 	return (
-		value.type === OM_FOLDED &&
+		value.type === AMNESIA_FOLDED &&
 		value.version === 1 &&
 		typeof value.fullFold === "boolean" &&
 		Array.isArray(value.observations) &&
@@ -165,31 +165,37 @@ export function isMemoryDetails(value: unknown): value is MemoryDetails {
 
 export function isObservationsRecordedEntry(entry: Entry): entry is Entry & {
 	type: "custom";
-	customType: typeof OM_OBSERVATIONS_RECORDED;
+	customType: typeof AMNESIA_OBSERVATIONS_RECORDED;
 	data: ObservationsRecordedEntryData;
 } {
 	return (
-		entry.type === "custom" && entry.customType === OM_OBSERVATIONS_RECORDED && isObservationsRecordedData(entry.data)
+		entry.type === "custom" &&
+		entry.customType === AMNESIA_OBSERVATIONS_RECORDED &&
+		isObservationsRecordedData(entry.data)
 	);
 }
 
 export function isReflectionsRecordedEntry(entry: Entry): entry is Entry & {
 	type: "custom";
-	customType: typeof OM_REFLECTIONS_RECORDED;
+	customType: typeof AMNESIA_REFLECTIONS_RECORDED;
 	data: ReflectionsRecordedEntryData;
 } {
 	return (
-		entry.type === "custom" && entry.customType === OM_REFLECTIONS_RECORDED && isReflectionsRecordedData(entry.data)
+		entry.type === "custom" &&
+		entry.customType === AMNESIA_REFLECTIONS_RECORDED &&
+		isReflectionsRecordedData(entry.data)
 	);
 }
 
 export function isObservationsDroppedEntry(entry: Entry): entry is Entry & {
 	type: "custom";
-	customType: typeof OM_OBSERVATIONS_DROPPED;
+	customType: typeof AMNESIA_OBSERVATIONS_DROPPED;
 	data: ObservationsDroppedEntryData;
 } {
 	return (
-		entry.type === "custom" && entry.customType === OM_OBSERVATIONS_DROPPED && isObservationsDroppedData(entry.data)
+		entry.type === "custom" &&
+		entry.customType === AMNESIA_OBSERVATIONS_DROPPED &&
+		isObservationsDroppedData(entry.data)
 	);
 }
 

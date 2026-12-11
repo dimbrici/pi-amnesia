@@ -59,7 +59,7 @@ function buildCompactCallbacks(runtime: Runtime, notify: NotifyFn) {
 	return {
 		onComplete: () => {
 			runtime.compactInFlight = false;
-			notify("Observational memory: compaction complete", "info");
+			notify("Amnesia: compaction complete", "info");
 		},
 		onError: (error: { message: string }) => {
 			runtime.compactInFlight = false;
@@ -67,7 +67,7 @@ function buildCompactCallbacks(runtime: Runtime, notify: NotifyFn) {
 				// We already notified the user with the real reason before returning { cancel: true }.
 				return;
 			}
-			notify(`Observational memory: ${error.message}`, "error");
+			notify(`Amnesia: ${error.message}`, "error");
 		},
 	};
 }
@@ -79,16 +79,13 @@ function shouldRunDeferredCompaction(
 	notify: NotifyFn,
 ): boolean {
 	if (!ctx.isIdle()) {
-		notify("Observational memory: compaction deferred — agent became busy before compaction", "info");
+		notify("Amnesia: compaction deferred — agent became busy before compaction", "info");
 		return false;
 	}
 	const currentEntries = branchEntries(ctx);
 	if (!currentEntries) return false;
 	if (compactionProgress(runtime, currentEntries) < threshold) {
-		notify(
-			"Observational memory: compaction skipped — another compaction already ran before deferred compaction",
-			"info",
-		);
+		notify("Amnesia: compaction skipped — another compaction already ran before deferred compaction", "info");
 		return false;
 	}
 	return true;
@@ -104,7 +101,7 @@ function runDeferredCompaction(runtime: Runtime, ctx: CompactionTriggerCtx, thre
 	} catch (error) {
 		runtime.compactInFlight = false;
 		const msg = error instanceof Error ? error.message : String(error);
-		notify(`Observational memory: compact threw: ${msg}`, "error");
+		notify(`Amnesia: compact threw: ${msg}`, "error");
 	}
 }
 
@@ -126,7 +123,7 @@ export function maybeTriggerCompaction(runtime: Runtime, ctx: CompactionTriggerC
 
 	const notify = createNotifier(ctx);
 	notify(
-		`Observational memory: compaction threshold reached (~${progress.toLocaleString()} ${progressLabel(runtime)} source tokens); triggering compaction`,
+		`Amnesia: compaction threshold reached (~${progress.toLocaleString()} ${progressLabel(runtime)} source tokens); triggering compaction`,
 		"info",
 	);
 

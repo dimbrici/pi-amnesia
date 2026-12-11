@@ -38,7 +38,7 @@ describe("Runtime V3 behavior", () => {
 
 		expect(result).toMatchObject({ ok: true, model: sessionModel });
 		expect(notify).toHaveBeenCalledWith(
-			"Observational memory: configured model anthropic/missing not found, using session model",
+			"Amnesia: configured model anthropic/missing not found, using session model",
 			"warning",
 		);
 	});
@@ -207,9 +207,9 @@ describe("Runtime V3 behavior", () => {
 		expect(runtime.lastObserverError).toBe("observe failed");
 		expect(runtime.lastReflectorError).toBe("reflect failed");
 		expect(runtime.lastDropperError).toBe("drop failed");
-		expect(notify).toHaveBeenCalledWith("Observational memory: observer failed: observe failed", "warning");
-		expect(notify).toHaveBeenCalledWith("Observational memory: reflector failed: reflect failed", "warning");
-		expect(notify).toHaveBeenCalledWith("Observational memory: dropper failed: drop failed", "warning");
+		expect(notify).toHaveBeenCalledWith("Amnesia: observer failed: observe failed", "warning");
+		expect(notify).toHaveBeenCalledWith("Amnesia: reflector failed: reflect failed", "warning");
+		expect(notify).toHaveBeenCalledWith("Amnesia: dropper failed: drop failed", "warning");
 	});
 
 	it("keeps compaction flags independent", () => {
@@ -449,7 +449,7 @@ describe("failure notifications", () => {
 		runtime.recordConsolidationStageError({ hasUI: true, ui: { notify } }, "observer", new Error(providerError));
 
 		expect(notify).toHaveBeenCalledWith(
-			'Observational memory: observer failed: observer stream ended with stopReason "error": 400 data: {"error":{"param":"messages[1].tool_calls[0] is missing a function name"}}',
+			'Amnesia: observer failed: observer stream ended with stopReason "error": 400 data: {"error":{"param":"messages[1].tool_calls[0] is missing a function name"}}',
 			"warning",
 		);
 	});
@@ -473,7 +473,7 @@ describe("failure notifications", () => {
 		runtime.recordConsolidationStageError({ hasUI: true, ui: { notify } }, "reflector", new Error("x".repeat(500)));
 
 		const [message] = notify.mock.calls[0] as [string, string];
-		expect(message).toBe(`Observational memory: reflector failed: ${"x".repeat(MAX_NOTIFY_ERROR_CHARS)}…`);
+		expect(message).toBe(`Amnesia: reflector failed: ${"x".repeat(MAX_NOTIFY_ERROR_CHARS)}…`);
 	});
 
 	it("applies the same formatting to a failed tracked task", async () => {
@@ -484,7 +484,7 @@ describe("failure notifications", () => {
 			throw new Error("line one\nline two");
 		});
 
-		expect(notify).toHaveBeenCalledWith("Observational memory: consolidation failed: line one line two", "warning");
+		expect(notify).toHaveBeenCalledWith("Amnesia: consolidation failed: line one line two", "warning");
 	});
 });
 

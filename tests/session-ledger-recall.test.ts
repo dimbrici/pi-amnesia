@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { recallMemorySources, type Entry, type Observation, type Reflection } from "../src/session-ledger/recall.js";
+import { type Entry, type Observation, type Reflection, recallMemorySources } from "../src/session-ledger/recall.js";
 import {
-	OM_OBSERVATIONS_DROPPED,
-	OM_OBSERVATIONS_RECORDED,
-	OM_REFLECTIONS_RECORDED,
+	AMNESIA_OBSERVATIONS_DROPPED,
+	AMNESIA_OBSERVATIONS_RECORDED,
+	AMNESIA_REFLECTIONS_RECORDED,
 } from "../src/session-ledger/types.js";
 
 const OBS_1 = "aaaaaaaaaaaa";
@@ -52,7 +52,7 @@ function observationsEntry(id: string, observations: Observation[], coversUpToId
 	return {
 		type: "custom",
 		id,
-		customType: OM_OBSERVATIONS_RECORDED,
+		customType: AMNESIA_OBSERVATIONS_RECORDED,
 		data: { observations, coversUpToId },
 	};
 }
@@ -61,7 +61,7 @@ function reflectionsEntry(id: string, reflections: Reflection[], coversUpToId = 
 	return {
 		type: "custom",
 		id,
-		customType: OM_REFLECTIONS_RECORDED,
+		customType: AMNESIA_REFLECTIONS_RECORDED,
 		data: { reflections, coversUpToId },
 	};
 }
@@ -70,7 +70,7 @@ function dropsEntry(id: string, observationIds: string[], coversUpToId = "src-1"
 	return {
 		type: "custom",
 		id,
-		customType: OM_OBSERVATIONS_DROPPED,
+		customType: AMNESIA_OBSERVATIONS_DROPPED,
 		data: { observationIds, coversUpToId },
 	};
 }
@@ -151,9 +151,7 @@ describe("session-ledger recall", () => {
 	it("reports missing and non-source source ids as partial recall", () => {
 		const entries = [
 			nonSourceEntry("custom-1"),
-			observationsEntry("obs-entry-1", [
-				observation({ id: OBS_1, sourceEntryIds: ["missing-src", "custom-1"] }),
-			]),
+			observationsEntry("obs-entry-1", [observation({ id: OBS_1, sourceEntryIds: ["missing-src", "custom-1"] })]),
 		];
 
 		const result = recallMemorySources(entries, OBS_1);

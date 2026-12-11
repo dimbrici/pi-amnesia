@@ -14,7 +14,9 @@ import { recallText } from "../src/tools/recall-text.js";
 describe("eviction on a real pi session", () => {
 	function buildSession() {
 		const sm = SessionManager.inMemory("/tmp/pi-amnesia-test");
-		const output = Array.from({ length: 300 }, (_, i) => `${i + 1}: export const value${i} = compute(${i});`).join("\n");
+		const output = Array.from({ length: 300 }, (_, i) => `${i + 1}: export const value${i} = compute(${i});`).join(
+			"\n",
+		);
 		sm.appendMessage({ role: "user", content: [{ type: "text", text: "read the module" }], timestamp: 1 } as never);
 		sm.appendMessage({
 			role: "assistant",
@@ -22,7 +24,14 @@ describe("eviction on a real pi session", () => {
 			api: "anthropic-messages",
 			provider: "anthropic",
 			model: "test",
-			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
 			stopReason: "toolUse",
 			timestamp: 2,
 		} as never);
@@ -34,9 +43,16 @@ describe("eviction on a real pi session", () => {
 			isError: false,
 			timestamp: 3,
 		} as never);
-		sm.appendCustomEntry("om.observations.recorded", {
+		sm.appendCustomEntry("amnesia.observations.recorded", {
 			observations: [
-				{ id: "abcabcabcabc", content: "mod.ts exports 300 value constants built by compute()", timestamp: "2026-12-05 03:00", relevance: "medium", sourceEntryIds: [toolResultId], tokenCount: 12 },
+				{
+					id: "abcabcabcabc",
+					content: "mod.ts exports 300 value constants built by compute()",
+					timestamp: "2026-12-05 03:00",
+					relevance: "medium",
+					sourceEntryIds: [toolResultId],
+					tokenCount: 12,
+				},
 			],
 			coversUpToId: toolResultId,
 		});
@@ -46,11 +62,20 @@ describe("eviction on a real pi session", () => {
 
 	it("applies the drafts through pi's projection and keeps the original for recall", () => {
 		const { sm, toolResultId, output } = buildSession();
-		const plan = planEvictions(sm.getBranch() as unknown as Entry[], { aboveTokens: 100, targetTokens: 50, minTokens: 100, protectTurns: 1 });
+		const plan = planEvictions(sm.getBranch() as unknown as Entry[], {
+			aboveTokens: 100,
+			targetTokens: 50,
+			minTokens: 100,
+			protectTurns: 1,
+		});
 		expect(plan.drafts.map((d) => d.targetId)).toEqual([toolResultId]);
 		for (const draft of plan.drafts) sm.appendContextEdit(draft.targetId, draft.replacement);
 
-		const messages = sm.buildSessionProjection().messages as Array<{ role: string; content: Array<{ type: string; text?: string; id?: string }>; toolCallId?: string }>;
+		const messages = sm.buildSessionProjection().messages as Array<{
+			role: string;
+			content: Array<{ type: string; text?: string; id?: string }>;
+			toolCallId?: string;
+		}>;
 		const toolResult = messages.find((m) => m.role === "toolResult");
 		expect(toolResult?.toolCallId).toBe("call-1");
 		expect(toolResult?.content[0].text).toContain(`recall id=${toolResultId}`);
@@ -59,14 +84,17 @@ describe("eviction on a real pi session", () => {
 		expect(assistant?.content.some((b) => b.type === "toolCall" && b.id === "call-1")).toBe(true);
 
 		const entries = sm.getBranch() as unknown as Entry[];
-		expect(recallText({ id: toolResultId, lines: "300" }, entries, new Store())).toBe("L300: 300: export const value299 = compute(299);");
+		expect(recallText({ id: toolResultId, lines: "300" }, entries, new Store())).toBe(
+			"L300: 300: export const value299 = compute(299);",
+		);
 		expect(recallText({ id: toolResultId }, entries, new Store())).toBe(output);
 	});
 
 	it("plans nothing new once every evictable entry is edited", () => {
 		const { sm } = buildSession();
 		const options = { aboveTokens: 100, targetTokens: 50, minTokens: 100, protectTurns: 1 };
-		for (const draft of planEvictions(sm.getBranch() as unknown as Entry[], options).drafts) sm.appendContextEdit(draft.targetId, draft.replacement);
+		for (const draft of planEvictions(sm.getBranch() as unknown as Entry[], options).drafts)
+			sm.appendContextEdit(draft.targetId, draft.replacement);
 		expect(planEvictions(sm.getBranch() as unknown as Entry[], options).drafts).toEqual([]);
 	});
 });

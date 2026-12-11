@@ -16,11 +16,11 @@ import {
 import { estimateEntryTokens } from "../tokens.js";
 import { recallText } from "./recall-text.js";
 
-export const RECALL_OBSERVATION_TOOL_NAME = "recall";
+export const RECALL_TOOL_NAME = "recall";
 
 const MEMORY_ID_PATTERN = /^[a-f0-9]{12}$/;
 
-type RecallObservationToolStatus = "ok" | "partial" | "invalid_id" | "not_found" | "no_source" | "source_unavailable";
+type RecallToolStatus = "ok" | "partial" | "invalid_id" | "not_found" | "no_source" | "source_unavailable";
 
 type ObservationDetails = Pick<Observation, "id" | "content" | "timestamp" | "relevance"> & {
 	status?: "active" | "dropped";
@@ -36,7 +36,7 @@ export type RecallSourceEntryDetails = {
 	content?: string;
 };
 
-type RecallObservationMatchDetails = {
+type RecallMatchDetails = {
 	status: "active" | "dropped" | "source_unavailable" | "no_source";
 	observationEntryId: string;
 	observationRecordIndex: number;
@@ -52,16 +52,16 @@ type RecallUnavailableSupportingObservationDetails = {
 	observationId: string;
 };
 
-export type RecallObservationToolDetails = {
-	status: RecallObservationToolStatus;
+export type RecallToolDetails = {
+	status: RecallToolStatus;
 	memoryId: string;
 	observationId: string;
 	collision: boolean;
 	partial: boolean;
 	reflections: ReflectionDetails[];
-	directObservationMatches: RecallObservationMatchDetails[];
-	observations: RecallObservationMatchDetails[];
-	matches: RecallObservationMatchDetails[];
+	directObservationMatches: RecallMatchDetails[];
+	observations: RecallMatchDetails[];
+	matches: RecallMatchDetails[];
 	sourceEntries: RecallSourceEntryDetails[];
 	unavailableSupportingObservations: RecallUnavailableSupportingObservationDetails[];
 	missingSourceEntryIds: string[];
@@ -157,10 +157,7 @@ function reflectionDetails(reflection: Reflection, reflectionIndex: number): Ref
 	};
 }
 
-function observationMatchDetails(
-	match: RecalledObservation,
-	includeSourceContent = true,
-): RecallObservationMatchDetails {
+function observationMatchDetails(match: RecalledObservation, includeSourceContent = true): RecallMatchDetails {
 	const unavailable = match.missingSourceEntryIds.length > 0 || match.nonSourceEntryIds.length > 0;
 	const status = unavailable ? "source_unavailable" : match.sourceEntries.length === 0 ? "no_source" : match.status;
 	return {
@@ -176,15 +173,11 @@ function observationMatchDetails(
 	};
 }
 
-function textResult(text: string, details: RecallObservationToolDetails) {
+function textResult(text: string, details: RecallToolDetails) {
 	return { content: [{ type: "text" as const, text }], details };
 }
 
-function emptyDetails(
-	status: RecallObservationToolStatus,
-	memoryId: string,
-	message: string,
-): RecallObservationToolDetails {
+function emptyDetails(status: RecallToolStatus, memoryId: string, message: string): RecallToolDetails {
 	return {
 		status,
 		memoryId,
@@ -203,7 +196,7 @@ function emptyDetails(
 	};
 }
 
-function hasNoResolvedSources(details: Omit<RecallObservationToolDetails, "status">): boolean {
+function hasNoResolvedSources(details: Omit<RecallToolDetails, "status">): boolean {
 	return (
 		details.observations.length > 0 &&
 		details.sourceEntries.length === 0 &&
@@ -211,7 +204,7 @@ function hasNoResolvedSources(details: Omit<RecallObservationToolDetails, "statu
 	);
 }
 
-function aggregateStatus(details: Omit<RecallObservationToolDetails, "status">): RecallObservationToolStatus {
+function aggregateStatus(details: Omit<RecallToolDetails, "status">): RecallToolStatus {
 	if (details.partial) return "partial";
 	const observationOnly = details.reflections.length === 0 && details.unavailableSupportingObservations.length === 0;
 	if (!observationOnly) return "ok";
@@ -223,7 +216,7 @@ function friendlyNoSourceMessage(memoryId: string): string {
 	return `Observation ${memoryId} has no source entries associated with it.`;
 }
 
-function friendlySourceUnavailableMessage(match: RecallObservationMatchDetails): string {
+function friendlySourceUnavailableMessage(match: RecallMatchDetails): string {
 	const missing =
 		match.missingSourceEntryIds && match.missingSourceEntryIds.length > 0
 			? ` missing: ${match.missingSourceEntryIds.join(", ")}`
@@ -327,7 +320,7 @@ function renderMemoryText(result: Extract<RecallResult, { status: "found" }>): s
 function resultDetails(
 	result: Extract<RecallResult, { status: "found" }>,
 	includeSourceContent = true,
-): RecallObservationToolDetails {
+): RecallToolDetails {
 	const reflections = result.reflections.map((match) =>
 		reflectionDetails(match.reflection, match.reflectionRecordIndex),
 	);
@@ -356,7 +349,7 @@ function resultDetails(
 	return { status: aggregateStatus(detailWithoutStatus), ...detailWithoutStatus };
 }
 
-function isObservationOnly(details: RecallObservationToolDetails): boolean {
+function isObservationOnly(details: RecallToolDetails): boolean {
 	return details.reflections.length === 0 && details.unavailableSupportingObservations.length === 0;
 }
 
@@ -370,7 +363,7 @@ function plural(n: number, singular: string, pluralForm = `${singular}s`): strin
 	return `${n.toLocaleString()} ${n === 1 ? singular : pluralForm}`;
 }
 
-function sourceEntriesFromDetails(details: RecallObservationToolDetails): RecallSourceEntryDetails[] {
+function sourceEntriesFromDetails(details: RecallToolDetails): RecallSourceEntryDetails[] {
 	if (!isObservationOnly(details)) return details.sourceEntries;
 	return details.matches.flatMap((match) => match.sourceEntries ?? []);
 }
@@ -379,15 +372,15 @@ function tokenSummary(tokens: number): string {
 	return `~${tokens.toLocaleString()} ${tokens === 1 ? "token" : "tokens"}`;
 }
 
-function isFailureStatus(status: RecallObservationToolStatus): boolean {
+function isFailureStatus(status: RecallToolStatus): boolean {
 	return status === "invalid_id" || status === "not_found";
 }
 
-function observationCountForHeader(details: RecallObservationToolDetails): number {
+function observationCountForHeader(details: RecallToolDetails): number {
 	return isObservationOnly(details) ? details.matches.length : details.observations.length;
 }
 
-export function formatRecallHeaderForTui(details: RecallObservationToolDetails): string {
+export function formatRecallHeaderForTui(details: RecallToolDetails): string {
 	if (isFailureStatus(details.status)) return "× failure";
 	const parts = ["✓ success"];
 	if (details.reflections.length > 0) parts.push(plural(details.reflections.length, "reflection"));
@@ -446,7 +439,7 @@ function indentContent(content: string): string {
 		.join("\n");
 }
 
-function unavailableEvidenceMessage(_details: RecallObservationToolDetails): string {
+function unavailableEvidenceMessage(_details: RecallToolDetails): string {
 	return "no source entries are available for this memory id";
 }
 
@@ -460,7 +453,7 @@ function pushSourceLines(lines: string[], sources: RecallSourceEntryDetails[], e
 	}
 }
 
-function memoryRows(details: RecallObservationToolDetails): string[] {
+function memoryRows(details: RecallToolDetails): string[] {
 	if (isObservationOnly(details)) return details.matches.map((match) => observationLine(match.observation));
 	return [
 		...details.reflections.map((reflection) => reflectionLine(reflection)),
@@ -468,7 +461,7 @@ function memoryRows(details: RecallObservationToolDetails): string[] {
 	];
 }
 
-function failureNoteLine(details: RecallObservationToolDetails): string | undefined {
+function failureNoteLine(details: RecallToolDetails): string | undefined {
 	if (details.status === "invalid_id") {
 		return noteLine("invalid id", `memory ids must be 12 lowercase hex characters; received ${details.memoryId}`);
 	}
@@ -481,11 +474,11 @@ function failureNoteLine(details: RecallObservationToolDetails): string | undefi
 	return undefined;
 }
 
-function hasAnyMemoryMatch(details: RecallObservationToolDetails): boolean {
+function hasAnyMemoryMatch(details: RecallToolDetails): boolean {
 	return details.reflections.length > 0 || details.observations.length > 0 || details.matches.length > 0;
 }
 
-function missingEvidenceNotes(details: RecallObservationToolDetails, sources: RecallSourceEntryDetails[]): string[] {
+function missingEvidenceNotes(details: RecallToolDetails, sources: RecallSourceEntryDetails[]): string[] {
 	const notes: string[] = [];
 	if (details.unavailableSupportingObservations.length > 0) {
 		notes.push(
@@ -505,7 +498,7 @@ function missingEvidenceNotes(details: RecallObservationToolDetails, sources: Re
 	return notes;
 }
 
-function noteRows(details: RecallObservationToolDetails, sources: RecallSourceEntryDetails[]): string[] {
+function noteRows(details: RecallToolDetails, sources: RecallSourceEntryDetails[]): string[] {
 	const failure = failureNoteLine(details);
 	if (failure) return [failure];
 	const notes: string[] = [];
@@ -517,7 +510,7 @@ function noteRows(details: RecallObservationToolDetails, sources: RecallSourceEn
 	return notes;
 }
 
-function fallbackResultText(content: AgentToolResult<RecallObservationToolDetails>["content"]): string {
+function fallbackResultText(content: AgentToolResult<RecallToolDetails>["content"]): string {
 	const text = content
 		.filter((part): part is { type: "text"; text: string } => part.type === "text" && typeof part.text === "string")
 		.map((part) => part.text)
@@ -531,10 +524,7 @@ function appendSection(lines: string[], section: string[]): void {
 	lines.push(...section);
 }
 
-export function formatRecallResultForTui(
-	result: AgentToolResult<RecallObservationToolDetails>,
-	expanded: boolean,
-): string {
+export function formatRecallResultForTui(result: AgentToolResult<RecallToolDetails>, expanded: boolean): string {
 	const details = result.details;
 	if (!details) return fallbackResultText(result.content);
 	const sources = sourceEntriesFromDetails(details);
@@ -552,7 +542,7 @@ export function formatRecallCallForTui(id: string | undefined): string {
 }
 
 export function formatRecallRenderedResultForTui(
-	result: AgentToolResult<RecallObservationToolDetails>,
+	result: AgentToolResult<RecallToolDetails>,
 	expanded: boolean,
 ): string {
 	const body = formatRecallResultForTui(result, expanded);
@@ -570,7 +560,7 @@ export function formatRecallRenderedResultForTui(
  */
 export function createRecallTool(store: Store) {
 	return defineTool({
-		name: RECALL_OBSERVATION_TOOL_NAME,
+		name: RECALL_TOOL_NAME,
 		label: "Recall memory evidence",
 		description:
 			"Recover what memory or context trimming hid, by id. A 12-character id (observation or reflection in compacted memory) returns its evidence and sources. " +
@@ -612,7 +602,7 @@ export function createRecallTool(store: Store) {
 		},
 		renderResult(result, options) {
 			return new Text(
-				formatRecallRenderedResultForTui(result as AgentToolResult<RecallObservationToolDetails>, options.expanded),
+				formatRecallRenderedResultForTui(result as AgentToolResult<RecallToolDetails>, options.expanded),
 				0,
 				0,
 			);
@@ -625,7 +615,7 @@ export function createRecallTool(store: Store) {
 				const text = recallText({ ...params, id: memoryId }, branchEntries, store);
 				return {
 					content: [{ type: "text" as const, text }],
-					details: undefined as unknown as RecallObservationToolDetails,
+					details: undefined as unknown as RecallToolDetails,
 				};
 			}
 			const result = recallMemorySources(branchEntries, memoryId);
@@ -639,8 +629,8 @@ export function createRecallTool(store: Store) {
 }
 
 /** A recall tool with a store of its own, for callers that run without the guard. */
-export const recallObservationTool = createRecallTool(new Store());
+export const recallTool = createRecallTool(new Store());
 
 export function registerRecallTool(pi: ExtensionAPI, store?: Store): void {
-	pi.registerTool(store ? createRecallTool(store) : recallObservationTool);
+	pi.registerTool(store ? createRecallTool(store) : recallTool);
 }
