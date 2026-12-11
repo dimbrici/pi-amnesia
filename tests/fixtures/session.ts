@@ -13,6 +13,12 @@ export type TestEntry = {
 	fromId?: string;
 };
 
+export type TestReflectionSupersession = {
+	supersededId: string;
+	replacedById?: string;
+	reason?: string;
+};
+
 export type TestObservation = {
 	id: string;
 	content: string;
@@ -32,6 +38,7 @@ export type TestReflection = {
 export const V3_OBSERVATIONS_RECORDED = "amnesia.observations.recorded";
 export const V3_REFLECTIONS_RECORDED = "amnesia.reflections.recorded";
 export const V3_OBSERVATIONS_DROPPED = "amnesia.observations.dropped";
+export const V3_REFLECTIONS_SUPERSEDED = "amnesia.reflections.superseded";
 export const V3_FOLDED = "amnesia.folded";
 export const V2_OBSERVATION = "om.observation";
 export const V2_DETAILS_TYPE = "observational-memory";
@@ -173,6 +180,22 @@ export function observationsDroppedEntry(
 		parentId: null,
 		timestamp: DEFAULT_TIMESTAMP,
 		customType: V3_OBSERVATIONS_DROPPED,
+		data: args,
+		...overrides,
+	};
+}
+
+export function reflectionsSupersededEntry(
+	id: string,
+	args: { supersessions: TestReflectionSupersession[]; coversUpToId: string },
+	overrides: Partial<TestEntry> = {},
+): TestEntry {
+	return {
+		type: "custom",
+		id,
+		parentId: null,
+		timestamp: DEFAULT_TIMESTAMP,
+		customType: V3_REFLECTIONS_SUPERSEDED,
 		data: args,
 		...overrides,
 	};

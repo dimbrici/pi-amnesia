@@ -6,6 +6,7 @@ import {
 	isObservationsDroppedEntry,
 	isObservationsRecordedEntry,
 	isReflectionsRecordedEntry,
+	isReflectionsSupersededEntry,
 	type MemoryDetails,
 	type Observation,
 	type Reflection,
@@ -82,6 +83,7 @@ type ProjectionFoldState = {
 	observationsById: Set<string>;
 	reflectionsById: Set<string>;
 	droppedObservationIds: Set<string>;
+	supersededReflectionIds: Set<string>;
 };
 
 type ResolvedBoundaries = {
@@ -104,6 +106,12 @@ function applyProjectionEntry(
 		appendUniqueById(state.reflections, state.reflectionsById, entry.data.reflections);
 		return;
 	}
+	if (isReflectionsSupersededEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.reflections)) {
+		for (const supersession of entry.data.supersessions) {
+			state.supersededReflectionIds.add(supersession.supersededId);
+		}
+		return;
+	}
 	if (isObservationsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.drops)) {
 		for (const observationId of entry.data.observationIds) state.droppedObservationIds.add(observationId);
 	}
@@ -122,6 +130,7 @@ function foldProjection(entries: Entry[], options: ProjectionFoldOptions): Proje
 		observationsById: new Set<string>(),
 		reflectionsById: new Set<string>(),
 		droppedObservationIds: new Set<string>(),
+		supersededReflectionIds: new Set<string>(),
 	};
 
 	for (const entry of entries) {
@@ -130,7 +139,7 @@ function foldProjection(entries: Entry[], options: ProjectionFoldOptions): Proje
 
 	return {
 		observations: state.observations.filter((observation) => !state.droppedObservationIds.has(observation.id)),
-		reflections: state.reflections,
+		reflections: state.reflections.filter((reflection) => !state.supersededReflectionIds.has(reflection.id)),
 	};
 }
 

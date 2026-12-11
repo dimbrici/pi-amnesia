@@ -1,6 +1,7 @@
 export const AMNESIA_OBSERVATIONS_RECORDED = "amnesia.observations.recorded";
 export const AMNESIA_REFLECTIONS_RECORDED = "amnesia.reflections.recorded";
 export const AMNESIA_OBSERVATIONS_DROPPED = "amnesia.observations.dropped";
+export const AMNESIA_REFLECTIONS_SUPERSEDED = "amnesia.reflections.superseded";
 export const AMNESIA_FOLDED = "amnesia.folded";
 
 export const RELEVANCE_VALUES = ["low", "medium", "high", "critical"] as const;
@@ -64,6 +65,21 @@ export type ObservationsDroppedEntryData = {
 	coversUpToId: string;
 };
 
+/**
+ * D-22: a reflection is superseded by another reflection (replaced) or
+ * retracted (no `replacedById`). Optional `reason` explains the change.
+ */
+export type ReflectionSupersession = {
+	supersededId: string;
+	replacedById?: string;
+	reason?: string;
+};
+
+export type ReflectionsSupersededEntryData = {
+	supersessions: ReflectionSupersession[];
+	coversUpToId: string;
+};
+
 export type MemoryDetails = {
 	type: typeof AMNESIA_FOLDED;
 	version: 1;
@@ -86,7 +102,8 @@ export type MemoryDetails = {
 export type AmnesiaLedgerCustomType =
 	| typeof AMNESIA_OBSERVATIONS_RECORDED
 	| typeof AMNESIA_REFLECTIONS_RECORDED
-	| typeof AMNESIA_OBSERVATIONS_DROPPED;
+	| typeof AMNESIA_OBSERVATIONS_DROPPED
+	| typeof AMNESIA_REFLECTIONS_SUPERSEDED;
 
 export function isRelevance(value: unknown): value is Relevance {
 	return typeof value === "string" && (RELEVANCE_VALUES as readonly string[]).includes(value);
@@ -195,6 +212,39 @@ export function isObservationsDroppedData(value: unknown): value is Observations
 	return isNonEmptyStringArray(value.observationIds) && isNonEmptyString(value.coversUpToId);
 }
 
+function isOptionalMemoryId(value: unknown): boolean {
+	return value === undefined || isMemoryId(value);
+}
+
+export function isReflectionSupersession(value: unknown): value is ReflectionSupersession {
+	if (!isPlainRecord(value)) return false;
+	return (
+		isMemoryId(value.supersededId) && isOptionalMemoryId(value.replacedById) && isOptionalNonEmptyString(value.reason)
+	);
+}
+
+export function isReflectionsSupersededData(value: unknown): value is ReflectionsSupersededEntryData {
+	if (!isPlainRecord(value)) return false;
+	return (
+		Array.isArray(value.supersessions) &&
+		value.supersessions.length > 0 &&
+		value.supersessions.every(isReflectionSupersession) &&
+		isNonEmptyString(value.coversUpToId)
+	);
+}
+
+export function isReflectionsSupersededEntry(entry: Entry): entry is Entry & {
+	type: "custom";
+	customType: typeof AMNESIA_REFLECTIONS_SUPERSEDED;
+	data: ReflectionsSupersededEntryData;
+} {
+	return (
+		entry.type === "custom" &&
+		entry.customType === AMNESIA_REFLECTIONS_SUPERSEDED &&
+		isReflectionsSupersededData(entry.data)
+	);
+}
+
 export function isMemoryDetails(value: unknown): value is MemoryDetails {
 	if (!isPlainRecord(value)) return false;
 	return (
@@ -267,4 +317,12 @@ export function buildObservationsDroppedData(
 ): ObservationsDroppedEntryData | undefined {
 	if (observationIds.length === 0 || !isNonEmptyString(coversUpToId)) return undefined;
 	return { observationIds, coversUpToId };
+}
+
+export function buildReflectionsSupersededData(
+	supersessions: ReflectionSupersession[],
+	coversUpToId: string,
+): ReflectionsSupersededEntryData | undefined {
+	if (supersessions.length === 0 || !isNonEmptyString(coversUpToId)) return undefined;
+	return { supersessions, coversUpToId };
 }

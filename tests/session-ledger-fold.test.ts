@@ -9,6 +9,7 @@ import {
 	oldV2ObservationEntry,
 	reflection,
 	reflectionsRecordedEntry,
+	reflectionsSupersededEntry,
 	textCustomMessage,
 } from "./fixtures/session.js";
 
@@ -87,7 +88,14 @@ describe("session-ledger V3 folding", () => {
 		const entries = [
 			textCustomMessage("raw-1", "aaaa"),
 			oldV2ObservationEntry("v2-obs"),
-			{ type: "custom", id: "unknown", parentId: null, timestamp: "2026-05-02T10:00:00.000Z", customType: "other.memory", data: { any: true } },
+			{
+				type: "custom",
+				id: "unknown",
+				parentId: null,
+				timestamp: "2026-05-02T10:00:00.000Z",
+				customType: "other.memory",
+				data: { any: true },
+			},
 		];
 
 		const folded = foldLedger(entries);
@@ -113,5 +121,81 @@ describe("session-ledger V3 folding", () => {
 
 		expect(foldLedger(mainBranch).observations.map((obs) => obs.id)).toEqual(["aaaa00000000"]);
 		expect(foldLedger(forkBranch).observations.map((obs) => obs.id)).toEqual(["bbbb00000000"]);
+	});
+
+	it("excludes superseded reflections from activeReflections while keeping full history", () => {
+		const ref1 = reflection("aaaaaaaaaaaa", ["bbbbbbbbbbbb"]);
+		const ref2 = reflection("cccccccccccc", ["bbbbbbbbbbbb"]);
+		const entries = [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("om-obs", {
+				observations: [observation("bbbbbbbbbbbb", { sourceEntryIds: ["raw-1"] })],
+				coversUpToId: "raw-1",
+			}),
+			reflectionsRecordedEntry("om-ref-1", { reflections: [ref1, ref2], coversUpToId: "raw-1" }),
+			reflectionsSupersededEntry("om-sup-1", {
+				supersessions: [{ supersededId: "aaaaaaaaaaaa", replacedById: "cccccccccccc" }],
+				coversUpToId: "om-ref-1",
+			}),
+		];
+
+		const folded = foldLedger(entries);
+
+		expect(folded.reflections.map((ref) => ref.id)).toEqual(["aaaaaaaaaaaa", "cccccccccccc"]);
+		expect(folded.activeReflections.map((ref) => ref.id)).toEqual(["cccccccccccc"]);
+		expect(folded.supersededReflectionIds.has("aaaaaaaaaaaa")).toBe(true);
+	});
+
+	it("records replacement and retraction supersessions with first-valid-wins semantics", () => {
+		const ref1 = reflection("aaaaaaaaaaaa", ["bbbbbbbbbbbb"]);
+		const ref2 = reflection("cccccccccccc", ["bbbbbbbbbbbb"]);
+		const entries = [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("om-obs", {
+				observations: [observation("bbbbbbbbbbbb", { sourceEntryIds: ["raw-1"] })],
+				coversUpToId: "raw-1",
+			}),
+			reflectionsRecordedEntry("om-ref-1", { reflections: [ref1, ref2], coversUpToId: "raw-1" }),
+			reflectionsSupersededEntry("om-sup-1", {
+				supersessions: [{ supersededId: "aaaaaaaaaaaa", reason: "first reason" }],
+				coversUpToId: "om-ref-1",
+			}),
+			reflectionsSupersededEntry("om-sup-2", {
+				supersessions: [
+					{ supersededId: "aaaaaaaaaaaa", replacedById: "cccccccccccc", reason: "second reason" },
+					{ supersededId: "cccccccccccc" },
+				],
+				coversUpToId: "om-sup-1",
+			}),
+		];
+
+		const folded = foldLedger(entries);
+
+		expect(folded.supersessionsById.get("aaaaaaaaaaaa")).toEqual({
+			supersededId: "aaaaaaaaaaaa",
+			reason: "first reason",
+		});
+		expect(folded.supersessionsById.get("cccccccccccc")).toEqual({ supersededId: "cccccccccccc" });
+		expect(Array.from(folded.supersededReflectionIds)).toEqual(["aaaaaaaaaaaa", "cccccccccccc"]);
+		expect(folded.activeReflections).toEqual([]);
+	});
+
+	it("ignores invalid superseded entries without affecting active reflections", () => {
+		const ref1 = reflection("aaaaaaaaaaaa", ["bbbbbbbbbbbb"]);
+		const entries = [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("om-obs", {
+				observations: [observation("bbbbbbbbbbbb", { sourceEntryIds: ["raw-1"] })],
+				coversUpToId: "raw-1",
+			}),
+			reflectionsRecordedEntry("om-ref-1", { reflections: [ref1], coversUpToId: "raw-1" }),
+			reflectionsSupersededEntry("om-sup-bad", { supersessions: [], coversUpToId: "raw-1" }),
+		];
+
+		const folded = foldLedger(entries);
+
+		expect(folded.activeReflections.map((ref) => ref.id)).toEqual(["aaaaaaaaaaaa"]);
+		expect(folded.supersededReflectionIds.size).toBe(0);
+		expect(folded.supersessionsById.size).toBe(0);
 	});
 });

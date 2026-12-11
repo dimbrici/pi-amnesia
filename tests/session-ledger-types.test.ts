@@ -5,9 +5,11 @@ import {
 	AMNESIA_OBSERVATIONS_DROPPED,
 	AMNESIA_OBSERVATIONS_RECORDED,
 	AMNESIA_REFLECTIONS_RECORDED,
+	AMNESIA_REFLECTIONS_SUPERSEDED,
 	buildObservationsDroppedData,
 	buildObservationsRecordedData,
 	buildReflectionsRecordedData,
+	buildReflectionsSupersededData,
 	deriveReflectionTimestamp,
 	isMemoryDetails,
 	isObservation,
@@ -17,8 +19,11 @@ import {
 	isObservationsRecordedEntry,
 	isObservationTag,
 	isReflection,
+	isReflectionSupersession,
 	isReflectionsRecordedData,
 	isReflectionsRecordedEntry,
+	isReflectionsSupersededData,
+	isReflectionsSupersededEntry,
 	OBSERVATION_TAGS,
 } from "../src/session-ledger/index.js";
 import {
@@ -185,5 +190,70 @@ describe("session-ledger V3 type guards and builders", () => {
 				type: "om.folded",
 			}),
 		).toBe(false);
+	});
+
+	it("exports the reflections-superseded custom type constant", () => {
+		expect(AMNESIA_REFLECTIONS_SUPERSEDED).toBe("amnesia.reflections.superseded");
+	});
+
+	it("accepts valid reflection supersessions: replacement, retraction and reasons", () => {
+		expect(isReflectionSupersession({ supersededId: "aaaaaaaaaaaa", replacedById: "bbbbbbbbbbbb" })).toBe(true);
+		expect(isReflectionSupersession({ supersededId: "aaaaaaaaaaaa" })).toBe(true);
+		expect(isReflectionSupersession({ supersededId: "aaaaaaaaaaaa", reason: "narrowed by later evidence" })).toBe(true);
+		expect(
+			isReflectionSupersession({
+				supersededId: "aaaaaaaaaaaa",
+				replacedById: "bbbbbbbbbbbb",
+				reason: "superseded",
+			}),
+		).toBe(true);
+	});
+
+	it("rejects invalid reflection supersessions", () => {
+		expect(isReflectionSupersession({ supersededId: "not-an-id", replacedById: "bbbbbbbbbbbb" })).toBe(false);
+		expect(isReflectionSupersession({ supersededId: "aaaaaaaaaaaa", replacedById: "nope" })).toBe(false);
+		expect(isReflectionSupersession({ supersededId: "aaaaaaaaaaaa", reason: "" })).toBe(false);
+		expect(isReflectionSupersession({ supersededId: "aaaaaaaaaaaa", reason: 42 })).toBe(false);
+		expect(isReflectionSupersession(undefined)).toBe(false);
+		expect(isReflectionSupersession({ replacedById: "bbbbbbbbbbbb" })).toBe(false);
+	});
+
+	it("validates reflection superseded entry data and entries", () => {
+		const data = { supersessions: [{ supersededId: "aaaaaaaaaaaa" }], coversUpToId: "raw-1" };
+		expect(isReflectionsSupersededData(data)).toBe(true);
+		expect(isReflectionsSupersededData({ supersessions: [], coversUpToId: "raw-1" })).toBe(false);
+		expect(isReflectionsSupersededData({ supersessions: [{ supersededId: "aaaaaaaaaaaa" }], coversUpToId: "" })).toBe(
+			false,
+		);
+		expect(
+			isReflectionsSupersededEntry({
+				type: "custom",
+				id: "sup-1",
+				customType: AMNESIA_REFLECTIONS_SUPERSEDED,
+				data,
+			}),
+		).toBe(true);
+		expect(
+			isReflectionsSupersededEntry({
+				type: "custom",
+				id: "sup-2",
+				customType: AMNESIA_REFLECTIONS_RECORDED,
+				data,
+			}),
+		).toBe(false);
+	});
+
+	it("builds reflections-superseded data only for non-empty supersessions", () => {
+		expect(buildReflectionsSupersededData([], "raw-1")).toBeUndefined();
+		expect(buildReflectionsSupersededData([{ supersededId: "aaaaaaaaaaaa" }], "")).toBeUndefined();
+		expect(
+			buildReflectionsSupersededData(
+				[{ supersededId: "aaaaaaaaaaaa", replacedById: "bbbbbbbbbbbb", reason: "narrowed" }],
+				"raw-1",
+			),
+		).toEqual({
+			supersessions: [{ supersededId: "aaaaaaaaaaaa", replacedById: "bbbbbbbbbbbb", reason: "narrowed" }],
+			coversUpToId: "raw-1",
+		});
 	});
 });

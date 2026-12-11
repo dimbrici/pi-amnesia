@@ -3,11 +3,13 @@ import {
 	AMNESIA_OBSERVATIONS_DROPPED,
 	AMNESIA_OBSERVATIONS_RECORDED,
 	AMNESIA_REFLECTIONS_RECORDED,
+	AMNESIA_REFLECTIONS_SUPERSEDED,
 	type AmnesiaLedgerCustomType,
 	type Entry,
 	isObservationsDroppedData,
 	isObservationsRecordedData,
 	isReflectionsRecordedData,
+	isReflectionsSupersededData,
 } from "./types.js";
 
 const SOURCE_ENTRY_TYPES = new Set(["message", "custom_message", "branch_summary"]);
@@ -36,6 +38,7 @@ function isValidCoverageEntry(
 	// Same validators as the fold: a marker the fold ignores must not move the frontier.
 	if (customType === AMNESIA_OBSERVATIONS_RECORDED) return isObservationsRecordedData(entry.data);
 	if (customType === AMNESIA_REFLECTIONS_RECORDED) return isReflectionsRecordedData(entry.data);
+	if (customType === AMNESIA_REFLECTIONS_SUPERSEDED) return isReflectionsSupersededData(entry.data);
 	return isObservationsDroppedData(entry.data);
 }
 

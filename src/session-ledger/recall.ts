@@ -3,8 +3,10 @@ import {
 	isObservationsDroppedEntry,
 	isObservationsRecordedEntry,
 	isReflectionsRecordedEntry,
+	isReflectionsSupersededEntry,
 	type Observation,
 	type Reflection,
+	type ReflectionSupersession,
 } from "./types.js";
 
 const SOURCE_TYPES = new Set(["message", "custom_message", "branch_summary"]);
@@ -38,6 +40,9 @@ export type RecalledReflection = {
 	reflection: Reflection;
 	reflectionEntryId: string;
 	reflectionRecordIndex: number;
+	status: "active" | "superseded";
+	replacedById?: string;
+	supersessionReason?: string;
 };
 
 export type RecallResult =
@@ -90,14 +95,25 @@ function uniqueStrings(values: string[]): string[] {
 	return Array.from(new Set(values));
 }
 
+function indexReflectionsSupersessions(entry: Entry, supersessionsById: Map<string, ReflectionSupersession>): void {
+	if (!isReflectionsSupersededEntry(entry)) return;
+	for (const supersession of entry.data.supersessions) {
+		if (!supersessionsById.has(supersession.supersededId)) {
+			supersessionsById.set(supersession.supersededId, supersession);
+		}
+	}
+}
+
 function indexLedger(entries: Entry[]): {
 	observations: IndexedObservation[];
 	reflections: IndexedReflection[];
 	droppedIds: Set<string>;
+	supersessionsById: Map<string, ReflectionSupersession>;
 } {
 	const observations: IndexedObservation[] = [];
 	const reflections: IndexedReflection[] = [];
 	const droppedIds = new Set<string>();
+	const supersessionsById = new Map<string, ReflectionSupersession>();
 
 	for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
 		const entry = entries[entryIndex];
@@ -116,9 +132,10 @@ function indexLedger(entries: Entry[]): {
 		if (isObservationsDroppedEntry(entry)) {
 			for (const id of entry.data.observationIds) droppedIds.add(id);
 		}
+		indexReflectionsSupersessions(entry, supersessionsById);
 	}
 
-	return { observations, reflections, droppedIds };
+	return { observations, reflections, droppedIds, supersessionsById };
 }
 
 function resolveObservationSources(
@@ -205,8 +222,33 @@ function collectSupportingObservations(
 	return uniqueStrings(missing);
 }
 
+function resolveRecalledReflection(
+	reflection: Reflection,
+	entryId: string,
+	recordIndex: number,
+	supersessions: ReadonlyMap<string, ReflectionSupersession>,
+): RecalledReflection {
+	const supersession = supersessions.get(reflection.id);
+	if (!supersession) {
+		return { reflection, reflectionEntryId: entryId, reflectionRecordIndex: recordIndex, status: "active" };
+	}
+	return {
+		reflection,
+		reflectionEntryId: entryId,
+		reflectionRecordIndex: recordIndex,
+		status: "superseded",
+		...(supersession.replacedById ? { replacedById: supersession.replacedById } : {}),
+		...(supersession.reason ? { supersessionReason: supersession.reason } : {}),
+	};
+}
+
 export function recallMemorySources(entries: Entry[], memoryId: string): RecallResult {
-	const { observations: indexedObservations, reflections: indexedReflections, droppedIds } = indexLedger(entries);
+	const {
+		observations: indexedObservations,
+		reflections: indexedReflections,
+		droppedIds,
+		supersessionsById,
+	} = indexLedger(entries);
 	const directObservationMatches = indexedObservations.filter(({ observation }) => observation.id === memoryId);
 	const reflectionMatches = indexedReflections.filter(({ reflection }) => reflection.id === memoryId);
 
@@ -229,11 +271,9 @@ export function recallMemorySources(entries: Entry[], memoryId: string): RecallR
 	);
 
 	const recalledObservations = Array.from(recalledByKey.values());
-	const recalledReflections: RecalledReflection[] = reflectionMatches.map(({ reflection, entryId, recordIndex }) => ({
-		reflection,
-		reflectionEntryId: entryId,
-		reflectionRecordIndex: recordIndex,
-	}));
+	const recalledReflections: RecalledReflection[] = reflectionMatches.map(({ reflection, entryId, recordIndex }) =>
+		resolveRecalledReflection(reflection, entryId, recordIndex, supersessionsById),
+	);
 	const sourceEntries = uniqueById(recalledObservations.flatMap((match) => match.sourceEntries));
 	const missingSourceEntryIds = uniqueStrings(recalledObservations.flatMap((match) => match.missingSourceEntryIds));
 	const nonSourceEntryIds = uniqueStrings(recalledObservations.flatMap((match) => match.nonSourceEntryIds));
