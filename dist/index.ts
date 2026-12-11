@@ -678,12 +678,8 @@ function entryBoundary(entryId) {
 function tipBoundary() {
   return { kind: "tip" };
 }
-function noneBoundary() {
-  return { kind: "none" };
-}
 function boundaryIndex(entries, indexes, boundary) {
   if (boundary.kind === "tip") return entries.length - 1;
-  if (boundary.kind === "none") return -1;
   return indexes.get(boundary.entryId) ?? -1;
 }
 function coverageIndex(entry, indexes) {
@@ -766,45 +762,18 @@ function visibleProjection(entries, upToEntryId) {
   }
   return buildCompactionProjection(entries, upToEntryId, { observationsPoolMaxTokens: Number.POSITIVE_INFINITY });
 }
-function latestFullFoldBoundaryId(entries) {
-  const indexes = entryIndexById(entries);
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i];
-    if (entry.type !== "compaction") continue;
-    if (!isMemoryDetails(entry.details)) continue;
-    if (!entry.details.fullFold) continue;
-    const foldThroughId = entry.details.foldThroughEntryId;
-    if (foldThroughId && indexes.has(foldThroughId)) return foldThroughId;
-    if (!entry.firstKeptEntryId) continue;
-    if (!indexes.has(entry.firstKeptEntryId)) continue;
-    return entry.firstKeptEntryId;
-  }
-  return void 0;
-}
-function buildCompactionProjection(entries, firstKeptEntryId, config) {
-  const fullFoldBoundaryId = latestFullFoldBoundaryId(entries);
-  const maintenanceBoundary = fullFoldBoundaryId ? entryBoundary(fullFoldBoundaryId) : noneBoundary();
-  const normalProjection = foldProjection(entries, {
-    observationsBoundary: entryBoundary(firstKeptEntryId),
-    reflectionsBoundary: maintenanceBoundary,
-    dropsBoundary: maintenanceBoundary
-  });
-  const observationTokens = normalProjection.observations.reduce(
-    (total, observation) => total + observation.tokenCount,
-    0
-  );
-  const fullFold = observationTokens >= config.observationsPoolMaxTokens;
-  const projection = fullFold ? fullProjection(entries, firstKeptEntryId) : normalProjection;
+function buildCompactionProjection(entries, firstKeptEntryId, _config) {
+  const projection = fullProjection(entries, firstKeptEntryId);
   const details = {
     type: AMNESIA_FOLDED,
     version: 1,
-    fullFold,
+    fullFold: true,
     observations: projection.observations,
     reflections: projection.reflections,
     foldThroughEntryId: firstKeptEntryId
   };
   return {
-    fullFold,
+    fullFold: true,
     observations: projection.observations,
     reflections: projection.reflections,
     details

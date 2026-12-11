@@ -91,7 +91,7 @@ describe("session-ledger V3 projections", () => {
 		expect(latestFullFoldBoundaryId(entries)).toBe("raw-3");
 	});
 
-	it("first normal compaction includes observations by coverage and excludes maintenance streams", () => {
+	it("first compaction is a full fold applying observations, reflections, and drops through the boundary", () => {
 		const obs1 = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-2"], tokenCount: 10 });
 		const ref1 = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"]);
 		const entries = [
@@ -104,13 +104,13 @@ describe("session-ledger V3 projections", () => {
 
 		const result = buildCompactionProjection(entries, "raw-2", { observationsPoolMaxTokens: 100 });
 
-		expect(result.fullFold).toBe(false);
-		expect(result.observations.map((obs) => obs.id)).toEqual(["aaaaaaaaaaaa"]);
-		expect(result.reflections).toEqual([]);
-		expect(result.details).toMatchObject({ type: "amnesia.folded", version: 1, fullFold: false });
+		expect(result.fullFold).toBe(true);
+		expect(result.observations).toEqual([]);
+		expect(result.reflections.map((ref) => ref.id)).toEqual(["eeeeeeeeeeee"]);
+		expect(result.details).toMatchObject({ type: "amnesia.folded", version: 1, fullFold: true });
 	});
 
-	it("normal compaction projection includes current observations but keeps reflections and drops at latest full-fold boundary", () => {
+	it("compaction projection after a prior full fold applies new reflections and drops through the new boundary", () => {
 		const obs1 = observation("aaaaaaaaaaaa", { tokenCount: 5 });
 		const obs2 = observation("bbbbbbbbbbbb", { tokenCount: 5 });
 		const ref1 = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"]);
@@ -131,10 +131,10 @@ describe("session-ledger V3 projections", () => {
 
 		const result = buildCompactionProjection(entries, "raw-2", { observationsPoolMaxTokens: 100 });
 
-		expect(result.fullFold).toBe(false);
-		expect(result.observations.map((obs) => obs.id)).toEqual(["aaaaaaaaaaaa", "bbbbbbbbbbbb"]);
-		expect(result.reflections.map((ref) => ref.id)).toEqual(["eeeeeeeeeeee"]);
-		expect(result.details).toMatchObject({ type: "amnesia.folded", version: 1, fullFold: false });
+		expect(result.fullFold).toBe(true);
+		expect(result.observations.map((obs) => obs.id)).toEqual(["bbbbbbbbbbbb"]);
+		expect(result.reflections.map((ref) => ref.id)).toEqual(["eeeeeeeeeeee", "ffffffffffff"]);
+		expect(result.details).toMatchObject({ type: "amnesia.folded", version: 1, fullFold: true });
 	});
 
 	it("full compaction projection applies reflections and drops through current boundary by coverage", () => {
@@ -197,14 +197,16 @@ describe("session-ledger V3 projections", () => {
 		expect(projection.reflections).toEqual([firstRef]);
 	});
 
-	it("uses >= observationsPoolMaxTokens for full-fold pressure", () => {
+	it("is a full fold regardless of observationsPoolMaxTokens", () => {
 		const obs1 = observation("aaaaaaaaaaaa", { tokenCount: 50 });
 		const entries = [
 			textCustomMessage("raw-1", "aaaa"),
 			observationsRecordedEntry("om-aaaaaaaaaaaa", { observations: [obs1], coversUpToId: "raw-1" }),
 		];
 
+		expect(buildCompactionProjection(entries, "raw-1", { observationsPoolMaxTokens: 1 }).fullFold).toBe(true);
 		expect(buildCompactionProjection(entries, "raw-1", { observationsPoolMaxTokens: 50 }).fullFold).toBe(true);
+		expect(buildCompactionProjection(entries, "raw-1", { observationsPoolMaxTokens: 10_000 }).fullFold).toBe(true);
 	});
 
 	it("reports visible/full drift", () => {
@@ -262,7 +264,7 @@ describe("fold boundary persisted by a moved-cut full fold (PR #81 review, issue
 		expect(latestFullFoldBoundaryId(entries)).toBe("raw-3");
 		const next = buildCompactionProjection(entries, "raw-5", { observationsPoolMaxTokens: 10_000 });
 
-		expect(next.fullFold).toBe(false);
+		expect(next.fullFold).toBe(true);
 		expect(next.observations.map((obs) => obs.id)).toEqual(["bbbbbbbbbbbb", "cccccccccccc"]);
 		expect(next.reflections.map((ref) => ref.id)).toEqual(["eeeeeeeeeeee"]);
 	});
