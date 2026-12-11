@@ -760,6 +760,17 @@ function observedTokensSinceReflectionCoverage(entries) {
   }
   return total;
 }
+function hasUnreflectedCorrection(entries) {
+  const reflectionIndex = latestReflectionCoverageIndex(entries);
+  const indexes = entryIndexById(entries);
+  for (const entry of entries) {
+    if (!isObservationsRecordedEntry(entry)) continue;
+    const coveredIndex = indexes.get(entry.data.coversUpToId);
+    if (coveredIndex === void 0 || coveredIndex <= reflectionIndex) continue;
+    if (entry.data.observations.some((observation) => observation.tags?.includes("correction"))) return true;
+  }
+  return false;
+}
 function findLastCompactionIndex(entries) {
   for (let i = entries.length - 1; i >= 0; i--) {
     if (entries[i].type === "compaction") return i;
@@ -4053,6 +4064,95 @@ async function catchUpObserver(args) {
   );
 }
 
+// src/hooks/compaction-correction-gate.ts
+function toConsolidationCtx2(ctx) {
+  return {
+    cwd: ctx.cwd,
+    hasUI: ctx.hasUI,
+    ui: ctx.ui,
+    model: ctx.model,
+    modelRegistry: ctx.modelRegistry,
+    getContextUsage: ctx.getContextUsage,
+    sessionManager: ctx.sessionManager
+  };
+}
+function notifyGateStart(runtime, ctx) {
+  if (!runtime.config.showWorkerNotifications || !ctx.hasUI) return;
+  ctx.ui.notify("Amnesia: running reflector before compaction to reconcile unreflected corrections", "info");
+}
+function handleGateError(ctx, error, signal) {
+  if (signal?.aborted) return;
+  const errorMessage = error instanceof Error ? error.message : String(error);
+  debugLog("compaction.correction_gate.error", { errorMessage });
+  if (ctx.hasUI) ctx.ui.notify(`Amnesia: pre-compaction reflector failed: ${errorMessage}`, "warning");
+}
+function refreshBranch2(ctx, fallback) {
+  return ctx.sessionManager?.getBranch?.() ?? fallback;
+}
+async function runCompactionCorrectionGate(args) {
+  const { pi, runtime, ctx, entries, signal } = args;
+  const skipped = { ran: false, recordedReflections: 0, supersededCount: 0, entries };
+  if (runtime.consolidationInFlight || signal?.aborted || !hasUnreflectedCorrection(entries)) return skipped;
+  const observationCoverageId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
+  if (!observationCoverageId) return skipped;
+  const workerCtx = toConsolidationCtx2(ctx);
+  const resolver = makeModelResolver(runtime, workerCtx);
+  const resolved = await resolver.resolve("reflector");
+  if (!resolved) {
+    debugLog("compaction.correction_gate.model_unavailable", {});
+    return skipped;
+  }
+  notifyGateStart(runtime, ctx);
+  const folded = foldLedger(entries);
+  let result;
+  try {
+    result = await runStageWithFallback(
+      workerCtx,
+      "reflector",
+      resolved,
+      resolver,
+      (worker) => {
+        const memory = selectReflectorMemory(
+          runtime,
+          folded,
+          worker.model.contextWindow
+        );
+        return runReflector({
+          model: worker.model,
+          apiKey: worker.apiKey,
+          headers: worker.headers,
+          env: worker.env,
+          reflections: memory.reflections,
+          observations: memory.observations,
+          signal,
+          maxTurns: runtime.config.agentMaxTurns,
+          maxOutputTokens: runtime.config.agentMaxTokens,
+          thinkingLevel: workerThinkingLevel(runtime, worker),
+          modelRegistry: ctx.modelRegistry
+        });
+      },
+      signal
+    );
+  } catch (error) {
+    handleGateError(ctx, error, signal);
+    return { ran: true, recordedReflections: 0, supersededCount: 0, entries };
+  }
+  if (signal?.aborted) return { ran: true, recordedReflections: 0, supersededCount: 0, entries };
+  const persisted = persistReflectorResult(pi, result, observationCoverageId);
+  debugLog("compaction.correction_gate.done", {
+    recordedReflections: persisted.recordedReflections.length,
+    supersededCount: persisted.supersededCount,
+    coversUpToId: persisted.coversUpToId
+  });
+  const nextEntries = persisted.coversUpToId ? refreshBranch2(ctx, entries) : entries;
+  return {
+    ran: true,
+    recordedReflections: persisted.recordedReflections.length,
+    supersededCount: persisted.supersededCount,
+    entries: nextEntries
+  };
+}
+
 // src/hooks/compaction-hook.ts
 var DEFAULT_OBSERVATIONS_POOL_MAX_TOKENS = 2e4;
 function observationsPoolMaxTokens(runtime) {
@@ -4247,8 +4347,12 @@ async function handleCompaction(pi, event, ctx, runtime) {
     maxRetainedTokens,
     reason
   });
-  const entries = caughtUp.entries;
+  let entries = caughtUp.entries;
   let resolution = caughtUp.resolution;
+  if (resolution.kind === "cut") {
+    const gate = await runCompactionCorrectionGate({ pi, runtime, ctx, entries, signal: event.signal });
+    entries = gate.entries;
+  }
   const files = mergeFileLists(preparation.fileOps, previousFileLists(entries));
   let projection;
   let summary = "";
