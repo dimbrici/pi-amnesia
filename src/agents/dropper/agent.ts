@@ -1,15 +1,13 @@
-import { type AgentContext, type AgentLoopConfig, type AgentTool, agentLoop } from "@earendil-works/pi-agent-core";
-import type { Message, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { type Static, Type } from "typebox";
-import { AGENT_LOOP_MAX_TOKENS, boundedMaxTokens } from "../../model-budget.js";
 import { type Observation, type Reflection, reflectionToSummaryLine } from "../../session-ledger/index.js";
 import { agentLog } from "../log.js";
-import { logAgentStreamError } from "../stream-errors.js";
-import { resolveWorkerStreamSimple, type StreamableModelRegistry, type WorkerStreamSimple } from "../worker-stream.js";
+import { joinOrEmpty, pluralize, runWorkerLoop, type WorkerRunBaseArgs, WorkerStreamError } from "../worker-loop.js";
 import {
 	coverageTierForObservation,
 	observationToDropperLine,
 	REFLECTION_COVERAGE_DROP_RANK,
+	type ReflectionCoverageTier,
 	reflectionCoverageMap,
 	summarizeCoverageByRelevance,
 	summarizeCoverageByRelevanceForIds,
@@ -41,31 +39,17 @@ export {
 	observationPoolMetrics,
 } from "./pool.js";
 
-export class DropperStreamError extends Error {
-	readonly stopReason: string;
+export class DropperStreamError extends WorkerStreamError {
 	constructor(stopReason: string, errorMessage?: string) {
-		super(`dropper stream ended with stopReason "${stopReason}"${errorMessage ? `: ${errorMessage}` : ""}`);
+		super("dropper", stopReason, errorMessage);
 		this.name = "DropperStreamError";
-		this.stopReason = stopReason;
 	}
 }
 
-interface RunDropperArgs {
-	model: Model<any>;
-	apiKey?: string;
-	headers?: Record<string, string>;
-	env?: Record<string, string>;
+interface RunDropperArgs extends WorkerRunBaseArgs {
 	reflections: Reflection[];
 	observations: Observation[];
 	targetTokens: number;
-	signal?: AbortSignal;
-	agentLoop?: typeof agentLoop;
-	maxTurns?: number;
-	/** Maximum output tokens for the loop (defaults to {@link AGENT_LOOP_MAX_TOKENS}). */
-	maxOutputTokens?: number;
-	thinkingLevel?: ModelThinkingLevel;
-	modelRegistry?: StreamableModelRegistry;
-	streamSimple?: WorkerStreamSimple;
 }
 
 const RELEVANCE_DROP_RANK: Record<Observation["relevance"], number> = {
@@ -81,10 +65,6 @@ const DropObservationsSchema = Type.Object({
 });
 
 type DropObservationsArgs = Static<typeof DropObservationsSchema>;
-
-function joinOrEmpty(items: string[]): string {
-	return items.length ? items.join("\n") : "(none yet)";
-}
 
 function relevanceCounts(observations: readonly Observation[]): Record<Observation["relevance"], number> {
 	return observations.reduce<Record<Observation["relevance"], number>>(
@@ -154,14 +134,149 @@ export function selectDropCandidates(
 		.map((candidate) => candidate.id);
 }
 
+type DropperRunStats = {
+	toolCallCount: number;
+	rawRequestedIdsCount: number;
+	missingIdsCount: number;
+	criticalCandidateIdsCount: number;
+	duplicateInRequestCount: number;
+	duplicateInRunCount: number;
+};
+
+type DropperBatchCounts = {
+	added: number;
+	missingIdsCount: number;
+	criticalCandidateIdsCount: number;
+	duplicateInRequestCount: number;
+	duplicateInRunCount: number;
+};
+
+function recordDropperBatch(options: {
+	ids: readonly string[];
+	allowed: ReadonlyMap<string, Observation>;
+	proposed: Set<string>;
+	proposedDropIds: string[];
+}): DropperBatchCounts {
+	const { ids, allowed, proposed, proposedDropIds } = options;
+	const seenInRequest = new Set<string>();
+	const counts: DropperBatchCounts = {
+		added: 0,
+		missingIdsCount: 0,
+		criticalCandidateIdsCount: 0,
+		duplicateInRequestCount: 0,
+		duplicateInRunCount: 0,
+	};
+	for (const id of ids) {
+		const observation = allowed.get(id);
+		if (!observation) {
+			counts.missingIdsCount++;
+			continue;
+		}
+		if (seenInRequest.has(id)) {
+			counts.duplicateInRequestCount++;
+			continue;
+		}
+		seenInRequest.add(id);
+		if (proposed.has(id)) {
+			counts.duplicateInRunCount++;
+			continue;
+		}
+		proposed.add(id);
+		proposedDropIds.push(id);
+		if (observation.relevance === "critical") counts.criticalCandidateIdsCount++;
+		counts.added++;
+	}
+	return counts;
+}
+
+function buildDropObservationsTool(options: {
+	allowed: ReadonlyMap<string, Observation>;
+	proposed: Set<string>;
+	proposedDropIds: string[];
+	maxDropsAllowed: number;
+	stats: DropperRunStats;
+}): AgentTool<typeof DropObservationsSchema> {
+	const { allowed, proposed, proposedDropIds, maxDropsAllowed, stats } = options;
+	return {
+		name: "drop_observations",
+		label: "Drop observations",
+		description: "Propose active observation ids that are safe to remove from compacted memory.",
+		parameters: DropObservationsSchema,
+		execute: async (_id, params: DropObservationsArgs) => {
+			stats.toolCallCount++;
+			stats.rawRequestedIdsCount += params.ids.length;
+			const batch = recordDropperBatch({ ids: params.ids, allowed, proposed, proposedDropIds });
+			stats.missingIdsCount += batch.missingIdsCount;
+			stats.criticalCandidateIdsCount += batch.criticalCandidateIdsCount;
+			stats.duplicateInRequestCount += batch.duplicateInRequestCount;
+			stats.duplicateInRunCount += batch.duplicateInRunCount;
+			agentLog("dropper.tool_call", {
+				toolCallCount: stats.toolCallCount,
+				rawRequestedIdsCount: params.ids.length,
+				acceptedIdsCount: batch.added,
+				missingIdsCount: batch.missingIdsCount,
+				criticalCandidateIdsCount: batch.criticalCandidateIdsCount,
+				duplicateInRequestCount: batch.duplicateInRequestCount,
+				duplicateInRunCount: batch.duplicateInRunCount,
+				totalCandidates: proposedDropIds.length,
+				maxDropsAllowed,
+			});
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Queued ${batch.added} drop ${pluralize(batch.added, "candidate")}. Candidates this run: ${proposedDropIds.length}. Maximum drops allowed: ${maxDropsAllowed}.`,
+					},
+				],
+				details: { added: batch.added, totalCandidates: proposedDropIds.length, maxDropsAllowed },
+			};
+		},
+	};
+}
+
+function buildDropperUserPrompt(options: {
+	reflections: readonly Reflection[];
+	observations: readonly Observation[];
+	coverageById: ReadonlyMap<string, ReflectionCoverageTier>;
+	observationTokens: number;
+	targetTokens: number;
+	fullness: number;
+	tokensOverTarget: number;
+	maxDropsAllowed: number;
+}): string {
+	const {
+		reflections,
+		observations,
+		coverageById,
+		observationTokens,
+		targetTokens,
+		fullness,
+		tokensOverTarget,
+		maxDropsAllowed,
+	} = options;
+	const fullnessPercent = Math.round(fullness * 100);
+	const reflectionLines = joinOrEmpty(reflections.map(reflectionToSummaryLine));
+	const observationLines = joinOrEmpty(
+		observations.map((observation) =>
+			observationToDropperLine(observation, coverageTierForObservation(observation, coverageById)),
+		),
+	);
+	return `CURRENT REFLECTIONS:\n${reflectionLines}\n\nCURRENT OBSERVATIONS:\n${observationLines}\n\nActive observation pool: ~${observationTokens.toLocaleString()} tokens; target: ~${targetTokens.toLocaleString()} tokens; fullness against target: ~${fullnessPercent.toLocaleString()}%; over target by ~${tokensOverTarget.toLocaleString()} tokens.\nMaximum drops allowed this run: ${maxDropsAllowed.toLocaleString()} ${pluralize(maxDropsAllowed, "observation")}. This maximum is sized to move the active pool toward the target if every proposed drop is clearly safe.\nThis maximum is a hard upper bound, not a target. Drop fewer or none if fewer observations are clearly safe.`;
+}
+
+function classifyDropperReason(droppedCount: number, toolCallCount: number, candidateCount: number): string {
+	if (droppedCount > 0) return "selected_nonempty";
+	if (toolCallCount === 0) return "no_tool_call";
+	return candidateCount === 0 ? "all_filtered" : "selected_empty";
+}
+
 export async function runDropper(args: RunDropperArgs): Promise<string[] | undefined> {
-	const { model, apiKey, headers, env, reflections, observations, targetTokens, signal } = args;
+	const { reflections, observations, targetTokens } = args;
 	if (observations.length === 0) return undefined;
 
 	const metrics = observationPoolMetrics(observations, targetTokens);
 	const { observationTokens, fullness, tokensOverTarget, maxDropsAllowed } = metrics;
 	const coverageById = reflectionCoverageMap(observations, reflections);
-	const coverageSummaryByRelevance = summarizeCoverageByRelevance(observations, coverageById);
 	agentLog("dropper.agent_start", {
 		activeObservationCount: observations.length,
 		reflectionCount: reflections.length,
@@ -171,7 +286,7 @@ export async function runDropper(args: RunDropperArgs): Promise<string[] | undef
 		fullness,
 		maxDropsAllowed,
 		relevanceCounts: relevanceCounts(observations),
-		coverageSummaryByRelevance,
+		coverageSummaryByRelevance: summarizeCoverageByRelevance(observations, coverageById),
 	});
 	if (maxDropsAllowed <= 0) {
 		agentLog("dropper.result", {
@@ -190,144 +305,40 @@ export async function runDropper(args: RunDropperArgs): Promise<string[] | undef
 	const proposedDropIds: string[] = [];
 	const proposed = new Set<string>();
 	const allowed = new Map(observations.map((observation) => [observation.id, observation]));
-	let toolCallCount = 0;
-	let rawRequestedIdsCount = 0;
-	let missingIdsCount = 0;
-	let criticalCandidateIdsCount = 0;
-	let duplicateInRequestCount = 0;
-	let duplicateInRunCount = 0;
-
-	const dropObservations: AgentTool<typeof DropObservationsSchema> = {
-		name: "drop_observations",
-		label: "Drop observations",
-		description: "Propose active observation ids that are safe to remove from compacted memory.",
-		parameters: DropObservationsSchema,
-		execute: async (_id, params: DropObservationsArgs) => {
-			toolCallCount++;
-			rawRequestedIdsCount += params.ids.length;
-			const seenInRequest = new Set<string>();
-			let added = 0;
-			let requestMissingIds = 0;
-			let requestCriticalCandidateIds = 0;
-			let requestDuplicateIds = 0;
-			let requestDuplicateInRunIds = 0;
-			for (const id of params.ids) {
-				const observation = allowed.get(id);
-				if (!observation) {
-					missingIdsCount++;
-					requestMissingIds++;
-					continue;
-				}
-				if (seenInRequest.has(id)) {
-					duplicateInRequestCount++;
-					requestDuplicateIds++;
-					continue;
-				}
-				seenInRequest.add(id);
-				if (proposed.has(id)) {
-					duplicateInRunCount++;
-					requestDuplicateInRunIds++;
-					continue;
-				}
-				proposed.add(id);
-				proposedDropIds.push(id);
-				if (observation.relevance === "critical") {
-					criticalCandidateIdsCount++;
-					requestCriticalCandidateIds++;
-				}
-				added++;
-			}
-			agentLog("dropper.tool_call", {
-				toolCallCount,
-				rawRequestedIdsCount: params.ids.length,
-				acceptedIdsCount: added,
-				missingIdsCount: requestMissingIds,
-				criticalCandidateIdsCount: requestCriticalCandidateIds,
-				duplicateInRequestCount: requestDuplicateIds,
-				duplicateInRunCount: requestDuplicateInRunIds,
-				totalCandidates: proposedDropIds.length,
-				maxDropsAllowed,
-			});
-			return {
-				content: [
-					{
-						type: "text",
-						text: `Queued ${added} drop candidate${added === 1 ? "" : "s"}. Candidates this run: ${proposedDropIds.length}. Maximum drops allowed: ${maxDropsAllowed}.`,
-					},
-				],
-				details: { added, totalCandidates: proposedDropIds.length, maxDropsAllowed },
-			};
-		},
+	const stats: DropperRunStats = {
+		toolCallCount: 0,
+		rawRequestedIdsCount: 0,
+		missingIdsCount: 0,
+		criticalCandidateIdsCount: 0,
+		duplicateInRequestCount: 0,
+		duplicateInRunCount: 0,
 	};
+	const tool = buildDropObservationsTool({ allowed, proposed, proposedDropIds, maxDropsAllowed, stats });
 
-	const fullnessPercent = Math.round(fullness * 100);
-	const userText = `CURRENT REFLECTIONS:\n${joinOrEmpty(reflections.map(reflectionToSummaryLine))}\n\nCURRENT OBSERVATIONS:\n${joinOrEmpty(observations.map((observation) => observationToDropperLine(observation, coverageTierForObservation(observation, coverageById))))}\n\nActive observation pool: ~${observationTokens.toLocaleString()} tokens; target: ~${targetTokens.toLocaleString()} tokens; fullness against target: ~${fullnessPercent.toLocaleString()}%; over target by ~${tokensOverTarget.toLocaleString()} tokens.\nMaximum drops allowed this run: ${maxDropsAllowed.toLocaleString()} observation${maxDropsAllowed === 1 ? "" : "s"}. This maximum is sized to move the active pool toward the target if every proposed drop is clearly safe.\nThis maximum is a hard upper bound, not a target. Drop fewer or none if fewer observations are clearly safe.`;
-	const prompts: Message[] = [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }];
-	const context: AgentContext = {
-		messages: [{ role: "system", content: DROPPER_SYSTEM, timestamp: Date.now() }],
-		tools: [dropObservations as AgentTool<any>],
-	};
-	const reasoning = (model as { reasoning?: unknown }).reasoning;
-	const thinkingLevel = args.thinkingLevel ?? "low";
-	const effectiveMaxTurns = args.maxTurns && args.maxTurns > 0 ? args.maxTurns : undefined;
-	let turnCount = 0;
-	const config: AgentLoopConfig = {
-		model,
-		apiKey,
-		headers,
-		env,
-		maxTokens: boundedMaxTokens(model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
-		convertToLlm: (msgs) => msgs as Message[],
-		toolExecution: "sequential",
-		...(reasoning && thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {}),
-		...(effectiveMaxTurns !== undefined
-			? {
-					finishTurn: (turn) => {
-						if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
-						return ++turnCount >= effectiveMaxTurns ? { action: "end" } : undefined;
-					},
-				}
-			: {}),
-	};
-
-	const loop = args.agentLoop ?? agentLoop;
-	const stream = loop(
-		prompts,
-		context,
-		config,
-		signal,
-		resolveWorkerStreamSimple(model, args.modelRegistry, args.streamSimple),
-	);
-	let streamError: { stopReason: string; errorMessage?: string } | undefined;
-	for await (const event of stream) {
-		// Tool execution collects candidate ids.
-		logAgentStreamError("dropper", event);
-		const message = (event as { message?: { role?: string; stopReason?: string; errorMessage?: string } }).message;
-		if (message?.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
-			streamError = { stopReason: message.stopReason, errorMessage: message.errorMessage };
-		}
-	}
-	await stream.result();
+	const { streamError } = await runWorkerLoop({
+		agentName: "dropper",
+		systemPrompt: DROPPER_SYSTEM,
+		userText: buildDropperUserPrompt({
+			reflections,
+			observations,
+			coverageById,
+			observationTokens,
+			targetTokens,
+			fullness,
+			tokensOverTarget,
+			maxDropsAllowed,
+		}),
+		tool: tool as AgentTool<any>,
+		args,
+	});
 	const droppedIds = selectDropCandidates(proposedDropIds, observations, maxDropsAllowed, reflections);
-	if (droppedIds.length === 0 && streamError)
+	if (droppedIds.length === 0 && streamError) {
 		throw new DropperStreamError(streamError.stopReason, streamError.errorMessage);
-	const reason =
-		droppedIds.length > 0
-			? "selected_nonempty"
-			: toolCallCount === 0
-				? "no_tool_call"
-				: proposedDropIds.length === 0
-					? "all_filtered"
-					: "selected_empty";
+	}
 	const selectedDropTokens = droppedIds.reduce((sum, id) => sum + (allowed.get(id)?.tokenCount ?? 0), 0);
 	agentLog("dropper.result", {
-		reason,
-		toolCallCount,
-		rawRequestedIdsCount,
-		missingIdsCount,
-		criticalCandidateIdsCount,
-		duplicateInRequestCount,
-		duplicateInRunCount,
+		reason: classifyDropperReason(droppedIds.length, stats.toolCallCount, proposedDropIds.length),
+		...stats,
 		acceptedCandidateCount: proposedDropIds.length,
 		selectedDropsCount: droppedIds.length,
 		selectedDropTokens,

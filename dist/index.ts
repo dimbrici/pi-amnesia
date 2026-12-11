@@ -1604,19 +1604,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 // src/agents/observer/agent.ts
-import { agentLoop } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
 
 // src/ids.ts
 import { createHash as createHash2 } from "node:crypto";
 function hashId2(content) {
   return createHash2("sha256").update(content).digest("hex").slice(0, 12);
-}
-
-// src/model-budget.ts
-var AGENT_LOOP_MAX_TOKENS = 32e3;
-function boundedMaxTokens(model, requested = AGENT_LOOP_MAX_TOKENS) {
-  return typeof model.maxTokens === "number" && model.maxTokens > 0 ? Math.min(model.maxTokens, requested) : requested;
 }
 
 // src/serialize.ts
@@ -1843,6 +1836,15 @@ function renderRecallSourceEntries(entries) {
   return entries.map(renderRecallSourceEntry).filter((block) => block !== null && block.trim().length > 0).join("\n\n");
 }
 
+// src/agents/worker-loop.ts
+import { agentLoop } from "@earendil-works/pi-agent-core";
+
+// src/model-budget.ts
+var AGENT_LOOP_MAX_TOKENS = 32e3;
+function boundedMaxTokens(model, requested = AGENT_LOOP_MAX_TOKENS) {
+  return typeof model.maxTokens === "number" && model.maxTokens > 0 ? Math.min(model.maxTokens, requested) : requested;
+}
+
 // src/agents/stream-errors.ts
 function logAgentStreamError(stage, event) {
   if (event.type !== "message_end") return;
@@ -1857,21 +1859,129 @@ function logAgentStreamError(stage, event) {
 
 // src/agents/worker-stream.ts
 import { streamSimple as compatStreamSimple } from "@earendil-works/pi-ai/compat";
+function resolveRegisteredProviderStream(model, modelRegistry) {
+  if (!modelRegistry?.getRegisteredProviderConfig) return void 0;
+  try {
+    const config = modelRegistry.getRegisteredProviderConfig(model.provider);
+    if (config && config.api === model.api && typeof config.streamSimple === "function") {
+      return config.streamSimple;
+    }
+  } catch {
+  }
+  return void 0;
+}
 function resolveWorkerStreamSimple(model, modelRegistry, override) {
   if (override) return override;
   const registryStream = modelRegistry?.streamSimple;
   if (typeof registryStream === "function") {
     return (nextModel, context, options) => registryStream.call(modelRegistry, nextModel, context, options);
   }
-  try {
-    const config = modelRegistry?.getRegisteredProviderConfig?.(model.provider);
-    const composed = config?.streamSimple;
-    if (config?.api === model.api && typeof composed === "function") {
-      return composed;
-    }
-  } catch {
+  return resolveRegisteredProviderStream(model, modelRegistry) ?? compatStreamSimple;
+}
+
+// src/agents/worker-loop.ts
+var WorkerStreamError = class extends Error {
+  stopReason;
+  constructor(agentName, stopReason, errorMessage) {
+    super(`${agentName} stream ended with stopReason "${stopReason}"${errorMessage ? `: ${errorMessage}` : ""}`);
+    this.name = "WorkerStreamError";
+    this.stopReason = stopReason;
   }
-  return compatStreamSimple;
+};
+function joinOrEmpty(items) {
+  return items.length ? items.join("\n") : "(none yet)";
+}
+function pluralize(count, singular) {
+  return count === 1 ? singular : `${singular}s`;
+}
+function indexFirstAppearance(allowedIds) {
+  const allowedOrder = /* @__PURE__ */ new Map();
+  for (let i = 0; i < allowedIds.length; i++) {
+    if (!allowedOrder.has(allowedIds[i])) allowedOrder.set(allowedIds[i], i);
+  }
+  return allowedOrder;
+}
+function normalizeAllowedIds(ids, allowedIds) {
+  if (!ids || ids.length === 0) return void 0;
+  const allowedOrder = indexFirstAppearance(allowedIds);
+  const seen = /* @__PURE__ */ new Set();
+  const ordered = [];
+  for (const id of ids) {
+    const order = allowedOrder.get(id);
+    if (order === void 0) return void 0;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    ordered.push({ id, order });
+  }
+  ordered.sort((a, b) => a.order - b.order);
+  return ordered.map((item) => item.id);
+}
+function positiveMaxTurns(maxTurns) {
+  return maxTurns && maxTurns > 0 ? maxTurns : void 0;
+}
+function hasToolCallBlock(message) {
+  const content = message.content;
+  return Array.isArray(content) && content.some((block) => block?.type === "toolCall");
+}
+function createFinishTurnHandler(effectiveMaxTurns, onTruncated) {
+  let turnCount = 0;
+  return (turn) => {
+    if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
+    turnCount++;
+    if (turnCount < effectiveMaxTurns) return void 0;
+    if (hasToolCallBlock(turn.message)) onTruncated();
+    return { action: "end" };
+  };
+}
+function buildWorkerLoopConfig(args, onTruncated) {
+  const reasoning = args.model.reasoning;
+  const thinkingLevel = args.thinkingLevel ?? "low";
+  const effectiveMaxTurns = positiveMaxTurns(args.maxTurns);
+  return {
+    model: args.model,
+    apiKey: args.apiKey,
+    headers: args.headers,
+    env: args.env,
+    maxTokens: boundedMaxTokens(args.model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
+    convertToLlm: (msgs) => msgs,
+    toolExecution: "sequential",
+    ...reasoning && thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {},
+    ...effectiveMaxTurns !== void 0 ? { finishTurn: createFinishTurnHandler(effectiveMaxTurns, onTruncated) } : {}
+  };
+}
+function extractStreamFailure(event) {
+  const message = event.message;
+  if (message?.role !== "assistant") return void 0;
+  if (message.stopReason !== "error" && message.stopReason !== "aborted") return void 0;
+  return { stopReason: message.stopReason, errorMessage: message.errorMessage };
+}
+async function runWorkerLoop(options) {
+  const { agentName, systemPrompt, userText, tool, args } = options;
+  const prompts = [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }];
+  const context = {
+    messages: [{ role: "system", content: systemPrompt, timestamp: Date.now() }],
+    tools: [tool]
+  };
+  let truncatedByTurnLimit = false;
+  const config = buildWorkerLoopConfig(args, () => {
+    truncatedByTurnLimit = true;
+  });
+  const loop = args.agentLoop ?? agentLoop;
+  const stream = loop(
+    prompts,
+    context,
+    config,
+    args.signal,
+    resolveWorkerStreamSimple(args.model, args.modelRegistry, args.streamSimple)
+  );
+  let streamError;
+  for await (const event of stream) {
+    logAgentStreamError(agentName, event);
+    const failure = extractStreamFailure(event);
+    if (failure) streamError = failure;
+  }
+  await stream.result();
+  return { streamError, truncatedByTurnLimit };
 }
 
 // src/agents/observer/prompts.ts
@@ -2023,8 +2133,7 @@ var RecordObservationsSchema = Type.Object({
     { description: "Batch of new observations. May be empty only if the tool is not called at all." }
   )
 });
-var ObserverStreamError = class extends Error {
-  stopReason;
+var ObserverStreamError = class extends WorkerStreamError {
   /**
    * Set when the run recorded some observations before it failed or ran out of
    * turns. `coversUpToId` is the last source entry (in chunk order) that a
@@ -2034,174 +2143,135 @@ var ObserverStreamError = class extends Error {
    */
   partial;
   constructor(stopReason, errorMessage, partial) {
-    super(`observer stream ended with stopReason "${stopReason}"${errorMessage ? `: ${errorMessage}` : ""}`);
+    super("observer", stopReason, errorMessage);
     this.name = "ObserverStreamError";
-    this.stopReason = stopReason;
     this.partial = partial;
   }
 };
-function joinOrEmpty(items) {
-  return items.length ? items.join("\n") : "(none yet)";
+var normalizeSourceEntryIds = normalizeAllowedIds;
+function formatObserverAck(counts) {
+  const { added, duplicates, rejected, total } = counts;
+  const duplicatesPart = duplicates > 0 ? `(${duplicates} ${pluralize(duplicates, "duplicate")} skipped).` : ".";
+  const rejectedPart = rejected > 0 ? ` ${rejected} ${pluralize(rejected, "observation")} rejected for missing or invalid sourceEntryIds.` : "";
+  return `Recorded ${added} new ${pluralize(added, "observation")} ` + duplicatesPart + rejectedPart + ` Total so far this run: ${total}. Continue if the chunk still has uncovered content; otherwise stop calling the tool and emit a short plain-text confirmation.`;
 }
-function normalizeSourceEntryIds(sourceEntryIds, allowedSourceEntryIds) {
-  if (!sourceEntryIds || sourceEntryIds.length === 0) return void 0;
-  const allowedOrder = /* @__PURE__ */ new Map();
-  for (let i = 0; i < allowedSourceEntryIds.length; i++) allowedOrder.set(allowedSourceEntryIds[i], i);
-  const seen = /* @__PURE__ */ new Set();
-  for (const id of sourceEntryIds) {
-    if (!allowedOrder.has(id)) return void 0;
-    seen.add(id);
+function recordObserverBatch(params, allowedSourceEntryIds, accumulated) {
+  let added = 0;
+  let duplicates = 0;
+  let rejected = 0;
+  for (const obs of params.observations) {
+    const sourceEntryIds = normalizeSourceEntryIds(obs.sourceEntryIds, allowedSourceEntryIds);
+    if (!sourceEntryIds) {
+      rejected++;
+      continue;
+    }
+    const content = truncateRecordContent(obs.content);
+    const id = hashId2(content);
+    if (accumulated.has(id)) {
+      duplicates++;
+      continue;
+    }
+    accumulated.set(id, {
+      id,
+      content,
+      timestamp: obs.timestamp,
+      relevance: obs.relevance,
+      sourceEntryIds,
+      tokenCount: observationLineTokenCount({ id, timestamp: obs.timestamp, relevance: obs.relevance, content })
+    });
+    added++;
   }
-  if (seen.size === 0) return void 0;
-  return Array.from(seen).sort((a, b) => (allowedOrder.get(a) ?? 0) - (allowedOrder.get(b) ?? 0));
+  return { added, duplicates, rejected };
 }
-async function runObserver(args) {
-  const { model, apiKey, headers, env, priorReflections, priorObservations, chunk, allowedSourceEntryIds, signal } = args;
-  const conversation = chunk.trim();
-  if (!conversation) return void 0;
-  const accumulated = /* @__PURE__ */ new Map();
-  const recordObservations = {
+function buildRecordObservationsTool(allowedSourceEntryIds, accumulated) {
+  return {
     name: "record_observations",
     label: "Record observations",
     description: "Record a batch of new observations distilled from the conversation chunk. Call this multiple times as you work through the chunk. Stop calling when coverage is complete, then emit a short plain-text confirmation to end the run.",
     parameters: RecordObservationsSchema,
     execute: async (_id, params) => {
-      let added = 0;
-      let duplicates = 0;
-      let rejected = 0;
-      for (const obs of params.observations) {
-        const sourceEntryIds = normalizeSourceEntryIds(obs.sourceEntryIds, allowedSourceEntryIds);
-        if (!sourceEntryIds) {
-          rejected++;
-          continue;
-        }
-        const content = truncateRecordContent(obs.content);
-        const id = hashId2(content);
-        if (accumulated.has(id)) {
-          duplicates++;
-          continue;
-        }
-        accumulated.set(id, {
-          id,
-          content,
-          timestamp: obs.timestamp,
-          relevance: obs.relevance,
-          sourceEntryIds,
-          tokenCount: observationLineTokenCount({
-            id,
-            timestamp: obs.timestamp,
-            relevance: obs.relevance,
-            content
-          })
-        });
-        added++;
-      }
-      const rejectedPart = rejected > 0 ? ` ${rejected} observation${rejected === 1 ? "" : "s"} rejected for missing or invalid sourceEntryIds.` : "";
-      const ack = `Recorded ${added} new observation${added === 1 ? "" : "s"} ` + (duplicates > 0 ? `(${duplicates} duplicate${duplicates === 1 ? "" : "s"} skipped).` : ".") + rejectedPart + ` Total so far this run: ${accumulated.size}. Continue if the chunk still has uncovered content; otherwise stop calling the tool and emit a short plain-text confirmation.`;
+      const counts = recordObserverBatch(params, allowedSourceEntryIds, accumulated);
+      const total = accumulated.size;
       return {
-        content: [{ type: "text", text: ack }],
-        details: { added, duplicates, rejected, total: accumulated.size }
+        content: [{ type: "text", text: formatObserverAck({ ...counts, total }) }],
+        details: { ...counts, total }
       };
     }
   };
-  const now = nowTimestamp();
-  const userText = `CURRENT REFLECTIONS:
-${joinOrEmpty(priorReflections)}
+}
+function buildObserverUserPrompt(options) {
+  return `CURRENT REFLECTIONS:
+${joinOrEmpty(options.priorReflections)}
 
 CURRENT OBSERVATIONS:
-${joinOrEmpty(priorObservations)}
+${joinOrEmpty(options.priorObservations)}
 
-Current local time: ${now}
+Current local time: ${options.now}
 
 Compress the following new conversation chunk into observations by calling record_observations one or more times. Do not restate facts already present in current reflections or current observations. Prefer inline conversation timestamps when assigning times; fall back to the current local time above only if no message timestamp applies. Stop calling the tool and reply with a short plain-text confirmation once the chunk is fully covered.
 
 NEW CONVERSATION CHUNK:
-${conversation}`;
-  const prompts = [
-    {
-      role: "user",
-      content: [{ type: "text", text: userText }],
-      timestamp: Date.now()
-    }
-  ];
-  const context = {
-    messages: [{ role: "system", content: OBSERVER_SYSTEM, timestamp: Date.now() }],
-    tools: [recordObservations]
-  };
-  const reasoning = model.reasoning;
-  const thinkingLevel = args.thinkingLevel ?? "low";
-  const effectiveMaxTurns = args.maxTurns && args.maxTurns > 0 ? args.maxTurns : void 0;
-  let turnCount = 0;
-  let truncatedByTurnLimit = false;
-  const config = {
-    model,
-    apiKey,
-    headers,
-    env,
-    maxTokens: boundedMaxTokens(model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
-    convertToLlm: (msgs) => msgs,
-    toolExecution: "sequential",
-    ...reasoning && thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {},
-    ...effectiveMaxTurns !== void 0 ? {
-      finishTurn: (turn) => {
-        if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
-        turnCount++;
-        if (turnCount < effectiveMaxTurns) return void 0;
-        const content = turn.message.content;
-        if (Array.isArray(content) && content.some((block) => block?.type === "toolCall")) {
-          truncatedByTurnLimit = true;
-        }
-        return { action: "end" };
+${options.conversation}`;
+}
+function findPartialCoverageId(observations, allowedSourceEntryIds) {
+  const order = new Map(allowedSourceEntryIds.map((id, index) => [id, index]));
+  let coversUpToId;
+  let coversIndex = -1;
+  for (const observation of observations) {
+    for (const id of observation.sourceEntryIds) {
+      const index = order.get(id);
+      if (index !== void 0 && index > coversIndex) {
+        coversIndex = index;
+        coversUpToId = id;
       }
-    } : {}
-  };
-  const loop = args.agentLoop ?? agentLoop;
-  const stream = loop(
-    prompts,
-    context,
-    config,
-    signal,
-    resolveWorkerStreamSimple(model, args.modelRegistry, args.streamSimple)
-  );
-  let streamError;
-  for await (const event of stream) {
-    logAgentStreamError("observer", event);
-    const message = event.message;
-    if (message?.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
-      streamError = { stopReason: message.stopReason, errorMessage: message.errorMessage };
     }
   }
-  await stream.result();
+  return coversUpToId;
+}
+function buildIncompleteObserverError(options) {
+  const { observations, allowedSourceEntryIds, streamError, truncatedByTurnLimit } = options;
+  const coversUpToId = findPartialCoverageId(observations, allowedSourceEntryIds);
+  const partial = coversUpToId ? { observations, coversUpToId } : void 0;
+  const fallbackMessage = truncatedByTurnLimit ? "observer hit the turn limit before covering the chunk" : void 0;
+  return new ObserverStreamError(
+    streamError?.stopReason ?? "max_turns",
+    streamError?.errorMessage ?? fallbackMessage,
+    partial
+  );
+}
+async function runObserver(args) {
+  const conversation = args.chunk.trim();
+  if (!conversation) return void 0;
+  const accumulated = /* @__PURE__ */ new Map();
+  const { streamError, truncatedByTurnLimit } = await runWorkerLoop({
+    agentName: "observer",
+    systemPrompt: OBSERVER_SYSTEM,
+    userText: buildObserverUserPrompt({
+      priorReflections: args.priorReflections,
+      priorObservations: args.priorObservations,
+      conversation,
+      now: nowTimestamp()
+    }),
+    tool: buildRecordObservationsTool(args.allowedSourceEntryIds, accumulated),
+    args
+  });
   if (accumulated.size === 0) {
     if (streamError) throw new ObserverStreamError(streamError.stopReason, streamError.errorMessage);
     return void 0;
   }
   const observations = Array.from(accumulated.values());
   if (streamError || truncatedByTurnLimit) {
-    const order = new Map(allowedSourceEntryIds.map((id, index) => [id, index]));
-    let coversUpToId;
-    let coversIndex = -1;
-    for (const observation of observations) {
-      for (const id of observation.sourceEntryIds) {
-        const index = order.get(id);
-        if (index !== void 0 && index > coversIndex) {
-          coversIndex = index;
-          coversUpToId = id;
-        }
-      }
-    }
-    const partial = coversUpToId ? { observations, coversUpToId } : void 0;
-    throw new ObserverStreamError(
-      streamError?.stopReason ?? "max_turns",
-      streamError?.errorMessage ?? (truncatedByTurnLimit ? "observer hit the turn limit before covering the chunk" : void 0),
-      partial
-    );
+    throw buildIncompleteObserverError({
+      observations,
+      allowedSourceEntryIds: args.allowedSourceEntryIds,
+      streamError,
+      truncatedByTurnLimit
+    });
   }
   return observations;
 }
 
 // src/agents/dropper/agent.ts
-import { agentLoop as agentLoop2 } from "@earendil-works/pi-agent-core";
 import { Type as Type2 } from "typebox";
 
 // src/agents/dropper/coverage.ts
@@ -2225,10 +2295,12 @@ function reflectionCoverageTierForCount(count) {
 }
 function reflectionCoverageMap(observations, reflections) {
   const counts = reflectionSupportCounts(reflections);
-  return new Map(observations.map((observation) => [
-    observation.id,
-    reflectionCoverageTierForCount(counts.get(observation.id) ?? 0)
-  ]));
+  return new Map(
+    observations.map((observation) => [
+      observation.id,
+      reflectionCoverageTierForCount(counts.get(observation.id) ?? 0)
+    ])
+  );
 }
 function emptyCoverageBucket() {
   return {
@@ -2343,12 +2415,10 @@ What you cannot do:
 Do not force drops you do not believe in. If no observations are safe to drop, do not call the tool and reply briefly. Hitting the budget or maximum count is less important than preserving load-bearing memory.`;
 
 // src/agents/dropper/agent.ts
-var DropperStreamError = class extends Error {
-  stopReason;
+var DropperStreamError = class extends WorkerStreamError {
   constructor(stopReason, errorMessage) {
-    super(`dropper stream ended with stopReason "${stopReason}"${errorMessage ? `: ${errorMessage}` : ""}`);
+    super("dropper", stopReason, errorMessage);
     this.name = "DropperStreamError";
-    this.stopReason = stopReason;
   }
 };
 var RELEVANCE_DROP_RANK = {
@@ -2361,9 +2431,6 @@ var DropObservationsSchema = Type2.Object({
   ids: Type2.Array(Type2.String({ minLength: 1 }), { minItems: 1 }),
   reason: Type2.Optional(Type2.String())
 });
-function joinOrEmpty2(items) {
-  return items.length ? items.join("\n") : "(none yet)";
-}
 function relevanceCounts(observations) {
   return observations.reduce(
     (counts, observation) => {
@@ -2395,13 +2462,115 @@ function selectDropCandidates(ids, observations, maxDrops, reflections = []) {
     return coverageDelta || relevanceDelta || ageDelta || a.index - b.index;
   }).slice(0, maxDrops).map((candidate) => candidate.id);
 }
+function recordDropperBatch(options) {
+  const { ids, allowed, proposed, proposedDropIds } = options;
+  const seenInRequest = /* @__PURE__ */ new Set();
+  const counts = {
+    added: 0,
+    missingIdsCount: 0,
+    criticalCandidateIdsCount: 0,
+    duplicateInRequestCount: 0,
+    duplicateInRunCount: 0
+  };
+  for (const id of ids) {
+    const observation = allowed.get(id);
+    if (!observation) {
+      counts.missingIdsCount++;
+      continue;
+    }
+    if (seenInRequest.has(id)) {
+      counts.duplicateInRequestCount++;
+      continue;
+    }
+    seenInRequest.add(id);
+    if (proposed.has(id)) {
+      counts.duplicateInRunCount++;
+      continue;
+    }
+    proposed.add(id);
+    proposedDropIds.push(id);
+    if (observation.relevance === "critical") counts.criticalCandidateIdsCount++;
+    counts.added++;
+  }
+  return counts;
+}
+function buildDropObservationsTool(options) {
+  const { allowed, proposed, proposedDropIds, maxDropsAllowed, stats } = options;
+  return {
+    name: "drop_observations",
+    label: "Drop observations",
+    description: "Propose active observation ids that are safe to remove from compacted memory.",
+    parameters: DropObservationsSchema,
+    execute: async (_id, params) => {
+      stats.toolCallCount++;
+      stats.rawRequestedIdsCount += params.ids.length;
+      const batch = recordDropperBatch({ ids: params.ids, allowed, proposed, proposedDropIds });
+      stats.missingIdsCount += batch.missingIdsCount;
+      stats.criticalCandidateIdsCount += batch.criticalCandidateIdsCount;
+      stats.duplicateInRequestCount += batch.duplicateInRequestCount;
+      stats.duplicateInRunCount += batch.duplicateInRunCount;
+      agentLog("dropper.tool_call", {
+        toolCallCount: stats.toolCallCount,
+        rawRequestedIdsCount: params.ids.length,
+        acceptedIdsCount: batch.added,
+        missingIdsCount: batch.missingIdsCount,
+        criticalCandidateIdsCount: batch.criticalCandidateIdsCount,
+        duplicateInRequestCount: batch.duplicateInRequestCount,
+        duplicateInRunCount: batch.duplicateInRunCount,
+        totalCandidates: proposedDropIds.length,
+        maxDropsAllowed
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Queued ${batch.added} drop ${pluralize(batch.added, "candidate")}. Candidates this run: ${proposedDropIds.length}. Maximum drops allowed: ${maxDropsAllowed}.`
+          }
+        ],
+        details: { added: batch.added, totalCandidates: proposedDropIds.length, maxDropsAllowed }
+      };
+    }
+  };
+}
+function buildDropperUserPrompt(options) {
+  const {
+    reflections,
+    observations,
+    coverageById,
+    observationTokens,
+    targetTokens,
+    fullness,
+    tokensOverTarget,
+    maxDropsAllowed
+  } = options;
+  const fullnessPercent = Math.round(fullness * 100);
+  const reflectionLines = joinOrEmpty(reflections.map(reflectionToSummaryLine));
+  const observationLines = joinOrEmpty(
+    observations.map(
+      (observation) => observationToDropperLine(observation, coverageTierForObservation(observation, coverageById))
+    )
+  );
+  return `CURRENT REFLECTIONS:
+${reflectionLines}
+
+CURRENT OBSERVATIONS:
+${observationLines}
+
+Active observation pool: ~${observationTokens.toLocaleString()} tokens; target: ~${targetTokens.toLocaleString()} tokens; fullness against target: ~${fullnessPercent.toLocaleString()}%; over target by ~${tokensOverTarget.toLocaleString()} tokens.
+Maximum drops allowed this run: ${maxDropsAllowed.toLocaleString()} ${pluralize(maxDropsAllowed, "observation")}. This maximum is sized to move the active pool toward the target if every proposed drop is clearly safe.
+This maximum is a hard upper bound, not a target. Drop fewer or none if fewer observations are clearly safe.`;
+}
+function classifyDropperReason(droppedCount, toolCallCount, candidateCount) {
+  if (droppedCount > 0) return "selected_nonempty";
+  if (toolCallCount === 0) return "no_tool_call";
+  return candidateCount === 0 ? "all_filtered" : "selected_empty";
+}
 async function runDropper(args) {
-  const { model, apiKey, headers, env, reflections, observations, targetTokens, signal } = args;
+  const { reflections, observations, targetTokens } = args;
   if (observations.length === 0) return void 0;
   const metrics = observationPoolMetrics(observations, targetTokens);
   const { observationTokens, fullness, tokensOverTarget, maxDropsAllowed } = metrics;
   const coverageById = reflectionCoverageMap(observations, reflections);
-  const coverageSummaryByRelevance = summarizeCoverageByRelevance(observations, coverageById);
   agentLog("dropper.agent_start", {
     activeObservationCount: observations.length,
     reflectionCount: reflections.length,
@@ -2411,7 +2580,7 @@ async function runDropper(args) {
     fullness,
     maxDropsAllowed,
     relevanceCounts: relevanceCounts(observations),
-    coverageSummaryByRelevance
+    coverageSummaryByRelevance: summarizeCoverageByRelevance(observations, coverageById)
   });
   if (maxDropsAllowed <= 0) {
     agentLog("dropper.result", {
@@ -2429,139 +2598,39 @@ async function runDropper(args) {
   const proposedDropIds = [];
   const proposed = /* @__PURE__ */ new Set();
   const allowed = new Map(observations.map((observation) => [observation.id, observation]));
-  let toolCallCount = 0;
-  let rawRequestedIdsCount = 0;
-  let missingIdsCount = 0;
-  let criticalCandidateIdsCount = 0;
-  let duplicateInRequestCount = 0;
-  let duplicateInRunCount = 0;
-  const dropObservations = {
-    name: "drop_observations",
-    label: "Drop observations",
-    description: "Propose active observation ids that are safe to remove from compacted memory.",
-    parameters: DropObservationsSchema,
-    execute: async (_id, params) => {
-      toolCallCount++;
-      rawRequestedIdsCount += params.ids.length;
-      const seenInRequest = /* @__PURE__ */ new Set();
-      let added = 0;
-      let requestMissingIds = 0;
-      let requestCriticalCandidateIds = 0;
-      let requestDuplicateIds = 0;
-      let requestDuplicateInRunIds = 0;
-      for (const id of params.ids) {
-        const observation = allowed.get(id);
-        if (!observation) {
-          missingIdsCount++;
-          requestMissingIds++;
-          continue;
-        }
-        if (seenInRequest.has(id)) {
-          duplicateInRequestCount++;
-          requestDuplicateIds++;
-          continue;
-        }
-        seenInRequest.add(id);
-        if (proposed.has(id)) {
-          duplicateInRunCount++;
-          requestDuplicateInRunIds++;
-          continue;
-        }
-        proposed.add(id);
-        proposedDropIds.push(id);
-        if (observation.relevance === "critical") {
-          criticalCandidateIdsCount++;
-          requestCriticalCandidateIds++;
-        }
-        added++;
-      }
-      agentLog("dropper.tool_call", {
-        toolCallCount,
-        rawRequestedIdsCount: params.ids.length,
-        acceptedIdsCount: added,
-        missingIdsCount: requestMissingIds,
-        criticalCandidateIdsCount: requestCriticalCandidateIds,
-        duplicateInRequestCount: requestDuplicateIds,
-        duplicateInRunCount: requestDuplicateInRunIds,
-        totalCandidates: proposedDropIds.length,
-        maxDropsAllowed
-      });
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Queued ${added} drop candidate${added === 1 ? "" : "s"}. Candidates this run: ${proposedDropIds.length}. Maximum drops allowed: ${maxDropsAllowed}.`
-          }
-        ],
-        details: { added, totalCandidates: proposedDropIds.length, maxDropsAllowed }
-      };
-    }
+  const stats = {
+    toolCallCount: 0,
+    rawRequestedIdsCount: 0,
+    missingIdsCount: 0,
+    criticalCandidateIdsCount: 0,
+    duplicateInRequestCount: 0,
+    duplicateInRunCount: 0
   };
-  const fullnessPercent = Math.round(fullness * 100);
-  const userText = `CURRENT REFLECTIONS:
-${joinOrEmpty2(reflections.map(reflectionToSummaryLine))}
-
-CURRENT OBSERVATIONS:
-${joinOrEmpty2(observations.map((observation) => observationToDropperLine(observation, coverageTierForObservation(observation, coverageById))))}
-
-Active observation pool: ~${observationTokens.toLocaleString()} tokens; target: ~${targetTokens.toLocaleString()} tokens; fullness against target: ~${fullnessPercent.toLocaleString()}%; over target by ~${tokensOverTarget.toLocaleString()} tokens.
-Maximum drops allowed this run: ${maxDropsAllowed.toLocaleString()} observation${maxDropsAllowed === 1 ? "" : "s"}. This maximum is sized to move the active pool toward the target if every proposed drop is clearly safe.
-This maximum is a hard upper bound, not a target. Drop fewer or none if fewer observations are clearly safe.`;
-  const prompts = [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }];
-  const context = {
-    messages: [{ role: "system", content: DROPPER_SYSTEM, timestamp: Date.now() }],
-    tools: [dropObservations]
-  };
-  const reasoning = model.reasoning;
-  const thinkingLevel = args.thinkingLevel ?? "low";
-  const effectiveMaxTurns = args.maxTurns && args.maxTurns > 0 ? args.maxTurns : void 0;
-  let turnCount = 0;
-  const config = {
-    model,
-    apiKey,
-    headers,
-    env,
-    maxTokens: boundedMaxTokens(model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
-    convertToLlm: (msgs) => msgs,
-    toolExecution: "sequential",
-    ...reasoning && thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {},
-    ...effectiveMaxTurns !== void 0 ? {
-      finishTurn: (turn) => {
-        if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
-        return ++turnCount >= effectiveMaxTurns ? { action: "end" } : void 0;
-      }
-    } : {}
-  };
-  const loop = args.agentLoop ?? agentLoop2;
-  const stream = loop(
-    prompts,
-    context,
-    config,
-    signal,
-    resolveWorkerStreamSimple(model, args.modelRegistry, args.streamSimple)
-  );
-  let streamError;
-  for await (const event of stream) {
-    logAgentStreamError("dropper", event);
-    const message = event.message;
-    if (message?.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
-      streamError = { stopReason: message.stopReason, errorMessage: message.errorMessage };
-    }
-  }
-  await stream.result();
+  const tool = buildDropObservationsTool({ allowed, proposed, proposedDropIds, maxDropsAllowed, stats });
+  const { streamError } = await runWorkerLoop({
+    agentName: "dropper",
+    systemPrompt: DROPPER_SYSTEM,
+    userText: buildDropperUserPrompt({
+      reflections,
+      observations,
+      coverageById,
+      observationTokens,
+      targetTokens,
+      fullness,
+      tokensOverTarget,
+      maxDropsAllowed
+    }),
+    tool,
+    args
+  });
   const droppedIds = selectDropCandidates(proposedDropIds, observations, maxDropsAllowed, reflections);
-  if (droppedIds.length === 0 && streamError)
+  if (droppedIds.length === 0 && streamError) {
     throw new DropperStreamError(streamError.stopReason, streamError.errorMessage);
-  const reason = droppedIds.length > 0 ? "selected_nonempty" : toolCallCount === 0 ? "no_tool_call" : proposedDropIds.length === 0 ? "all_filtered" : "selected_empty";
+  }
   const selectedDropTokens = droppedIds.reduce((sum, id) => sum + (allowed.get(id)?.tokenCount ?? 0), 0);
   agentLog("dropper.result", {
-    reason,
-    toolCallCount,
-    rawRequestedIdsCount,
-    missingIdsCount,
-    criticalCandidateIdsCount,
-    duplicateInRequestCount,
-    duplicateInRunCount,
+    reason: classifyDropperReason(droppedIds.length, stats.toolCallCount, proposedDropIds.length),
+    ...stats,
     acceptedCandidateCount: proposedDropIds.length,
     selectedDropsCount: droppedIds.length,
     selectedDropTokens,
@@ -2572,7 +2641,6 @@ This maximum is a hard upper bound, not a target. Drop fewer or none if fewer ob
 }
 
 // src/agents/reflector/agent.ts
-import { agentLoop as agentLoop3 } from "@earendil-works/pi-agent-core";
 import { Type as Type3 } from "typebox";
 
 // src/agents/reflector/prompts.ts
@@ -2659,12 +2727,10 @@ Examples:
 - ZERO REFLECTIONS: The only new observations are routine command outputs, transient debugging attempts, or partial work with no durable conclusion yet.`;
 
 // src/agents/reflector/agent.ts
-var ReflectorStreamError = class extends Error {
-  stopReason;
+var ReflectorStreamError = class extends WorkerStreamError {
   constructor(stopReason, errorMessage) {
-    super(`reflector stream ended with stopReason "${stopReason}"${errorMessage ? `: ${errorMessage}` : ""}`);
+    super("reflector", stopReason, errorMessage);
     this.name = "ReflectorStreamError";
-    this.stopReason = stopReason;
   }
 };
 var RecordReflectionsSchema = Type3.Object({
@@ -2676,9 +2742,6 @@ var RecordReflectionsSchema = Type3.Object({
     { minItems: 1 }
   )
 });
-function joinOrEmpty3(items) {
-  return items.length ? items.join("\n") : "(none yet)";
-}
 function observationToReflectorLine(observation, coverage) {
   return `[${observation.id}] ${observation.timestamp} [${observation.relevance}] [coverage: ${coverage}] ${observation.content}`;
 }
@@ -2706,27 +2769,89 @@ function summarizeSupportIdCounts(reflections) {
     histogram
   };
 }
-function normalizeSupportingObservationIds(supportingObservationIds, allowedObservationIds) {
-  if (!supportingObservationIds || supportingObservationIds.length === 0) return void 0;
-  const allowedOrder = /* @__PURE__ */ new Map();
-  for (let i = 0; i < allowedObservationIds.length; i++) {
-    if (!allowedOrder.has(allowedObservationIds[i])) allowedOrder.set(allowedObservationIds[i], i);
-  }
-  const seen = /* @__PURE__ */ new Set();
-  for (const id of supportingObservationIds) {
-    if (!allowedOrder.has(id)) return void 0;
-    seen.add(id);
-  }
-  if (seen.size === 0) return void 0;
-  return Array.from(seen).sort((a, b) => (allowedOrder.get(a) ?? 0) - (allowedOrder.get(b) ?? 0));
-}
+var normalizeSupportingObservationIds = normalizeAllowedIds;
 function normalizeReflectionContent(content) {
   const normalized = truncateRecordContent(content.trim());
   if (!normalized || /\r|\n/.test(normalized)) return void 0;
   return normalized;
 }
+function recordReflectionBatch(options) {
+  const { proposals, allowedObservationIds, existingReflectionIds, accumulated } = options;
+  let added = 0;
+  let duplicates = 0;
+  let rejected = 0;
+  for (const proposal of proposals) {
+    const content = normalizeReflectionContent(proposal.content);
+    const supportingObservationIds = normalizeSupportingObservationIds(
+      proposal.supportingObservationIds,
+      allowedObservationIds
+    );
+    if (!content || !supportingObservationIds) {
+      rejected++;
+      continue;
+    }
+    const id = hashId2(content);
+    if (existingReflectionIds.has(id) || accumulated.has(id)) {
+      duplicates++;
+      continue;
+    }
+    accumulated.set(id, { id, content, supportingObservationIds, tokenCount: estimateStringTokens(content) });
+    added++;
+  }
+  return { added, duplicates, rejected };
+}
+function buildRecordReflectionsTool(options) {
+  const { allowedObservationIds, existingReflectionIds, accumulated, stats } = options;
+  return {
+    name: "record_reflections",
+    label: "Record reflections",
+    description: "Record new durable reflections with supporting observation ids.",
+    parameters: RecordReflectionsSchema,
+    execute: async (_id, params) => {
+      stats.toolCallCount++;
+      stats.rawProposedReflectionCount += params.reflections.length;
+      const { added, duplicates, rejected } = recordReflectionBatch({
+        proposals: params.reflections,
+        allowedObservationIds,
+        existingReflectionIds,
+        accumulated
+      });
+      stats.acceptedReflectionCount += added;
+      stats.duplicateReflectionCount += duplicates;
+      stats.rejectedReflectionCount += rejected;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Recorded ${added} ${pluralize(added, "reflection")}; ${duplicates} ${pluralize(duplicates, "duplicate")}; ${rejected} rejected. Total this run: ${accumulated.size}.`
+          }
+        ],
+        details: { added, duplicates, rejected, total: accumulated.size }
+      };
+    }
+  };
+}
+function buildReflectorUserPrompt(reflections, observations, coverageById) {
+  const reflectionLines = joinOrEmpty(reflections.map(reflectionToSummaryLine));
+  const observationLines = joinOrEmpty(
+    observations.map(
+      (observation) => observationToReflectorLine(observation, coverageTierForObservation(observation, coverageById))
+    )
+  );
+  return `CURRENT REFLECTIONS:
+${reflectionLines}
+
+CURRENT OBSERVATIONS:
+${observationLines}
+
+Crystallize any missing durable facts or patterns into new reflections. If nothing is stable enough, do not call the tool.`;
+}
+function classifyReflectorReason(acceptedCount, toolCallCount) {
+  if (acceptedCount > 0) return "accepted_nonempty";
+  return toolCallCount === 0 ? "no_tool_call" : "all_filtered";
+}
 async function runReflector(args) {
-  const { model, apiKey, headers, env, reflections, observations, signal } = args;
+  const { reflections, observations } = args;
   if (observations.length === 0) return void 0;
   const coverageById = reflectionCoverageMap(observations, reflections);
   agentLog("reflector.agent_start", {
@@ -2734,122 +2859,35 @@ async function runReflector(args) {
     reflectionCount: reflections.length,
     coverageSummaryByRelevance: summarizeCoverageByRelevance(observations, coverageById)
   });
-  const allowedObservationIds = observations.map((observation) => observation.id);
-  const existingReflectionIds = new Set(reflections.map((reflection) => reflection.id));
   const accumulated = /* @__PURE__ */ new Map();
-  let toolCallCount = 0;
-  let rawProposedReflectionCount = 0;
-  let acceptedReflectionCount = 0;
-  let duplicateReflectionCount = 0;
-  let rejectedReflectionCount = 0;
-  const recordReflections = {
-    name: "record_reflections",
-    label: "Record reflections",
-    description: "Record new durable reflections with supporting observation ids.",
-    parameters: RecordReflectionsSchema,
-    execute: async (_id, params) => {
-      toolCallCount++;
-      rawProposedReflectionCount += params.reflections.length;
-      let added = 0;
-      let duplicates = 0;
-      let rejected = 0;
-      for (const proposal of params.reflections) {
-        const content = normalizeReflectionContent(proposal.content);
-        const supportingObservationIds = normalizeSupportingObservationIds(
-          proposal.supportingObservationIds,
-          allowedObservationIds
-        );
-        if (!content || !supportingObservationIds) {
-          rejected++;
-          continue;
-        }
-        const id = hashId2(content);
-        if (existingReflectionIds.has(id) || accumulated.has(id)) {
-          duplicates++;
-          continue;
-        }
-        accumulated.set(id, {
-          id,
-          content,
-          supportingObservationIds,
-          tokenCount: estimateStringTokens(content)
-        });
-        added++;
-      }
-      acceptedReflectionCount += added;
-      duplicateReflectionCount += duplicates;
-      rejectedReflectionCount += rejected;
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Recorded ${added} reflection${added === 1 ? "" : "s"}; ${duplicates} duplicate${duplicates === 1 ? "" : "s"}; ${rejected} rejected. Total this run: ${accumulated.size}.`
-          }
-        ],
-        details: { added, duplicates, rejected, total: accumulated.size }
-      };
-    }
+  const stats = {
+    toolCallCount: 0,
+    rawProposedReflectionCount: 0,
+    acceptedReflectionCount: 0,
+    duplicateReflectionCount: 0,
+    rejectedReflectionCount: 0
   };
-  const userText = `CURRENT REFLECTIONS:
-${joinOrEmpty3(reflections.map(reflectionToSummaryLine))}
-
-CURRENT OBSERVATIONS:
-${joinOrEmpty3(observations.map((observation) => observationToReflectorLine(observation, coverageTierForObservation(observation, coverageById))))}
-
-Crystallize any missing durable facts or patterns into new reflections. If nothing is stable enough, do not call the tool.`;
-  const prompts = [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }];
-  const context = {
-    messages: [{ role: "system", content: REFLECTOR_SYSTEM, timestamp: Date.now() }],
-    tools: [recordReflections]
-  };
-  const reasoning = model.reasoning;
-  const thinkingLevel = args.thinkingLevel ?? "low";
-  const effectiveMaxTurns = args.maxTurns && args.maxTurns > 0 ? args.maxTurns : void 0;
-  let turnCount = 0;
-  const config = {
-    model,
-    apiKey,
-    headers,
-    env,
-    maxTokens: boundedMaxTokens(model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
-    convertToLlm: (msgs) => msgs,
-    toolExecution: "sequential",
-    ...reasoning && thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {},
-    ...effectiveMaxTurns !== void 0 ? {
-      finishTurn: (turn) => {
-        if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
-        return ++turnCount >= effectiveMaxTurns ? { action: "end" } : void 0;
-      }
-    } : {}
-  };
-  const loop = args.agentLoop ?? agentLoop3;
-  const stream = loop(
-    prompts,
-    context,
-    config,
-    signal,
-    resolveWorkerStreamSimple(model, args.modelRegistry, args.streamSimple)
-  );
-  let streamError;
-  for await (const event of stream) {
-    logAgentStreamError("reflector", event);
-    const message = event.message;
-    if (message?.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
-      streamError = { stopReason: message.stopReason, errorMessage: message.errorMessage };
-    }
-  }
-  await stream.result();
+  const tool = buildRecordReflectionsTool({
+    allowedObservationIds: observations.map((observation) => observation.id),
+    existingReflectionIds: new Set(reflections.map((reflection) => reflection.id)),
+    accumulated,
+    stats
+  });
+  const { streamError } = await runWorkerLoop({
+    agentName: "reflector",
+    systemPrompt: REFLECTOR_SYSTEM,
+    userText: buildReflectorUserPrompt(reflections, observations, coverageById),
+    tool,
+    args
+  });
   const acceptedReflections = Array.from(accumulated.values());
-  if (acceptedReflections.length === 0 && streamError)
+  if (acceptedReflections.length === 0 && streamError) {
     throw new ReflectorStreamError(streamError.stopReason, streamError.errorMessage);
+  }
   const afterCoverageById = reflectionCoverageMap(observations, [...reflections, ...acceptedReflections]);
   agentLog("reflector.result", {
-    reason: acceptedReflections.length > 0 ? "accepted_nonempty" : toolCallCount === 0 ? "no_tool_call" : "all_filtered",
-    toolCallCount,
-    rawProposedReflectionCount,
-    acceptedReflectionCount,
-    duplicateReflectionCount,
-    rejectedReflectionCount,
+    reason: classifyReflectorReason(acceptedReflections.length, stats.toolCallCount),
+    ...stats,
     acceptedSupportIdCounts: summarizeSupportIdCounts(acceptedReflections),
     coverageTransitionsByRelevance: summarizeCoverageTransitionsByRelevance(
       observations,
