@@ -8,6 +8,7 @@ import {
 	type Entry,
 	isObservationsDroppedData,
 	isObservationsRecordedData,
+	isObservationsRecordedEntry,
 	isReflectionsRecordedData,
 	isReflectionsSupersededData,
 } from "./types.js";
@@ -106,8 +107,15 @@ export function rawTokensSinceObservationCoverage(entries: Entry[]): number {
 	return rawTokensSinceCoverage(entries, AMNESIA_OBSERVATIONS_RECORDED);
 }
 
+export function latestReflectionCoverageIndex(entries: Entry[]): number {
+	return Math.max(
+		latestCoverageIndex(entries, AMNESIA_REFLECTIONS_RECORDED),
+		latestCoverageIndex(entries, AMNESIA_REFLECTIONS_SUPERSEDED),
+	);
+}
+
 export function rawTokensSinceReflectionCoverage(entries: Entry[]): number {
-	return rawTokensSinceCoverage(entries, AMNESIA_REFLECTIONS_RECORDED);
+	return rawTokensAfterIndex(entries, latestReflectionCoverageIndex(entries));
 }
 
 /**
@@ -118,7 +126,7 @@ export function rawTokensSinceReflectionCoverage(entries: Entry[]): number {
  * due after every small observer chunk.
  */
 export function observedTokensSinceReflectionCoverage(entries: Entry[]): number {
-	const reflectionIndex = latestCoverageIndex(entries, AMNESIA_REFLECTIONS_RECORDED);
+	const reflectionIndex = latestReflectionCoverageIndex(entries);
 	const observationIndex = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
 	if (observationIndex <= reflectionIndex) return 0;
 
@@ -127,6 +135,23 @@ export function observedTokensSinceReflectionCoverage(entries: Entry[]): number 
 		if (isSourceEntry(entries[i])) total += estimateEntryTokens(entries[i]);
 	}
 	return total;
+}
+
+/**
+ * Compaction correction gate (D-24): true when any recorded observation
+ * covering source after the latest reflection frontier carries the
+ * `"correction"` tag (D-43).
+ */
+export function hasUnreflectedCorrection(entries: Entry[]): boolean {
+	const reflectionIndex = latestReflectionCoverageIndex(entries);
+	const indexes = entryIndexById(entries);
+	for (const entry of entries) {
+		if (!isObservationsRecordedEntry(entry)) continue;
+		const coveredIndex = indexes.get(entry.data.coversUpToId);
+		if (coveredIndex === undefined || coveredIndex <= reflectionIndex) continue;
+		if (entry.data.observations.some((observation) => observation.tags?.includes("correction"))) return true;
+	}
+	return false;
 }
 
 export function rawTokensSinceDropCoverage(entries: Entry[]): number {

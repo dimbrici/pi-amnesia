@@ -480,6 +480,10 @@ function buildObservationsDroppedData(observationIds, coversUpToId) {
   if (observationIds.length === 0 || !isNonEmptyString(coversUpToId)) return void 0;
   return { observationIds, coversUpToId };
 }
+function buildReflectionsSupersededData(supersessions, coversUpToId) {
+  if (supersessions.length === 0 || !isNonEmptyString(coversUpToId)) return void 0;
+  return { supersessions, coversUpToId };
+}
 
 // src/session-ledger/fold.ts
 function foldEndIndex(entries, upToEntryId) {
@@ -548,6 +552,125 @@ function foldLedger(entries, options = {}) {
     observationsById: state.observationsById,
     reflectionsById: state.reflectionsById
   };
+}
+
+// src/session-ledger/lookup.ts
+var STOPWORDS = /* @__PURE__ */ new Set([
+  "about",
+  "after",
+  "again",
+  "against",
+  "also",
+  "been",
+  "before",
+  "being",
+  "between",
+  "both",
+  "could",
+  "does",
+  "doing",
+  "done",
+  "down",
+  "during",
+  "each",
+  "from",
+  "have",
+  "having",
+  "here",
+  "into",
+  "just",
+  "more",
+  "most",
+  "must",
+  "need",
+  "only",
+  "other",
+  "over",
+  "same",
+  "should",
+  "some",
+  "such",
+  "than",
+  "that",
+  "their",
+  "them",
+  "then",
+  "there",
+  "these",
+  "they",
+  "this",
+  "those",
+  "through",
+  "under",
+  "until",
+  "user",
+  "using",
+  "very",
+  "want",
+  "were",
+  "what",
+  "when",
+  "where",
+  "which",
+  "while",
+  "will",
+  "with",
+  "would"
+]);
+var ANCHOR_PATTERN = /[/_.\-:]|[a-z][A-Z]|[a-z]\d|\d[a-z]/;
+var TOKEN_SPLIT = /[^a-z0-9/_.:-]+/i;
+var WORD_SPLIT = /[^a-z0-9]+/i;
+var ANCHOR_WEIGHT = 3;
+var TOKEN_WEIGHT = 1;
+var MIN_SHARED_TOKENS_WITHOUT_ANCHOR = 2;
+function addNormalizedWords(raw, tokens) {
+  for (const part of raw.split(WORD_SPLIT)) {
+    const word = part.toLowerCase();
+    if (word.length < 3 || STOPWORDS.has(word)) continue;
+    tokens.add(word);
+  }
+}
+function extractFeatures(text) {
+  const tokens = /* @__PURE__ */ new Set();
+  const anchors = /* @__PURE__ */ new Set();
+  for (const raw of text.split(TOKEN_SPLIT)) {
+    const trimmed = raw.replace(/^[:.-]+|[:.-]+$/g, "");
+    if (trimmed.length < 3) continue;
+    if (ANCHOR_PATTERN.test(trimmed)) anchors.add(trimmed.toLowerCase());
+    addNormalizedWords(trimmed, tokens);
+  }
+  return { tokens, anchors };
+}
+function collectQueryFeatures(observations) {
+  const tokens = /* @__PURE__ */ new Set();
+  const anchors = /* @__PURE__ */ new Set();
+  for (const observation of observations) {
+    const features = extractFeatures(observation.content);
+    for (const token of features.tokens) tokens.add(token);
+    for (const anchor of features.anchors) anchors.add(anchor);
+  }
+  return { tokens, anchors };
+}
+function overlapCount(left, right) {
+  let hits = 0;
+  for (const item of left) {
+    if (right.has(item)) hits++;
+  }
+  return hits;
+}
+function scoreReflection(reflection, query) {
+  const features = extractFeatures(reflection.content);
+  const anchorHits = overlapCount(features.anchors, query.anchors);
+  const tokenHits = overlapCount(features.tokens, query.tokens);
+  if (anchorHits === 0 && tokenHits < MIN_SHARED_TOKENS_WITHOUT_ANCHOR) return 0;
+  return anchorHits * ANCHOR_WEIGHT + tokenHits * TOKEN_WEIGHT;
+}
+function rankRelatedReflections(reflections, observations, limit = 16) {
+  if (reflections.length === 0 || observations.length === 0 || limit <= 0) return [];
+  const query = collectQueryFeatures(observations);
+  const scored = reflections.map((reflection, index) => ({ reflection, index, score: scoreReflection(reflection, query) })).filter((item) => item.score > 0);
+  scored.sort((a, b) => b.score - a.score || b.index - a.index);
+  return scored.slice(0, limit).map((item) => item.reflection);
 }
 
 // src/session-ledger/progress.ts
@@ -621,8 +744,14 @@ function rawTokensSinceCoverage(entries, customType) {
 function rawTokensSinceObservationCoverage(entries) {
   return rawTokensSinceCoverage(entries, AMNESIA_OBSERVATIONS_RECORDED);
 }
+function latestReflectionCoverageIndex(entries) {
+  return Math.max(
+    latestCoverageIndex(entries, AMNESIA_REFLECTIONS_RECORDED),
+    latestCoverageIndex(entries, AMNESIA_REFLECTIONS_SUPERSEDED)
+  );
+}
 function observedTokensSinceReflectionCoverage(entries) {
-  const reflectionIndex = latestCoverageIndex(entries, AMNESIA_REFLECTIONS_RECORDED);
+  const reflectionIndex = latestReflectionCoverageIndex(entries);
   const observationIndex = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
   if (observationIndex <= reflectionIndex) return 0;
   let total = 0;
@@ -1189,11 +1318,17 @@ function renderSummaryWithBudget(reflections, observations, options = {}) {
 function lineTokens(line) {
   return Math.ceil(line.length / 4) + 1;
 }
-function pick(records, line, budget, from) {
+function pickOrder(records, from, priorityIndices) {
+  const base = from === "newest" ? records.map((_, i) => records.length - 1 - i) : records.map((_, i) => i);
+  if (!priorityIndices || priorityIndices.size === 0) return base;
+  const prioritized = base.filter((i) => priorityIndices.has(i));
+  const rest = base.filter((i) => !priorityIndices.has(i));
+  return [...prioritized, ...rest];
+}
+function pick(records, line, budget, from, priorityIndices) {
   const indexes = [];
   let tokens = 0;
-  const order = from === "newest" ? records.map((_, i) => records.length - 1 - i) : records.map((_, i) => i);
-  for (const i of order) {
+  for (const i of pickOrder(records, from, priorityIndices)) {
     const cost = lineTokens(line(records[i]));
     if (tokens + cost > budget) continue;
     tokens += cost;
@@ -1202,13 +1337,28 @@ function pick(records, line, budget, from) {
   indexes.sort((a, b) => a - b);
   return { kept: indexes.map((i) => records[i]), tokens };
 }
+function reflectionPriorityIndices(reflections, priorityIds) {
+  if (!priorityIds || priorityIds.size === 0) return void 0;
+  const indices = /* @__PURE__ */ new Set();
+  for (let i = 0; i < reflections.length; i++) {
+    if (priorityIds.has(reflections[i].id)) indices.add(i);
+  }
+  return indices;
+}
 function boundWorkerMemory(reflections, observations, maxTokens, options = {}) {
   if (!Number.isFinite(maxTokens) || maxTokens <= 0) {
     return { reflections, observations, omittedReflections: 0, omittedObservations: 0 };
   }
   const from = options.observationsFrom ?? "newest";
+  const priorityIndices = reflectionPriorityIndices(reflections, options.priorityReflectionIds);
   const reserved = pick(observations, observationToSummaryLine, Math.floor(maxTokens / 2), from);
-  const keptReflections = pick(reflections, reflectionToSummaryLine, maxTokens - reserved.tokens, "newest");
+  const keptReflections = pick(
+    reflections,
+    reflectionToSummaryLine,
+    maxTokens - reserved.tokens,
+    "newest",
+    priorityIndices
+  );
   const keptObservations = pick(observations, observationToSummaryLine, maxTokens - keptReflections.tokens, from);
   return {
     reflections: keptReflections.kept,
@@ -2744,9 +2894,9 @@ What to emit:
 - A good reflection captures meaning that should survive after individual observations are dropped from active compacted memory.
 - High and critical observations deserve careful review, not automatic reflection. Many high observations are still active working evidence and should remain observations until completed, superseded, or generalized into a durable decision, invariant, or rationale.
 - Ignore low observations unless a repeated pattern across many low observations is itself significant.
-- Do not lightly reword existing reflections. Rewording creates a separate reflection, so only use different wording when the durable meaning is materially different, more specific, or corrects/refines an existing reflection.
-- Do not emit update-style records or provenance metadata. Reflections are plain durable facts, not patches.
-- It is fine to emit zero reflections when nothing new is stable enough; in that case do not call the tool and reply briefly.
+- Do not lightly reword existing reflections. Rewording creates a separate reflection, so only emit a new one when the durable meaning is materially different, more specific, or corrects/refines an existing reflection.
+- Supersession (replace, refine, or retract): when new observations contradict, update, complete, or refine an existing reflection in CURRENT REFLECTIONS, either emit the updated reflection with \`supersedes: ["<old-id>"]\` (and optional \`supersessionReason\`), or list invalidated reflections under \`retractions: [{ reflectionId: "<old-id>", reason: "..." }]\` when no replacement fact is needed. Only cite ids shown in CURRENT REFLECTIONS. The reflection content itself must still be a plain standalone durable fact, not a diff or patch.
+- It is fine to emit zero reflections and zero retractions when nothing new is stable enough; in that case do not call the tool and reply briefly.
 
 Decision procedure:
 1. First reject observations that are transient, low-level, partial, routine, or only useful as current working state.
@@ -2818,12 +2968,35 @@ var ReflectorStreamError = class extends WorkerStreamError {
   }
 };
 var RecordReflectionsSchema = Type3.Object({
-  reflections: Type3.Array(
-    Type3.Object({
-      content: Type3.String({ minLength: 1 }),
-      supportingObservationIds: Type3.Array(Type3.String({ minLength: 1 }), { minItems: 1 })
-    }),
-    { minItems: 1 }
+  reflections: Type3.Optional(
+    Type3.Array(
+      Type3.Object({
+        content: Type3.String({ minLength: 1 }),
+        supportingObservationIds: Type3.Array(Type3.String({ minLength: 1 }), { minItems: 1 }),
+        supersedes: Type3.Optional(
+          Type3.Array(Type3.String({ minLength: 1 }), {
+            description: "Existing reflection ids replaced or refined by this reflection. Use only ids from CURRENT REFLECTIONS."
+          })
+        ),
+        supersessionReason: Type3.Optional(
+          Type3.String({
+            minLength: 1,
+            description: "Brief reason why the listed existing reflections are superseded."
+          })
+        )
+      })
+    )
+  ),
+  retractions: Type3.Optional(
+    Type3.Array(
+      Type3.Object({
+        reflectionId: Type3.String({ minLength: 1 }),
+        reason: Type3.Optional(Type3.String({ minLength: 1 }))
+      }),
+      {
+        description: "Existing reflection ids from CURRENT REFLECTIONS that are no longer true or no longer relevant and need no replacement."
+      }
+    )
   )
 });
 function observationToReflectorLine(observation, coverage) {
@@ -2859,11 +3032,56 @@ function normalizeReflectionContent(content) {
   if (!normalized || /\r|\n/.test(normalized)) return void 0;
   return normalized;
 }
+function normalizeReason(reason) {
+  if (!reason) return void 0;
+  const trimmed = truncateRecordContent(reason.trim());
+  return trimmed && !/\r|\n/.test(trimmed) ? trimmed : void 0;
+}
+function recordReplacementSupersessions(options) {
+  const { supersedeIds, replacedById, reason, existingReflectionIds, supersessionsById } = options;
+  if (!supersedeIds || supersedeIds.length === 0) return { accepted: 0, rejected: 0 };
+  let accepted = 0;
+  let rejected = 0;
+  for (const rawId of supersedeIds) {
+    const id = rawId.trim();
+    if (!existingReflectionIds.has(id) || id === replacedById) {
+      rejected++;
+      continue;
+    }
+    if (supersessionsById.has(id)) continue;
+    supersessionsById.set(id, { supersededId: id, replacedById, ...reason ? { reason } : {} });
+    accepted++;
+  }
+  return { accepted, rejected };
+}
+function recordRetractionBatch(options) {
+  const { retractions, existingReflectionIds, supersessionsById } = options;
+  if (!retractions || retractions.length === 0) return { accepted: 0, rejected: 0 };
+  let accepted = 0;
+  let rejected = 0;
+  for (const item of retractions) {
+    const id = item.reflectionId.trim();
+    if (!existingReflectionIds.has(id)) {
+      rejected++;
+      continue;
+    }
+    if (supersessionsById.has(id)) continue;
+    const reason = normalizeReason(item.reason);
+    supersessionsById.set(id, { supersededId: id, ...reason ? { reason } : {} });
+    accepted++;
+  }
+  return { accepted, rejected };
+}
 function recordReflectionBatch(options) {
-  const { proposals, allowedObservationIds, existingReflectionIds, accumulated, observationsById } = options;
+  const { proposals, allowedObservationIds, existingReflectionIds, accumulated, supersessionsById, observationsById } = options;
+  if (!proposals || proposals.length === 0) {
+    return { added: 0, duplicates: 0, rejected: 0, superseded: 0, rejectedSupersessions: 0 };
+  }
   let added = 0;
   let duplicates = 0;
   let rejected = 0;
+  let superseded = 0;
+  let rejectedSupersessions = 0;
   for (const proposal of proposals) {
     const content = normalizeReflectionContent(proposal.content);
     const supportingObservationIds = normalizeSupportingObservationIds(
@@ -2888,37 +3106,62 @@ function recordReflectionBatch(options) {
       ...timestamp ? { timestamp } : {}
     });
     added++;
+    const sup = recordReplacementSupersessions({
+      supersedeIds: proposal.supersedes,
+      replacedById: id,
+      reason: normalizeReason(proposal.supersessionReason),
+      existingReflectionIds,
+      supersessionsById
+    });
+    superseded += sup.accepted;
+    rejectedSupersessions += sup.rejected;
   }
-  return { added, duplicates, rejected };
+  return { added, duplicates, rejected, superseded, rejectedSupersessions };
 }
 function buildRecordReflectionsTool(options) {
-  const { allowedObservationIds, existingReflectionIds, accumulated, observationsById, stats } = options;
+  const { allowedObservationIds, existingReflectionIds, accumulated, supersessionsById, observationsById, stats } = options;
   return {
     name: "record_reflections",
     label: "Record reflections",
-    description: "Record new durable reflections with supporting observation ids.",
+    description: "Record new durable reflections with supporting observation ids, and optionally supersede or retract stale existing reflections.",
     parameters: RecordReflectionsSchema,
     execute: async (_id, params) => {
       stats.toolCallCount++;
-      stats.rawProposedReflectionCount += params.reflections.length;
-      const { added, duplicates, rejected } = recordReflectionBatch({
+      stats.rawProposedReflectionCount += params.reflections?.length ?? 0;
+      const batch = recordReflectionBatch({
         proposals: params.reflections,
         allowedObservationIds,
         existingReflectionIds,
         accumulated,
+        supersessionsById,
         observationsById
       });
-      stats.acceptedReflectionCount += added;
-      stats.duplicateReflectionCount += duplicates;
-      stats.rejectedReflectionCount += rejected;
+      const retractions = recordRetractionBatch({
+        retractions: params.retractions,
+        existingReflectionIds,
+        supersessionsById
+      });
+      stats.acceptedReflectionCount += batch.added;
+      stats.duplicateReflectionCount += batch.duplicates;
+      stats.rejectedReflectionCount += batch.rejected;
+      const totalSuperseded = batch.superseded + retractions.accepted;
+      const totalRejectedSup = batch.rejectedSupersessions + retractions.rejected;
+      stats.acceptedSupersessionCount += totalSuperseded;
+      stats.rejectedSupersessionCount += totalRejectedSup;
       return {
         content: [
           {
             type: "text",
-            text: `Recorded ${added} ${pluralize(added, "reflection")}; ${duplicates} ${pluralize(duplicates, "duplicate")}; ${rejected} rejected. Total this run: ${accumulated.size}.`
+            text: `Recorded ${batch.added} ${pluralize(batch.added, "reflection")}; ${totalSuperseded} ${pluralize(totalSuperseded, "supersession")}; ${batch.duplicates} ${pluralize(batch.duplicates, "duplicate")}; ${batch.rejected + totalRejectedSup} rejected. Total this run: ${accumulated.size} reflections, ${supersessionsById.size} supersessions.`
           }
         ],
-        details: { added, duplicates, rejected, total: accumulated.size }
+        details: {
+          added: batch.added,
+          superseded: totalSuperseded,
+          duplicates: batch.duplicates,
+          rejected: batch.rejected + totalRejectedSup,
+          total: accumulated.size
+        }
       };
     }
   };
@@ -2952,18 +3195,22 @@ async function runReflector(args) {
     coverageSummaryByRelevance: summarizeCoverageByRelevance(observations, coverageById)
   });
   const accumulated = /* @__PURE__ */ new Map();
+  const supersessionsById = /* @__PURE__ */ new Map();
   const observationsById = new Map(observations.map((observation) => [observation.id, observation]));
   const stats = {
     toolCallCount: 0,
     rawProposedReflectionCount: 0,
     acceptedReflectionCount: 0,
     duplicateReflectionCount: 0,
-    rejectedReflectionCount: 0
+    rejectedReflectionCount: 0,
+    acceptedSupersessionCount: 0,
+    rejectedSupersessionCount: 0
   };
   const tool = buildRecordReflectionsTool({
     allowedObservationIds: observations.map((observation) => observation.id),
     existingReflectionIds: new Set(reflections.map((reflection) => reflection.id)),
     accumulated,
+    supersessionsById,
     observationsById,
     stats
   });
@@ -2975,12 +3222,14 @@ async function runReflector(args) {
     args
   });
   const acceptedReflections = Array.from(accumulated.values());
-  if (acceptedReflections.length === 0 && streamError) {
+  const acceptedSupersessions = Array.from(supersessionsById.values());
+  const totalAccepted = acceptedReflections.length + acceptedSupersessions.length;
+  if (totalAccepted === 0 && streamError) {
     throw new ReflectorStreamError(streamError.stopReason, streamError.errorMessage);
   }
   const afterCoverageById = reflectionCoverageMap(observations, [...reflections, ...acceptedReflections]);
   agentLog("reflector.result", {
-    reason: classifyReflectorReason(acceptedReflections.length, stats.toolCallCount),
+    reason: classifyReflectorReason(totalAccepted, stats.toolCallCount),
     ...stats,
     acceptedSupportIdCounts: summarizeSupportIdCounts(acceptedReflections),
     coverageTransitionsByRelevance: summarizeCoverageTransitionsByRelevance(
@@ -2989,7 +3238,7 @@ async function runReflector(args) {
       afterCoverageById
     )
   });
-  return acceptedReflections.length > 0 ? acceptedReflections : void 0;
+  return totalAccepted > 0 ? { reflections: acceptedReflections, supersessions: acceptedSupersessions } : void 0;
 }
 
 // src/hooks/consolidation-trigger.ts
@@ -3474,6 +3723,29 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
     tokens
   });
 }
+function persistReflectorResult(pi, result, coversUpToId) {
+  if (!result) return { recordedReflections: [], supersededCount: 0 };
+  const recordedData = buildReflectionsRecordedData(result.reflections, coversUpToId);
+  if (recordedData) appendEntry(pi, AMNESIA_REFLECTIONS_RECORDED, recordedData);
+  const supersededData = buildReflectionsSupersededData(result.supersessions, coversUpToId);
+  if (supersededData) appendEntry(pi, AMNESIA_REFLECTIONS_SUPERSEDED, supersededData);
+  const wrote = recordedData !== void 0 || supersededData !== void 0;
+  return {
+    recordedReflections: recordedData?.reflections ?? [],
+    supersededCount: supersededData?.supersessions.length ?? 0,
+    ...wrote ? { coversUpToId } : {}
+  };
+}
+function selectReflectorMemory(runtime, folded, contextWindow) {
+  const related = rankRelatedReflections(folded.activeReflections, folded.activeObservations);
+  const priorityReflectionIds = new Set(related.map((reflection) => reflection.id));
+  return boundWorkerMemory(
+    folded.activeReflections,
+    folded.activeObservations,
+    resolveWorkerMemoryMaxTokens(runtime.config, contextWindow),
+    { priorityReflectionIds }
+  );
+}
 function invokeReflectorWorker(runtime, ctx, resolved, resolver, folded) {
   return runStageWithFallback(
     ctx,
@@ -3481,10 +3753,10 @@ function invokeReflectorWorker(runtime, ctx, resolved, resolver, folded) {
     resolved,
     resolver,
     (worker) => {
-      const reflectorMemory = boundWorkerMemory(
-        folded.reflections,
-        folded.activeObservations,
-        resolveWorkerMemoryMaxTokens(runtime.config, worker.model.contextWindow)
+      const reflectorMemory = selectReflectorMemory(
+        runtime,
+        folded,
+        worker.model.contextWindow
       );
       return runReflector({
         model: worker.model,
@@ -3517,18 +3789,16 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
   notifyWorker(runtime, ctx, `Amnesia: reflector running (~${reflectionTokens.toLocaleString()} tokens)`);
   const resolved = await resolveStageModel(runtime, resolver, "reflector");
   if (!resolved) return { outcome: "abort", sameRunReflections: [] };
-  const reflections = await invokeReflectorWorker(runtime, ctx, resolved, resolver, foldLedger(entries));
+  const result = await invokeReflectorWorker(runtime, ctx, resolved, resolver, foldLedger(entries));
   if (wasAborted(runtime)) {
     debugLog("reflector.aborted", {});
     return { outcome: "abort", sameRunReflections: [] };
   }
-  const data = reflections ? buildReflectionsRecordedData(reflections, observationCoverageId) : void 0;
-  if (!data) return { outcome: "continue", sameRunReflections: [] };
-  appendEntry(pi, AMNESIA_REFLECTIONS_RECORDED, data);
+  const persisted = persistReflectorResult(pi, result, observationCoverageId);
   return {
     outcome: "continue",
-    sameRunReflections: data.reflections,
-    effectiveReflectionCoverageId: data.coversUpToId
+    sameRunReflections: persisted.recordedReflections,
+    effectiveReflectionCoverageId: persisted.coversUpToId
   };
 }
 function prepareDropperRun(runtime, ctx, sameRunReflections, sameRunReflectionCoverageId) {
@@ -3567,7 +3837,7 @@ function prepareDropperRun(runtime, ctx, sameRunReflections, sameRunReflectionCo
   return { entries, observationCoverageId, sameRunReflectionCoverageId, folded, metrics };
 }
 function invokeDropperWorker(runtime, ctx, resolved, resolver, folded, sameRunReflections) {
-  const reflectionsForDropper = mergeReflections(folded.reflections, sameRunReflections);
+  const reflectionsForDropper = mergeReflections(folded.activeReflections, sameRunReflections);
   return runStageWithFallback(
     ctx,
     "dropper",

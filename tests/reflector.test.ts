@@ -250,15 +250,18 @@ describe("V3 reflector agent", () => {
 
 		const result = await runReflector({ ...baseArgs, agentLoop: loop });
 
-		expect(result).toEqual([
-			{
-				id: hashId(content),
-				content,
-				supportingObservationIds: ["aaaaaaaaaaaa", "bbbbbbbbbbbb"],
-				tokenCount: estimateStringTokens(content),
-				timestamp: "2026-05-02T10:00:00.000Z",
-			},
-		]);
+		expect(result).toEqual({
+			reflections: [
+				{
+					id: hashId(content),
+					content,
+					supportingObservationIds: ["aaaaaaaaaaaa", "bbbbbbbbbbbb"],
+					tokenCount: estimateStringTokens(content),
+					timestamp: "2026-05-02T10:00:00.000Z",
+				},
+			],
+			supersessions: [],
+		});
 	});
 
 	it("dates a recorded reflection with the newest supporting observation timestamp", async () => {
@@ -277,15 +280,18 @@ describe("V3 reflector agent", () => {
 			agentLoop: loop,
 		});
 
-		expect(result).toEqual([
-			{
-				id: hashId(content),
-				content,
-				supportingObservationIds: ["aaaaaaaaaaaa", "bbbbbbbbbbbb"],
-				tokenCount: estimateStringTokens(content),
-				timestamp: "2026-05-03 11:00",
-			},
-		]);
+		expect(result).toEqual({
+			reflections: [
+				{
+					id: hashId(content),
+					content,
+					supportingObservationIds: ["aaaaaaaaaaaa", "bbbbbbbbbbbb"],
+					tokenCount: estimateStringTokens(content),
+					timestamp: "2026-05-03 11:00",
+				},
+			],
+			supersessions: [],
+		});
 	});
 
 	it("rejects invented support ids and multiline content", async () => {
@@ -316,7 +322,54 @@ describe("V3 reflector agent", () => {
 
 		const result = await runReflector({ ...baseArgs, reflections: [existing], agentLoop: loop });
 
-		expect(result?.map((item) => item.content)).toEqual(["New durable fact."]);
+		expect(result?.reflections.map((item) => item.content)).toEqual(["New durable fact."]);
+	});
+
+	it("records supersessions for valid existing reflection ids and ignores invented ids", async () => {
+		const oldRef = reflection("111111111111", ["aaaaaaaaaaaa"], { content: "Database is SQLite." });
+		const newContent = "Database switched to Postgres 16.";
+		const loop = fakeAgentLoop(async (_prompts, context) => {
+			await context.tools[0].execute("tool-1", {
+				reflections: [
+					{
+						content: newContent,
+						supportingObservationIds: ["bbbbbbbbbbbb"],
+						supersedes: ["111111111111", "999999999999"],
+						supersessionReason: "user migrated to Postgres 16",
+					},
+				],
+			});
+		});
+
+		const result = await runReflector({ ...baseArgs, reflections: [oldRef], agentLoop: loop });
+
+		expect(result?.reflections.map((item) => item.id)).toEqual([hashId(newContent)]);
+		expect(result?.supersessions).toEqual([
+			{
+				supersededId: "111111111111",
+				replacedById: hashId(newContent),
+				reason: "user migrated to Postgres 16",
+			},
+		]);
+	});
+
+	it("supports pure retractions without emitting a replacement reflection", async () => {
+		const oldRef = reflection("111111111111", ["aaaaaaaaaaaa"], { content: "Staging server is down." });
+		const loop = fakeAgentLoop(async (_prompts, context) => {
+			await context.tools[0].execute("tool-1", {
+				retractions: [
+					{ reflectionId: "111111111111", reason: "staging recovered" },
+					{ reflectionId: "deadbeefcafe", reason: "unknown id" },
+				],
+			});
+		});
+
+		const result = await runReflector({ ...baseArgs, reflections: [oldRef], agentLoop: loop });
+
+		expect(result).toEqual({
+			reflections: [],
+			supersessions: [{ supersededId: "111111111111", reason: "staging recovered" }],
+		});
 	});
 
 	it("returns undefined when no tool call records reflections", async () => {
@@ -355,6 +408,9 @@ describe("V3 reflector agent", () => {
 			},
 			result: async () => ({}),
 		})) as any;
-		await expect(runReflector({ ...baseArgs, agentLoop: loop })).resolves.toMatchObject([{ content }]);
+		await expect(runReflector({ ...baseArgs, agentLoop: loop })).resolves.toMatchObject({
+			reflections: [{ content }],
+			supersessions: [],
+		});
 	});
 });

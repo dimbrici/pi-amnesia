@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { runDropper } from "../agents/dropper/agent.js";
 import { observationPoolMetrics } from "../agents/dropper/pool.js";
 import { ObserverStreamError, runObserver } from "../agents/observer/agent.js";
-import { runReflector } from "../agents/reflector/agent.js";
+import { type ReflectorResult, runReflector } from "../agents/reflector/agent.js";
 import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens } from "../config.js";
 import { debugLog, withDebugLogContext } from "../debug-log.js";
 import type { ConsolidationPhase, ResolveCtx, ResolveResult, Runtime } from "../runtime.js";
@@ -11,11 +11,13 @@ import {
 	AMNESIA_OBSERVATIONS_DROPPED,
 	AMNESIA_OBSERVATIONS_RECORDED,
 	AMNESIA_REFLECTIONS_RECORDED,
+	AMNESIA_REFLECTIONS_SUPERSEDED,
 	type AmnesiaLedgerCustomType,
 	boundWorkerMemory,
 	buildObservationsDroppedData,
 	buildObservationsRecordedData,
 	buildReflectionsRecordedData,
+	buildReflectionsSupersededData,
 	type Entry,
 	earlierCoverageMarkerId,
 	foldLedger,
@@ -27,6 +29,7 @@ import {
 	observationToSummaryLine,
 	observedTokensSinceReflectionCoverage,
 	type Reflection,
+	rankRelatedReflections,
 	rawTokensSinceObservationCoverage,
 	realTokensSinceAnchor,
 	reflectionToSummaryLine,
@@ -773,23 +776,56 @@ async function runObserverStage(
 	});
 }
 
+export function persistReflectorResult(
+	pi: ExtensionAPI,
+	result: ReflectorResult | undefined,
+	coversUpToId: string,
+): { recordedReflections: Reflection[]; supersededCount: number; coversUpToId?: string } {
+	if (!result) return { recordedReflections: [], supersededCount: 0 };
+	const recordedData = buildReflectionsRecordedData(result.reflections, coversUpToId);
+	if (recordedData) appendEntry(pi, AMNESIA_REFLECTIONS_RECORDED, recordedData);
+	const supersededData = buildReflectionsSupersededData(result.supersessions, coversUpToId);
+	if (supersededData) appendEntry(pi, AMNESIA_REFLECTIONS_SUPERSEDED, supersededData);
+	const wrote = recordedData !== undefined || supersededData !== undefined;
+	return {
+		recordedReflections: recordedData?.reflections ?? [],
+		supersededCount: supersededData?.supersessions.length ?? 0,
+		...(wrote ? { coversUpToId } : {}),
+	};
+}
+
+export function selectReflectorMemory(
+	runtime: Runtime,
+	folded: ReturnType<typeof foldLedger>,
+	contextWindow: number | undefined,
+) {
+	const related = rankRelatedReflections(folded.activeReflections, folded.activeObservations);
+	const priorityReflectionIds = new Set(related.map((reflection) => reflection.id));
+	return boundWorkerMemory(
+		folded.activeReflections,
+		folded.activeObservations,
+		resolveWorkerMemoryMaxTokens(runtime.config, contextWindow),
+		{ priorityReflectionIds },
+	);
+}
+
 function invokeReflectorWorker(
 	runtime: Runtime,
 	ctx: ConsolidationCtx,
 	resolved: ResolvedModel,
 	resolver: ModelResolver,
 	folded: ReturnType<typeof foldLedger>,
-): Promise<Reflection[] | undefined> {
+): Promise<ReflectorResult | undefined> {
 	return runStageWithFallback(
 		ctx,
 		"reflector",
 		resolved,
 		resolver,
 		(worker) => {
-			const reflectorMemory = boundWorkerMemory(
-				folded.reflections,
-				folded.activeObservations,
-				resolveWorkerMemoryMaxTokens(runtime.config, (worker.model as { contextWindow?: number }).contextWindow),
+			const reflectorMemory = selectReflectorMemory(
+				runtime,
+				folded,
+				(worker.model as { contextWindow?: number }).contextWindow,
 			);
 			return runReflector({
 				model: worker.model as any,
@@ -831,18 +867,16 @@ async function runReflectorStage(
 	const resolved = await resolveStageModel(runtime, resolver, "reflector");
 	if (!resolved) return { outcome: "abort", sameRunReflections: [] };
 
-	const reflections = await invokeReflectorWorker(runtime, ctx, resolved, resolver, foldLedger(entries));
+	const result = await invokeReflectorWorker(runtime, ctx, resolved, resolver, foldLedger(entries));
 	if (wasAborted(runtime)) {
 		debugLog("reflector.aborted", {});
 		return { outcome: "abort", sameRunReflections: [] };
 	}
-	const data = reflections ? buildReflectionsRecordedData(reflections, observationCoverageId) : undefined;
-	if (!data) return { outcome: "continue", sameRunReflections: [] };
-	appendEntry(pi, AMNESIA_REFLECTIONS_RECORDED, data);
+	const persisted = persistReflectorResult(pi, result, observationCoverageId);
 	return {
 		outcome: "continue",
-		sameRunReflections: data.reflections,
-		effectiveReflectionCoverageId: data.coversUpToId,
+		sameRunReflections: persisted.recordedReflections,
+		effectiveReflectionCoverageId: persisted.coversUpToId,
 	};
 }
 
@@ -904,7 +938,7 @@ function invokeDropperWorker(
 	folded: ReturnType<typeof foldLedger>,
 	sameRunReflections: Reflection[],
 ): Promise<string[] | undefined> {
-	const reflectionsForDropper = mergeReflections(folded.reflections, sameRunReflections);
+	const reflectionsForDropper = mergeReflections(folded.activeReflections, sameRunReflections);
 	return runStageWithFallback(
 		ctx,
 		"dropper",
