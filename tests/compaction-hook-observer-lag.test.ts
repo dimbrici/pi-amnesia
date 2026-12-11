@@ -88,13 +88,17 @@ function setup(args: {
 		model: args.model,
 		sessionManager: { getBranch: vi.fn(() => args.entries) },
 	};
-	const run = (firstKeptEntryId: string, reason: "manual" | "threshold" | "overflow" = "threshold") => handler!({
-		preparation: { firstKeptEntryId, tokensBefore: 123 },
-		branchEntries: args.entries,
-		reason,
-		willRetry: false,
-		signal: undefined,
-	}, ctx);
+	const run = (firstKeptEntryId: string, reason: "manual" | "threshold" | "overflow" = "threshold") =>
+		handler!(
+			{
+				preparation: { firstKeptEntryId, tokensBefore: 123 },
+				branchEntries: args.entries,
+				reason,
+				willRetry: false,
+				signal: undefined,
+			},
+			ctx,
+		);
 	return { pi, runtime, ctx, run };
 }
 
@@ -103,7 +107,7 @@ describe("compaction hook when the observer is behind Pi's cut", () => {
 		const entries = [...laggingBranch(), coverage("om-a2", "a2", "cccccccccccc")];
 		const { run, ctx } = setup({ entries });
 
-		const result = await run("u2") as any;
+		const result = (await run("u2")) as any;
 
 		expect(result.compaction.firstKeptEntryId).toBe("u2");
 		expect(result.compaction.details.observations.map((obs: any) => obs.id)).toEqual([
@@ -117,7 +121,7 @@ describe("compaction hook when the observer is behind Pi's cut", () => {
 	it("moves the retention boundary back to the nearest valid cut point before the first unobserved entry", async () => {
 		const { run, ctx } = setup({ entries: laggingBranch() });
 
-		const result = await run("u2") as any;
+		const result = (await run("u2")) as any;
 
 		// t1 is a tool result, so the cut lands on the assistant message that
 		// issued it; a1 stays with its result.
@@ -125,13 +129,10 @@ describe("compaction hook when the observer is behind Pi's cut", () => {
 		expect(result.compaction.tokensBefore).toBe(123);
 		// Every recorded observation is folded, including the one whose coverage
 		// marker (a1) is now the first retained entry.
-		expect(result.compaction.details.observations.map((obs: any) => obs.id)).toEqual([
-			"aaaaaaaaaaaa",
-			"bbbbbbbbbbbb",
-		]);
+		expect(result.compaction.details.observations.map((obs: any) => obs.id)).toEqual(["aaaaaaaaaaaa", "bbbbbbbbbbbb"]);
 		expect(result.compaction.summary).toContain("[bbbbbbbbbbbb]");
 		expect(ctx.ui.notify).toHaveBeenCalledWith(
-			"Observational memory: observer has not reached 2 source entries (~7 tokens) before the compaction cut; keeping them in context until they are observed",
+			"Amnesia: observer has not reached 2 source entries (~7 tokens) before the compaction cut; keeping them in context until they are observed",
 			"info",
 		);
 	});
@@ -199,7 +200,7 @@ describe("compaction hook when the observer is behind Pi's cut", () => {
 		];
 		const { run } = setup({ entries });
 
-		const result = await run("a3") as any;
+		const result = (await run("a3")) as any;
 
 		expect(result.compaction.firstKeptEntryId).toBe("a2");
 		expect(result.compaction.details.observations.map((obs: any) => obs.id)).toEqual(["aaaaaaaaaaaa"]);
@@ -279,7 +280,7 @@ describe("compaction hook when the observer is behind Pi's cut", () => {
 		];
 		const { run, ctx } = setup({ entries });
 
-		const result = await run("u2") as any;
+		const result = (await run("u2")) as any;
 
 		expect(result.compaction.firstKeptEntryId).toBe("u2");
 		expect(ctx.ui.notify).not.toHaveBeenCalled();
@@ -307,17 +308,26 @@ describe("resolveCompactionCut", () => {
 describe("budgeted summary with no record (PR #81 review, issue 3)", () => {
 	it("delegates instead of writing a summary with instructions only", async () => {
 		const huge = observationsRecordedEntry("om-huge", {
-			observations: [observation("dddddddddddd", { sourceEntryIds: ["a0"], content: "x".repeat(8000), tokenCount: 2000 })],
+			observations: [
+				observation("dddddddddddd", { sourceEntryIds: ["a0"], content: "x".repeat(8000), tokenCount: 2000 }),
+			],
 			coversUpToId: "u2",
 		});
-		const entries = [userMessage("u0"), assistantMessage("a0"), userMessage("u1"), assistantMessage("a1"), userMessage("u2"), huge];
+		const entries = [
+			userMessage("u0"),
+			assistantMessage("a0"),
+			userMessage("u1"),
+			assistantMessage("a1"),
+			userMessage("u2"),
+			huge,
+		];
 		const { run, ctx } = setup({ entries, compactionSummaryMaxTokens: 500 });
 
 		const result = await run("u2");
 
 		expect(result).toBeUndefined();
 		expect(ctx.ui.notify).toHaveBeenCalledWith(
-			"Observational memory: no memory record fits the ~500-token summary budget; delegating to Pi's native summarizer",
+			"Amnesia: no memory record fits the ~500-token summary budget; delegating to Pi's native summarizer",
 			"warning",
 		);
 	});

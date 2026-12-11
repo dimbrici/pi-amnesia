@@ -1,19 +1,19 @@
 import { describe, expect, it } from "vitest";
 
 import {
-	OM_FOLDED,
-	OM_OBSERVATIONS_DROPPED,
-	OM_OBSERVATIONS_RECORDED,
-	OM_REFLECTIONS_RECORDED,
+	AMNESIA_FOLDED,
+	AMNESIA_OBSERVATIONS_DROPPED,
+	AMNESIA_OBSERVATIONS_RECORDED,
+	AMNESIA_REFLECTIONS_RECORDED,
 	buildObservationsDroppedData,
 	buildObservationsRecordedData,
 	buildReflectionsRecordedData,
 	isMemoryDetails,
+	isObservation,
 	isObservationsDroppedData,
 	isObservationsDroppedEntry,
 	isObservationsRecordedData,
 	isObservationsRecordedEntry,
-	isObservation,
 	isReflection,
 	isReflectionsRecordedData,
 	isReflectionsRecordedEntry,
@@ -31,10 +31,10 @@ import {
 
 describe("session-ledger V3 type guards and builders", () => {
 	it("exports the V3 custom type constants", () => {
-		expect(OM_OBSERVATIONS_RECORDED).toBe("om.observations.recorded");
-		expect(OM_REFLECTIONS_RECORDED).toBe("om.reflections.recorded");
-		expect(OM_OBSERVATIONS_DROPPED).toBe("om.observations.dropped");
-		expect(OM_FOLDED).toBe("om.folded");
+		expect(AMNESIA_OBSERVATIONS_RECORDED).toBe("amnesia.observations.recorded");
+		expect(AMNESIA_REFLECTIONS_RECORDED).toBe("amnesia.reflections.recorded");
+		expect(AMNESIA_OBSERVATIONS_DROPPED).toBe("amnesia.observations.dropped");
+		expect(AMNESIA_FOLDED).toBe("amnesia.folded");
 	});
 
 	it("accepts valid V3 observation records and rejects observations without source ids", () => {
@@ -86,30 +86,61 @@ describe("session-ledger V3 type guards and builders", () => {
 	});
 
 	it("recognizes V3 memory entries", () => {
-		expect(isObservationsRecordedEntry(observationsRecordedEntry("om-aaaaaaaaaaaa", {
-			observations: [observation("aaaaaaaaaaaa")],
-			coversUpToId: "raw-1",
-		}))).toBe(true);
-		expect(isReflectionsRecordedEntry(reflectionsRecordedEntry("om-eeeeeeeeeeee", {
-			reflections: [reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"])],
-			coversUpToId: "raw-1",
-		}))).toBe(true);
-		expect(isObservationsDroppedEntry(observationsDroppedEntry("om-drop-1", {
-			observationIds: ["aaaaaaaaaaaa"],
-			coversUpToId: "om-eeeeeeeeeeee",
-		}))).toBe(true);
+		expect(
+			isObservationsRecordedEntry(
+				observationsRecordedEntry("om-aaaaaaaaaaaa", {
+					observations: [observation("aaaaaaaaaaaa")],
+					coversUpToId: "raw-1",
+				}),
+			),
+		).toBe(true);
+		expect(
+			isReflectionsRecordedEntry(
+				reflectionsRecordedEntry("om-eeeeeeeeeeee", {
+					reflections: [reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"])],
+					coversUpToId: "raw-1",
+				}),
+			),
+		).toBe(true);
+		expect(
+			isObservationsDroppedEntry(
+				observationsDroppedEntry("om-drop-1", {
+					observationIds: ["aaaaaaaaaaaa"],
+					coversUpToId: "om-eeeeeeeeeeee",
+				}),
+			),
+		).toBe(true);
 	});
 
 	it("accepts flat V3 folded memory details", () => {
-		expect(isMemoryDetails(memoryDetails({
-			fullFold: true,
-			observations: [observation("aaaaaaaaaaaa")],
-			reflections: [reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"])],
-		}))).toBe(true);
+		expect(
+			isMemoryDetails(
+				memoryDetails({
+					fullFold: true,
+					observations: [observation("aaaaaaaaaaaa")],
+					reflections: [reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"])],
+				}),
+			),
+		).toBe(true);
 	});
 
-	it("ignores old V2 observation entries and old V2 compaction details", () => {
+	it("ignores old V2 and legacy om.* entries and compaction details", () => {
 		expect(isObservationsRecordedEntry(oldV2ObservationEntry("v2-entry"))).toBe(false);
 		expect(isMemoryDetails(oldV2CompactionDetails())).toBe(false);
+		expect(
+			isObservationsRecordedEntry({
+				...observationsRecordedEntry("legacy-obs", {
+					observations: [observation("aaaaaaaaaaaa")],
+					coversUpToId: "raw-1",
+				}),
+				customType: "om.observations.recorded",
+			}),
+		).toBe(false);
+		expect(
+			isMemoryDetails({
+				...memoryDetails({ fullFold: true }),
+				type: "om.folded",
+			}),
+		).toBe(false);
 	});
 });

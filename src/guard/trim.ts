@@ -213,15 +213,15 @@ const MIN_KEEP = 2_000;
 const MARKER_ROOM = 200;
 const HEAD_SHARE = 0.7;
 const REFLECTION_LINE = /^\[[0-9a-f]{12}\] /;
-const OM_HEADER = "## Reflections";
+const REFLECTIONS_HEADER = "## Reflections";
 
 /** Marker for a cut that drops whole lines (or characters of one line). */
 function cutMarker(lines, chars, id) {
 	return `[… ${lines} lines, ${chars} chars hidden; search them with recall id=${id} grep="<word>" or lines="a-b"]`;
 }
 
-/** Marker for OM reflections dropped from the "## Reflections" section. */
-function omMarker(count, id) {
+/** Marker for reflections dropped from the "## Reflections" section. */
+function reflectionsMarker(count, id) {
 	return `[${count} older reflections hidden; they may hold facts, decisions or codes you need. Search them with recall id=${id} grep="<word>" before saying something is unknown]`;
 }
 
@@ -289,7 +289,7 @@ function cutLinesRaw(text, need, id) {
  * and the indices of all of them. Null when the header is missing or fewer than two reflections exist.
  */
 function findReflections(lines) {
-	const header = lines.indexOf(OM_HEADER);
+	const header = lines.indexOf(REFLECTIONS_HEADER);
 	if (header < 0) return null;
 	let end = header + 1;
 	while (end < lines.length && !lines[end].startsWith("## ")) end++;
@@ -310,7 +310,7 @@ function dropOldestReflections(lines, reflections, need, id) {
 	while (dropped < reflections.length - 1) {
 		removed += lines[reflections[dropped]].length + 1;
 		dropped++;
-		if (removed - omMarker(dropped, id).length - 1 >= need) return { dropped, removed, enough: true };
+		if (removed - reflectionsMarker(dropped, id).length - 1 >= need) return { dropped, removed, enough: true };
 	}
 	return { dropped, removed, enough: false };
 }
@@ -345,7 +345,7 @@ function cutOmSummaryRaw(text, need, id) {
 	const found = findReflections(lines);
 	if (!found) return cutLines(text, need, id);
 	const { dropped, removed, enough } = dropOldestReflections(lines, found.reflections, need, id);
-	const marker = omMarker(dropped, id);
+	const marker = reflectionsMarker(dropped, id);
 	const result = withReflectionMarker(lines, found.first, found.reflections.slice(0, dropped), marker);
 	if (enough) return result;
 	const saved = removed - marker.length - 1;

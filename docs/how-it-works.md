@@ -8,15 +8,15 @@ V3 is ledger-centered: memory state is reconstructed by folding V3 ledger entrie
 
 `src/index.ts` registers one shared runtime and these Pi surfaces:
 
-| Surface | Purpose |
-|---|---|
-| `turn_end` observer trigger | Maybe run the observer in the background. |
-| `turn_end` reflect/drop trigger | Maybe run the due reflector, then run dropper maintenance only after same-run successful reflection. |
+| Surface                            | Purpose                                                                                                                |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `turn_end` observer trigger        | Maybe run the observer in the background.                                                                              |
+| `turn_end` reflect/drop trigger    | Maybe run the due reflector, then run dropper maintenance only after same-run successful reflection.                   |
 | `agent_settled` compaction trigger | Maybe call `ctx.compact()` when idle and over `compactAfterTokens`, after Pi finishes retries and queued continuation. |
-| `session_before_compact` hook | Build the V3 compaction payload deterministically. |
-| `/om:status` | Show ledger counts, drift, progress clocks, and worker state. |
-| `/om:view` | Show visible or full memory content and attempt to copy the rendered memory text. |
-| `recall` tool | Recover source evidence for a memory id. |
+| `session_before_compact` hook      | Build the V3 compaction payload deterministically.                                                                     |
+| `/amnesia:status`                  | Show ledger counts, drift, progress clocks, and worker state.                                                          |
+| `/amnesia:view`                    | Show visible or full memory content and attempt to copy the rendered memory text.                                      |
+| `recall` tool                      | Recover source evidence for a memory id.                                                                               |
 
 ## Lifecycle overview
 
@@ -27,20 +27,20 @@ flowchart TD
     SBC[session_before_compact]
 
     ObsDue{raw tokens since observation coverage<br/>≥ observeAfterTokens?}
-    Observer[Observer model call<br/>append om.observations.recorded]
+    Observer[Observer model call<br/>append amnesia.observations.recorded]
 
     ReflectDropDue{observer not due<br/>and reflection/drop clock due?}
     BothDue{both due?}
     ReflectorOnly{reflector due only?}
-    Reflector[Reflector model call<br/>append om.reflections.recorded]
-    Dropper[Dropper model call<br/>append om.observations.dropped]
+    Reflector[Reflector model call<br/>append amnesia.reflections.recorded]
+    Dropper[Dropper model call<br/>append amnesia.observations.dropped]
 
     CompactDue{raw tokens since compaction<br/>≥ compactAfterTokens<br/>and idle?}
     CompactCall[ctx.compact]
 
     Fold[fold/project V3 ledger]
     Render[render deterministic summary]
-    Details[return om.folded details]
+    Details[return amnesia.folded details]
 
     TE --> ObsDue
     ObsDue -- yes --> Observer
@@ -71,12 +71,12 @@ Memory ledger entries and compaction entries do not add raw-token progress.
 
 Every V3 ledger entry has `data.coversUpToId`. That field is a progress and projection watermark. Worker clocks count raw/source tokens after the latest valid watermark for that worker's ledger type:
 
-| Worker/trigger | Progress source |
-|---|---|
-| Observer | latest `om.observations.recorded.data.coversUpToId` |
-| Reflector | latest `om.reflections.recorded.data.coversUpToId` |
-| Dropper | latest `om.observations.dropped.data.coversUpToId` |
-| Auto-compaction | latest compaction boundary |
+| Worker/trigger  | Progress source                                          |
+| --------------- | -------------------------------------------------------- |
+| Observer        | latest `amnesia.observations.recorded.data.coversUpToId` |
+| Reflector       | latest `amnesia.reflections.recorded.data.coversUpToId`  |
+| Dropper         | latest `amnesia.observations.dropped.data.coversUpToId`  |
+| Auto-compaction | latest compaction boundary                               |
 
 The watermark is also used to decide whether a memory ledger entry belongs to a bounded projection. It is not provenance. Provenance lives in `sourceEntryIds` and `supportingObservationIds`.
 
@@ -85,7 +85,7 @@ The watermark is also used to decide whether a memory ledger entry belongs to a 
 ### Observations recorded
 
 ```ts
-customType: "om.observations.recorded"
+customType: "amnesia.observations.recorded"
 data: {
   observations: Observation[];
   coversUpToId: string;
@@ -96,13 +96,13 @@ Each observation:
 
 ```ts
 type Observation = {
-  id: string;
-  content: string;
-  timestamp: string;
-  relevance: "low" | "medium" | "high" | "critical";
-  sourceEntryIds: string[];
-  tokenCount: number;
-}
+	id: string;
+	content: string;
+	timestamp: string;
+	relevance: "low" | "medium" | "high" | "critical";
+	sourceEntryIds: string[];
+	tokenCount: number;
+};
 ```
 
 The builder rejects empty observation arrays, so no empty progress entries are written.
@@ -110,7 +110,7 @@ The builder rejects empty observation arrays, so no empty progress entries are w
 ### Reflections recorded
 
 ```ts
-customType: "om.reflections.recorded"
+customType: "amnesia.reflections.recorded"
 data: {
   reflections: Reflection[];
   coversUpToId: string;
@@ -121,11 +121,11 @@ Each reflection:
 
 ```ts
 type Reflection = {
-  id: string;
-  content: string;
-  supportingObservationIds: string[];
-  tokenCount: number;
-}
+	id: string;
+	content: string;
+	supportingObservationIds: string[];
+	tokenCount: number;
+};
 ```
 
 The reflector must cite valid active observation ids.
@@ -133,7 +133,7 @@ The reflector must cite valid active observation ids.
 ### Observations dropped
 
 ```ts
-customType: "om.observations.dropped"
+customType: "amnesia.observations.dropped"
 data: {
   observationIds: string[];
   coversUpToId: string;
@@ -146,7 +146,7 @@ Drops are tombstones. They remove ids from active observations but do not delete
 
 ```ts
 details: {
-  type: "om.folded";
+  type: "amnesia.folded";
   version: 1;
   fullFold: boolean;
   observations: Observation[];
@@ -172,7 +172,7 @@ The observer trigger runs on `turn_end`.
 10. Run `runObserver()` in a background task.
 11. Validate source ids returned by the model.
 12. Compute deterministic 12-character ids and per-observation token counts in code.
-13. Append `om.observations.recorded` only if at least one observation was accepted.
+13. Append `amnesia.observations.recorded` only if at least one observation was accepted.
 
 If no observations are generated, the worker writes no entry and does not advance coverage. A later eligible observer run will see a larger range. Deliberate empty runs back off until another `observeAfterTokens` worth of new source tokens arrives, so they do not re-fire every turn. Observer chunks target a fixed 60,000 estimated tokens, oldest-first, so an oversized uncovered span drains in slices; the oldest entry is always included even if it alone exceeds the target, preventing coverage from stalling. API/stream failures surface as `observer failed` / `observer.stream_error` rather than as an empty run.
 
@@ -188,10 +188,10 @@ Reflect/drop also runs on `turn_end`, but only when the observer is not due.
 6. Resolve the model only for stages that are ready to run.
 7. Fold current ledger state.
 8. If reflector is due and observation coverage exists, run the reflector. Each active observation line is annotated with current reflection coverage (`none`, `partial`, or `strong`) so the reflector can review uncovered durable facts without treating coverage as a quota.
-9. Append non-empty `om.reflections.recorded` with `coversUpToId` set to the latest observation coverage marker. Support ids are downstream dropper coverage evidence and should include all and only observations whose durable meaning is preserved with equivalent fidelity.
+9. Append non-empty `amnesia.reflections.recorded` with `coversUpToId` set to the latest observation coverage marker. Support ids are downstream dropper coverage evidence and should include all and only observations whose durable meaning is preserved with equivalent fidelity.
 10. Only after that same-run non-empty reflection append, check whether the folded active observation pool is over `observationsPoolTargetTokens`.
 11. If over target, run the dropper with same-turn reflections available. It computes a maximum drop count from tokens over target converted to an approximate observation count and annotates active observations with reflection coverage tiers (`none`, `partial`, `strong`) for model judgment.
-12. Append non-empty `om.observations.dropped` with `coversUpToId` set to the earlier branch position of latest observation coverage and same-run reflection coverage.
+12. Append non-empty `amnesia.observations.dropped` with `coversUpToId` set to the earlier branch position of latest observation coverage and same-run reflection coverage.
 
 Reflector no-output and reflector failure skip same-turn dropper. Dropper failure does not roll back already-appended reflections.
 
@@ -226,7 +226,7 @@ It does only deterministic work:
 4. Build a compaction projection from branch entries and `firstKeptEntryId`.
 5. Render a summary from projected reflections and observations.
 6. If the summary is empty, return no extension result so Pi uses native compaction.
-7. Otherwise return `{ compaction: { summary, firstKeptEntryId, tokensBefore, details } }` where `details.type` is `om.folded`.
+7. Otherwise return `{ compaction: { summary, firstKeptEntryId, tokensBefore, details } }` where `details.type` is `amnesia.folded`.
 
 It does not:
 
@@ -244,11 +244,11 @@ V3 uses projection helpers so commands, compaction, and recall do not each inven
 
 ### Full projection
 
-Full projection folds valid V3 observations, reflections, and drops from branch root through the requested boundary. Memory entries are included by resolving their `data.coversUpToId` marker against the boundary, not by the physical position of the `om.*` custom entry. Old V2 entries/details, invalid V3-shaped entries, and dangling coverage markers are ignored.
+Full projection folds valid V3 observations, reflections, and drops from branch root through the requested boundary. Memory entries are included by resolving their `data.coversUpToId` marker against the boundary, not by the physical position of the `amnesia.*` custom entry. Old V2 entries/details, invalid V3-shaped entries, and dangling coverage markers are ignored.
 
 ### Visible projection
 
-Visible projection without a boundary reads the latest V3 `om.folded` compaction details. This is what the agent currently sees.
+Visible projection without a boundary reads the latest V3 `amnesia.folded` compaction details. This is what the agent currently sees.
 
 ### Compaction projection
 
@@ -256,7 +256,7 @@ When compaction runs, the projection helper decides whether this compaction is a
 
 ### Diff projection
 
-Diff projection compares visible memory with full memory. `/om:status` uses this to show recorded-vs-visible drift. `/om:status` also reports the visible observation pool separately from the folded active observation pool because compaction pressure and dropper maintenance intentionally use different projections and thresholds.
+Diff projection compares visible memory with full memory. `/amnesia:status` uses this to show recorded-vs-visible drift. `/amnesia:status` also reports the visible observation pool separately from the folded active observation pool because compaction pressure and dropper maintenance intentionally use different projections and thresholds.
 
 ## Summary rendering
 
@@ -273,9 +273,11 @@ Treat these as past records. When entries conflict, the most recent observation 
 When exact source context is needed for precision or traceability, use the recall tool with the relevant observation or reflection id. This is especially useful when a reflection materially affects a decision or is too compressed to continue confidently. Do not use recall as broad search or inject raw source unless it is needed.
 
 ## Reflections
+
 [id] durable reflection
 
 ## Observations
+
 [id] YYYY-MM-DD HH:MM [relevance] timestamped observation
 ```
 
@@ -283,7 +285,7 @@ The renderer is deterministic. It does not call a model and does not rewrite mem
 
 ## Commands
 
-### `/om:status`
+### `/amnesia:status`
 
 Shows:
 
@@ -298,15 +300,15 @@ Shows:
 - worker in-flight flags;
 - last observer and reflect/drop errors.
 
-### `/om:view`
+### `/amnesia:view`
 
-Default mode shows visible memory and attempts to copy the rendered memory text to the clipboard. If no V3 compaction has happened yet, visible memory can be empty because nothing has been folded into `om.folded` details; use `/om:view full` to inspect recorded branch memory before the first compaction.
+Default mode shows visible memory and attempts to copy the rendered memory text to the clipboard. If no V3 compaction has happened yet, visible memory can be empty because nothing has been folded into `amnesia.folded` details; use `/amnesia:view full` to inspect recorded branch memory before the first compaction.
 
-Clipboard copy uses platform clipboard commands (`pbcopy`, `clip`, `wl-copy`, `xclip`, `xsel`, or `termux-clipboard-set`). If copying succeeds, Pi shows `Copied /om:view output to clipboard.` If copying fails, the command still prints the memory view and shows a warning. The clipboard text is only the rendered memory content; it does not include the success/failure line.
+Clipboard copy uses platform clipboard commands (`pbcopy`, `clip`, `wl-copy`, `xclip`, `xsel`, or `termux-clipboard-set`). If copying succeeds, Pi shows `Copied /amnesia:view output to clipboard.` If copying fails, the command still prints the memory view and shows a warning. The clipboard text is only the rendered memory content; it does not include the success/failure line.
 
-### `/om:view full`
+### `/amnesia:view full`
 
-Shows full V3 ledger truth at branch tip and attempts to copy the rendered memory text to the clipboard using the same success/failure behavior as default `/om:view`.
+Shows full V3 ledger truth at branch tip and attempts to copy the rendered memory text to the clipboard using the same success/failure behavior as default `/amnesia:view`.
 
 ## Recall flow
 
@@ -329,7 +331,7 @@ Recall ignores old V2 memory by construction because it indexes only V3 ledger e
 - Observer priority prevents reflect/drop from advancing while source text is due for observation.
 - No-output workers append no empty ledger entries.
 - Invalid source/support/drop ids are filtered or rejected by code.
-- Background worker errors are recorded on runtime state and surfaced in `/om:status`.
+- Background worker errors are recorded on runtime state and surfaced in `/amnesia:status`.
 - Compaction does not wait for background workers; it folds whatever ledger state is already present.
 - Historical or invalid coverage markers are tolerated by progress helpers instead of throwing.
 

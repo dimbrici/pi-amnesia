@@ -3,10 +3,10 @@ import { describe, expect, it, vi } from "vitest";
 import {
 	formatRecallCallForTui,
 	formatRecallRenderedResultForTui,
-	RECALL_OBSERVATION_TOOL_NAME,
-	recallObservationTool,
+	RECALL_TOOL_NAME,
+	recallTool,
 	registerRecallTool,
-} from "../src/tools/recall-observation.js";
+} from "../src/tools/recall.js";
 import {
 	branchSummary,
 	observation,
@@ -30,7 +30,7 @@ function fakeCtx(entries: TestEntry[]) {
 
 async function execute(id: string, entries: TestEntry[]) {
 	const { ctx, getBranch, getEntries } = fakeCtx(entries);
-	const result = await recallObservationTool.execute("tool-1", { id }, undefined, undefined, ctx as never);
+	const result = await recallTool.execute("tool-1", { id }, undefined, undefined, ctx as never);
 	const text = result.content
 		.filter((part): part is { type: "text"; text: string } => part.type === "text")
 		.map((part) => part.text)
@@ -43,12 +43,12 @@ describe("V3 recall tool", () => {
 		const pi = { registerTool: vi.fn() };
 		registerRecallTool(pi as never);
 
-		expect(RECALL_OBSERVATION_TOOL_NAME).toBe("recall");
-		expect(recallObservationTool.name).toBe("recall");
-		expect(recallObservationTool.label).toBe("Recall memory evidence");
+		expect(RECALL_TOOL_NAME).toBe("recall");
+		expect(recallTool.name).toBe("recall");
+		expect(recallTool.label).toBe("Recall memory evidence");
 		expect(formatRecallCallForTui("aaaaaaaaaaaa")).toBe("recall aaaaaaaaaaaa");
-		expect(pi.registerTool).toHaveBeenCalledWith(recallObservationTool);
-		expect(recallObservationTool.parameters.properties).toHaveProperty("grep");
+		expect(pi.registerTool).toHaveBeenCalledWith(recallTool);
+		expect(recallTool.parameters.properties).toHaveProperty("grep");
 	});
 
 	it("renders active observation source evidence", async () => {

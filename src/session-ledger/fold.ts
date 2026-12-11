@@ -1,12 +1,12 @@
 import {
+	AMNESIA_OBSERVATIONS_DROPPED,
+	AMNESIA_OBSERVATIONS_RECORDED,
+	AMNESIA_REFLECTIONS_RECORDED,
 	type Entry,
 	isObservationsDroppedData,
 	isObservationsRecordedData,
 	isReflectionsRecordedData,
 	type Observation,
-	OM_OBSERVATIONS_DROPPED,
-	OM_OBSERVATIONS_RECORDED,
-	OM_REFLECTIONS_RECORDED,
 	type Reflection,
 } from "./types.js";
 
@@ -52,15 +52,15 @@ function applyLedgerEntry(
 	reflectionsById: Map<string, Reflection>,
 	droppedObservationIds: Set<string>,
 ): void {
-	if (isCustomEntry(entry, OM_OBSERVATIONS_RECORDED)) {
+	if (isCustomEntry(entry, AMNESIA_OBSERVATIONS_RECORDED)) {
 		if (isObservationsRecordedData(entry.data)) addFirstById(observationsById, entry.data.observations);
 		return;
 	}
-	if (isCustomEntry(entry, OM_REFLECTIONS_RECORDED)) {
+	if (isCustomEntry(entry, AMNESIA_REFLECTIONS_RECORDED)) {
 		if (isReflectionsRecordedData(entry.data)) addFirstById(reflectionsById, entry.data.reflections);
 		return;
 	}
-	if (isCustomEntry(entry, OM_OBSERVATIONS_DROPPED) && isObservationsDroppedData(entry.data)) {
+	if (isCustomEntry(entry, AMNESIA_OBSERVATIONS_DROPPED) && isObservationsDroppedData(entry.data)) {
 		for (const observationId of entry.data.observationIds) droppedObservationIds.add(observationId);
 	}
 }

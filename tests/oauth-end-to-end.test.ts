@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULTS } from "../src/config.js";
 import { registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
 import { Runtime } from "../src/runtime.js";
-import { OM_OBSERVATIONS_RECORDED } from "../src/session-ledger/index.js";
+import { AMNESIA_OBSERVATIONS_RECORDED } from "../src/session-ledger/index.js";
 import { textCustomMessage } from "./fixtures/session.js";
 
 /**
@@ -233,7 +233,7 @@ describe("OAuth provider end-to-end consolidation", () => {
 		expect(requests[0].headers["x-api-key"]).toBeUndefined();
 
 		// The observation reached the session ledger; nothing was skipped.
-		const recorded = appended.filter((entry) => entry.customType === OM_OBSERVATIONS_RECORDED);
+		const recorded = appended.filter((entry) => entry.customType === AMNESIA_OBSERVATIONS_RECORDED);
 		expect(recorded).toHaveLength(1);
 		expect(recorded[0].data.observations[0].content).toContain("OAuth provider");
 		expect(recorded[0].data.coversUpToId).toBe("raw-1");
@@ -296,7 +296,7 @@ describe("OAuth provider end-to-end consolidation", () => {
 
 		const skipped = notices.find((message) => message.includes("skipped"));
 		expect(skipped).toBe(
-			"Observational memory: observer skipped — authentication failed for provider \"openai-codex\" — OAuth credentials may have expired; run '/login openai-codex' to re-authenticate",
+			"Amnesia: observer skipped — authentication failed for provider \"openai-codex\" — OAuth credentials may have expired; run '/login openai-codex' to re-authenticate",
 		);
 		expect(appended).toEqual([]);
 

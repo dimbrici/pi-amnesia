@@ -12,7 +12,7 @@ import { ObserverStreamError } from "../src/agents/observer/agent.js";
 import { type CatchUpArgs, catchUpObserver } from "../src/hooks/compaction-catch-up.js";
 import { registerCompactionHook } from "../src/hooks/compaction-hook.js";
 import type { Runtime } from "../src/runtime.js";
-import { type Entry, OM_OBSERVATIONS_RECORDED } from "../src/session-ledger/index.js";
+import { AMNESIA_OBSERVATIONS_RECORDED, type Entry } from "../src/session-ledger/index.js";
 import {
 	compactionEntry,
 	observation,
@@ -150,7 +150,7 @@ describe("compaction hook synchronous catch-up", () => {
 				thinkingLevel: "off",
 			}),
 		);
-		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, {
+		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_OBSERVATIONS_RECORDED, {
 			observations: [gapObs],
 			coversUpToId: "a2",
 		});
@@ -161,7 +161,7 @@ describe("compaction hook synchronous catch-up", () => {
 			"cccccccccccc",
 		]);
 		expect(ctx.ui.notify).toHaveBeenCalledWith(
-			"Observational memory: observing 2 unobserved source entries (~37 tokens) before compacting",
+			"Amnesia: observing 2 unobserved source entries (~37 tokens) before compacting",
 			"info",
 		);
 		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("keeping them in context"), "info");
@@ -185,10 +185,7 @@ describe("compaction hook synchronous catch-up", () => {
 
 		expect(pi.appendEntry).not.toHaveBeenCalled();
 		expect(result.compaction.firstKeptEntryId).toBe("a1");
-		expect(ctx.ui.notify).toHaveBeenCalledWith(
-			"Observational memory: catch-up observer failed: Connection error.",
-			"warning",
-		);
+		expect(ctx.ui.notify).toHaveBeenCalledWith("Amnesia: catch-up observer failed: Connection error.", "warning");
 	});
 
 	it("covers one chunk when the chunk cap stops it, then retains the rest", async () => {
@@ -201,7 +198,7 @@ describe("compaction hook synchronous catch-up", () => {
 
 		expect(mockAgents.runObserver).toHaveBeenCalledTimes(1);
 		expect(pi.appendEntry).toHaveBeenCalledWith(
-			OM_OBSERVATIONS_RECORDED,
+			AMNESIA_OBSERVATIONS_RECORDED,
 			expect.objectContaining({ coversUpToId: "t1" }),
 		);
 		// a2 is still unobserved: the cut lands on it and it stays in context.
@@ -286,7 +283,7 @@ describe("catch-up reuses the background fallback model path", () => {
 			headers: { Authorization: "Bearer fb" },
 			thinkingLevel: "high",
 		});
-		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, {
+		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_OBSERVATIONS_RECORDED, {
 			observations: [gapObs],
 			coversUpToId: "a2",
 		});
@@ -375,7 +372,7 @@ describe("catch-up abort, partial recovery, and empty-gap branches", () => {
 
 		const result = (await run("u2")) as CompactionHookOutcome;
 
-		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, {
+		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_OBSERVATIONS_RECORDED, {
 			observations: [partialObs],
 			coversUpToId: "t1",
 		});

@@ -119,7 +119,7 @@ function formatStatusReport(entries: Entry[], runtime: Runtime, contextWindow: n
 
 export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void {
 	pi.registerCommand("amnesia:status", {
-		description: "Show observational memory status",
+		description: "Show amnesia memory status",
 		handler: async (_args, ctx) => {
 			runtime.ensureConfig(ctx.cwd);
 			const entries = ctx.sessionManager.getBranch() as Entry[];

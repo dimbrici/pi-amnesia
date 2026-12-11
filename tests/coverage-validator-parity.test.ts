@@ -2,10 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import { resolveCompactionCut } from "../src/hooks/compaction-hook.js";
 import {
+	AMNESIA_OBSERVATIONS_RECORDED,
 	buildCompactionProjection,
 	type Entry,
 	latestCoverageIndex,
-	OM_OBSERVATIONS_RECORDED,
 	rawTokensSinceObservationCoverage,
 } from "../src/session-ledger/index.js";
 import { observation, observationsRecordedEntry, rawMessage } from "./fixtures/session.js";
@@ -27,7 +27,7 @@ describe("BUG (F-B3): progress.ts accepts a coverage marker the fold rejects", (
 
 	it("does not advance the observation frontier past a marker whose records the fold ignores", () => {
 		// Expected: frontier stays at u1 (index 0), so u2 still counts as unobserved.
-		expect(latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED)).toBe(0);
+		expect(latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED)).toBe(0);
 	});
 
 	it("never lets compaction discard u2 without memory of it", () => {

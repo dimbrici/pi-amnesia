@@ -1,5 +1,6 @@
 import { entryIndexById } from "./progress.js";
 import {
+	AMNESIA_FOLDED,
 	type Entry,
 	isMemoryDetails,
 	isObservationsDroppedEntry,
@@ -7,7 +8,6 @@ import {
 	isReflectionsRecordedEntry,
 	type MemoryDetails,
 	type Observation,
-	OM_FOLDED,
 	type Reflection,
 } from "./types.js";
 
@@ -146,7 +146,7 @@ function projectionFromMemoryDetails(details: MemoryDetails): Projection {
 	};
 }
 
-function latestV3CompactionDetails(entries: Entry[]): MemoryDetails | undefined {
+function latestAmnesiaCompactionDetails(entries: Entry[]): MemoryDetails | undefined {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
 		if (entry.type !== "compaction") continue;
@@ -166,7 +166,7 @@ export function fullProjection(entries: Entry[], upToEntryId?: string): Projecti
 
 export function visibleProjection(entries: Entry[], upToEntryId?: string): Projection {
 	if (!upToEntryId) {
-		const details = latestV3CompactionDetails(entries);
+		const details = latestAmnesiaCompactionDetails(entries);
 		return details ? projectionFromMemoryDetails(details) : { observations: [], reflections: [] };
 	}
 
@@ -212,7 +212,7 @@ export function buildCompactionProjection(
 	const projection = fullFold ? fullProjection(entries, firstKeptEntryId) : normalProjection;
 
 	const details: MemoryDetails = {
-		type: OM_FOLDED,
+		type: AMNESIA_FOLDED,
 		version: 1,
 		fullFold,
 		observations: projection.observations,

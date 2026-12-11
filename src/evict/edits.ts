@@ -1,4 +1,10 @@
-import { compactionRangeStartIndex, isSourceEntry, latestCoverageIndex, OM_OBSERVATIONS_RECORDED, type Entry } from "../session-ledger/index.js";
+import {
+	AMNESIA_OBSERVATIONS_RECORDED,
+	compactionRangeStartIndex,
+	type Entry,
+	isSourceEntry,
+	latestCoverageIndex,
+} from "../session-ledger/index.js";
 import { estimateEntryTokens, estimateStringTokens } from "../tokens.js";
 
 /** The replacement a context_edit carries: null omits the target, otherwise its content replaces the target's. */
@@ -22,14 +28,18 @@ export function latestEdits(entries: Entry[]): Map<string, EditReplacement> {
 type ToolMessage = { role?: unknown; toolName?: unknown; content?: unknown; output?: unknown; command?: unknown };
 
 function messageOf(entry: Entry): ToolMessage | undefined {
-	return entry.type === "message" && entry.message && typeof entry.message === "object" ? (entry.message as ToolMessage) : undefined;
+	return entry.type === "message" && entry.message && typeof entry.message === "object"
+		? (entry.message as ToolMessage)
+		: undefined;
 }
 
 function textOfContent(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
 	return content
-		.filter((block): block is { type: "text"; text: string } => block?.type === "text" && typeof block.text === "string")
+		.filter(
+			(block): block is { type: "text"; text: string } => block?.type === "text" && typeof block.text === "string",
+		)
 		.map((block) => block.text)
 		.join("\n");
 }
@@ -42,7 +52,10 @@ export function toolOutputOf(entry: Entry): { toolName: string; text: string } |
 	const message = messageOf(entry);
 	if (!message) return undefined;
 	if (message.role === "toolResult") {
-		return { toolName: typeof message.toolName === "string" ? message.toolName : "tool", text: textOfContent(message.content) };
+		return {
+			toolName: typeof message.toolName === "string" ? message.toolName : "tool",
+			text: textOfContent(message.content),
+		};
 	}
 	if (message.role === "bashExecution" && typeof message.output === "string") {
 		return { toolName: "bash", text: message.output };
@@ -74,7 +87,7 @@ export function editedEntryTokens(entry: Entry, edits: Map<string, EditReplaceme
  */
 export function observedContextTokensSinceLastCompaction(entries: Entry[]): number {
 	const start = compactionRangeStartIndex(entries);
-	const coverageIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+	const coverageIndex = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
 	if (coverageIndex < start) return 0;
 	const edits = latestEdits(entries);
 	let total = 0;

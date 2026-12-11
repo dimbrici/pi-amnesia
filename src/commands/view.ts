@@ -1,13 +1,13 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { Runtime } from "../runtime.js";
 import { copyTextToClipboard } from "../clipboard.js";
+import type { Runtime } from "../runtime.js";
 import {
+	type Entry,
 	fullProjection,
 	observationToSummaryLine,
+	type Projection,
 	reflectionToSummaryLine,
 	visibleProjection,
-	type Entry,
-	type Projection,
 } from "../session-ledger/index.js";
 
 function firstArg(args: unknown): string | undefined {
@@ -42,7 +42,7 @@ export function registerViewCommand(pi: ExtensionAPI, runtime: Runtime, options:
 	const copyToClipboard = options.copyToClipboard ?? copyTextToClipboard;
 
 	pi.registerCommand("amnesia:view", {
-		description: "Print and copy observational memory content (visible by default, full for recorded memory)",
+		description: "Print and copy amnesia memory content (visible by default, full for recorded memory)",
 		handler: async (args, ctx) => {
 			runtime.ensureConfig(ctx.cwd);
 			const entries = ctx.sessionManager.getBranch() as Entry[];

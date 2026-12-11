@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { runObserver } from "../src/agents/observer/agent.js";
 import { DEFAULTS } from "../src/config.js";
 import { registerCompactionHook } from "../src/hooks/compaction-hook.js";
-import { OM_OBSERVATIONS_RECORDED } from "../src/session-ledger/index.js";
+import { AMNESIA_OBSERVATIONS_RECORDED } from "../src/session-ledger/index.js";
 import { observation, observationsRecordedEntry, rawMessage, type TestEntry } from "./fixtures/session.js";
 
 function assistant(id: string, text: string): TestEntry {
@@ -114,7 +114,7 @@ describe("BUG: an observer run that fails mid-chunk is recorded as covering the 
 			ctx,
 		);
 
-		const appended = pi.appendEntry.mock.calls.filter(([type]) => type === OM_OBSERVATIONS_RECORDED);
+		const appended = pi.appendEntry.mock.calls.filter(([type]) => type === AMNESIA_OBSERVATIONS_RECORDED);
 		expect(appended).toHaveLength(1);
 		const data = appended[0][1] as { coversUpToId: string; observations: { sourceEntryIds: string[] }[] };
 		// The only recorded observation is about u1, from the turn before the failure.
@@ -177,7 +177,7 @@ describe("BUG (same root cause, background path): runObserverStage appends cover
 			sessionManager: { getBranch: () => entries },
 		};
 		await runConsolidationPipeline(pi as any, runtime, ctx as any);
-		const appended = pi.appendEntry.mock.calls.filter(([type]) => type === OM_OBSERVATIONS_RECORDED);
+		const appended = pi.appendEntry.mock.calls.filter(([type]) => type === AMNESIA_OBSERVATIONS_RECORDED);
 		expect(appended).toHaveLength(1);
 		const data = appended[0][1] as { coversUpToId: string };
 		expect(["u1", "a1"]).toContain(data.coversUpToId);

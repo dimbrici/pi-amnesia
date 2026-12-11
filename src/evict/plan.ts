@@ -1,11 +1,11 @@
 import {
+	AMNESIA_OBSERVATIONS_RECORDED,
 	compactionRangeStartIndex,
 	type Entry,
 	fullProjection,
 	isSourceEntry,
 	latestCoverageIndex,
 	type Observation,
-	OM_OBSERVATIONS_RECORDED,
 } from "../session-ledger/index.js";
 import { estimateEntryTokens, estimateStringTokens } from "../tokens.js";
 import { editedEntryTokens, latestEdits, toolOutputOf } from "./edits.js";
@@ -133,7 +133,7 @@ export function planEvictions(entries: Entry[], options: EvictionOptions): Evict
 	}
 
 	const limit = Math.min(
-		latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) + 1,
+		latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED) + 1,
 		protectedFrom(entries, options.protectTurns),
 	);
 	const bySource = observationsBySource(entries);

@@ -6,11 +6,20 @@ import {
 	observation,
 	observationsRecordedEntry,
 	rawMessage,
-	textCustomMessage,
 	type TestEntry,
+	textCustomMessage,
 } from "./fixtures/session.js";
 
-function captureHandler(args: { compactAfterTokens?: number; compactAfterTokensMode?: "calibrated" | "ratio"; compactAfterTokensRatio?: number; passive?: boolean; compactInFlight?: boolean; piAutoCompactionEnabled?: boolean } = {}) {
+function captureHandler(
+	args: {
+		compactAfterTokens?: number;
+		compactAfterTokensMode?: "calibrated" | "ratio";
+		compactAfterTokensRatio?: number;
+		passive?: boolean;
+		compactInFlight?: boolean;
+		piAutoCompactionEnabled?: boolean;
+	} = {},
+) {
 	let handler: ((event: unknown, ctx: unknown) => void) | undefined;
 	const pi = {
 		on: vi.fn((name: string, cb: typeof handler) => {
@@ -63,7 +72,10 @@ function covered(branch: TestEntry[], coversUpToId?: string): TestEntry[] {
 	if (!target) throw new Error("branch has no source entry to cover");
 	return [
 		...branch,
-		observationsRecordedEntry(`om-cov-${target}`, { observations: [observation("aaaaaaaaaaaa")], coversUpToId: target }),
+		observationsRecordedEntry(`om-cov-${target}`, {
+			observations: [observation("aaaaaaaaaaaa")],
+			coversUpToId: target,
+		}),
 	];
 }
 
@@ -100,7 +112,7 @@ describe("V3 compaction trigger", () => {
 
 		expect(ctx.compact).toHaveBeenCalledTimes(1);
 		expect(ctx.ui.notify).toHaveBeenCalledWith(
-			"Observational memory: compaction threshold reached (~3 observed source tokens); triggering compaction",
+			"Amnesia: compaction threshold reached (~3 observed source tokens); triggering compaction",
 			"info",
 		);
 	});
@@ -148,7 +160,7 @@ describe("V3 compaction trigger", () => {
 		expect(ctx.compact).not.toHaveBeenCalled();
 		expect(runtime.compactInFlight).toBe(false);
 		expect(ctx.ui.notify).toHaveBeenCalledWith(
-			"Observational memory: compaction deferred — agent became busy before compaction",
+			"Amnesia: compaction deferred — agent became busy before compaction",
 			"info",
 		);
 	});
@@ -163,7 +175,7 @@ describe("V3 compaction trigger", () => {
 		expect(ctx.compact).not.toHaveBeenCalled();
 		expect(runtime.compactInFlight).toBe(false);
 		expect(ctx.ui.notify).toHaveBeenCalledWith(
-			"Observational memory: compaction skipped — another compaction already ran before deferred compaction",
+			"Amnesia: compaction skipped — another compaction already ran before deferred compaction",
 			"info",
 		);
 	});
@@ -351,10 +363,7 @@ describe("V3 compaction trigger", () => {
 	it("does not compact when observation coverage has not reached the threshold", async () => {
 		const { handler, runtime } = captureHandler({ compactAfterTokens: 3 });
 		// 4 raw tokens in total, but only the first entry (1 token) is observed.
-		const branch = covered([
-			textCustomMessage("raw-1", "aaaa"),
-			textCustomMessage("raw-2", "aaaaaaaaaaaa"),
-		], "raw-1");
+		const branch = covered([textCustomMessage("raw-1", "aaaa"), textCustomMessage("raw-2", "aaaaaaaaaaaa")], "raw-1");
 		const ctx = fakeCtx([branch]);
 
 		handler(agentSettled(), ctx);
@@ -393,10 +402,7 @@ describe("V3 compaction trigger", () => {
 
 	it("compacts once coverage catches up with the retained tail", async () => {
 		const { handler } = captureHandler({ compactAfterTokens: 3 });
-		const branch = covered([
-			textCustomMessage("raw-1", "aaaa"),
-			textCustomMessage("raw-2", "aaaaaaaaaaaa"),
-		]);
+		const branch = covered([textCustomMessage("raw-1", "aaaa"), textCustomMessage("raw-2", "aaaaaaaaaaaa")]);
 		const ctx = fakeCtx([branch]);
 
 		handler(agentSettled(), ctx);
@@ -416,7 +422,7 @@ describe("V3 compaction trigger", () => {
 
 		expect(ctx.compact).toHaveBeenCalledTimes(1);
 		expect(ctx.ui.notify).toHaveBeenCalledWith(
-			"Observational memory: compaction threshold reached (~3 estimated source tokens); triggering compaction",
+			"Amnesia: compaction threshold reached (~3 estimated source tokens); triggering compaction",
 			"info",
 		);
 	});
