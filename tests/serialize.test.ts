@@ -35,16 +35,15 @@ describe("renderRecallSourceEntry", () => {
 		expect(renderRecallSourceEntry(entry)).toBe("[User @ Unknown time]: hi");
 	});
 
-	it("replaces non-text user blocks with a placeholder", () => {
+	it("replaces non-text and non-object user blocks with a placeholder", () => {
 		const entry = message("u1", {
 			role: "user",
-			content: [
-				{ type: "text", text: "look" },
-				{ type: "image", data: "AAAA" },
-			],
+			content: [{ type: "text", text: "look" }, { type: "image", data: "AAAA" }, null],
 		});
 
-		expect(untimed(renderRecallSourceEntry(entry))).toBe("[User @ <time>]: look\n[non-text content omitted]");
+		expect(untimed(renderRecallSourceEntry(entry))).toBe(
+			"[User @ <time>]: look\n[non-text content omitted]\n[non-text content omitted]",
+		);
 	});
 
 	it("renders assistant thinking, tool calls and text in order, and drops redacted thinking", () => {

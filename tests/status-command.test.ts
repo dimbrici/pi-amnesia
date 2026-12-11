@@ -9,11 +9,11 @@ import {
 	observationsRecordedEntry,
 	oldV2CompactionDetails,
 	oldV2ObservationEntry,
+	rawMessage,
 	reflection,
 	reflectionsRecordedEntry,
-	rawMessage,
-	textCustomMessage,
 	type TestEntry,
+	textCustomMessage,
 } from "./fixtures/session.js";
 
 function setup(args: { entries: TestEntry[]; runtime?: Partial<any>; model?: unknown; contextUsage?: unknown }) {
@@ -69,6 +69,8 @@ describe("V3 /amnesia:status", () => {
 		expect(output).toContain("Reflections:  0 recorded / 0 visible");
 		expect(output).toContain("Next observation:");
 		expect(output).toContain("Next compaction:");
+		expect(output).not.toContain("── In flight ──");
+		expect(output).not.toContain("── Last error ──");
 		expect(output).not.toContain("Visible:");
 		expect(output).not.toContain("Drift:");
 		expect(output).not.toContain("committed");
@@ -83,7 +85,10 @@ describe("V3 /amnesia:status", () => {
 			textCustomMessage("raw-1", "aaaa"),
 			oldV2ObservationEntry("v2-obs"),
 			compactionEntry("cmp-v2", { firstKeptEntryId: "raw-1", details: oldV2CompactionDetails() }),
-			compactionEntry("cmp-visible", { firstKeptEntryId: "raw-1", details: memoryDetails({ observations: [obsA], reflections: [] }) }),
+			compactionEntry("cmp-visible", {
+				firstKeptEntryId: "raw-1",
+				details: memoryDetails({ observations: [obsA], reflections: [] }),
+			}),
 			observationsRecordedEntry("om-obs", { observations: [obsA, obsB], coversUpToId: "raw-1" }),
 			reflectionsRecordedEntry("om-ref", { reflections: [ref], coversUpToId: "om-obs" }),
 			observationsDroppedEntry("om-drop", { observationIds: ["aaaaaaaaaaaa"], coversUpToId: "om-ref" }),
@@ -111,7 +116,10 @@ describe("V3 /amnesia:status", () => {
 			observationsRecordedEntry("om-obs", { observations: [obs], coversUpToId: "raw-1" }),
 			reflectionsRecordedEntry("om-ref", { reflections: [ref], coversUpToId: "raw-1" }),
 			textCustomMessage("raw-2", "bbbbbbbb"),
-			compactionEntry("cmp", { firstKeptEntryId: "raw-2", details: memoryDetails({ observations: [obs], reflections: [ref] }) }),
+			compactionEntry("cmp", {
+				firstKeptEntryId: "raw-2",
+				details: memoryDetails({ observations: [obs], reflections: [ref] }),
+			}),
 		];
 
 		const output = await setup({ entries }).run();
@@ -181,7 +189,14 @@ describe("V3 /amnesia:status", () => {
 		const output = await setup({
 			entries: [],
 			runtime: {
-				config: { observeAfterTokens: 10, reflectAfterTokens: 20, compactAfterTokens: 30, observationsPoolMaxTokens: 40, observationsPoolTargetTokens: 20, passive: true },
+				config: {
+					observeAfterTokens: 10,
+					reflectAfterTokens: 20,
+					compactAfterTokens: 30,
+					observationsPoolMaxTokens: 40,
+					observationsPoolTargetTokens: 20,
+					passive: true,
+				},
 				consolidationInFlight: true,
 				consolidationPhase: "reflector",
 				compactInFlight: true,

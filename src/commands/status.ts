@@ -5,14 +5,14 @@ import { compactionProgress as compactionProgressFor, progressLabel } from "../h
 import type { Runtime } from "../runtime.js";
 import {
 	diffProjection,
+	type Entry,
 	foldLedger,
 	fullProjection,
 	observedTokensSinceLastCompaction,
+	observedTokensSinceReflectionCoverage,
 	rawTokensSinceLastCompaction,
 	rawTokensSinceObservationCoverage,
-	observedTokensSinceReflectionCoverage,
 	visibleProjection,
-	type Entry,
 } from "../session-ledger/index.js";
 
 function pct(current: number, total: number): number {
@@ -36,80 +36,95 @@ function appendSuffixes(line: string, suffixes: (string | undefined)[]): string 
 	return rendered.length > 0 ? `${line} ${rendered.join(" ")}` : line;
 }
 
+function formatPassiveLines(passive: boolean): string[] {
+	if (!passive) return [];
+	return [
+		"── Mode ──",
+		"Passive: automatic memory workers and auto-compaction disabled; manual/Pi compaction, commands, and recall remain active",
+		"",
+	];
+}
+
+function formatTitledSection(title: string, items: string[]): string[] {
+	return items.length > 0 ? ["", `── ${title} ──`, ...items] : [];
+}
+
+function formatInFlightLines(runtime: Runtime): string[] {
+	const items: string[] = [];
+	if (runtime.consolidationInFlight) {
+		const phase = runtime.consolidationPhase ? ` (${runtime.consolidationPhase})` : "";
+		items.push(`Consolidation: running${phase}`);
+	}
+	if (runtime.compactInFlight) items.push("Auto-compaction: running");
+	if (runtime.compactHookInFlight) items.push("Compaction hook: running");
+	return formatTitledSection("In flight", items);
+}
+
+function formatLastErrorLines(runtime: Runtime): string[] {
+	const items: string[] = [];
+	if (runtime.lastObserverError) items.push(`Observer: ${runtime.lastObserverError}`);
+	if (runtime.lastReflectorError) items.push(`Reflector: ${runtime.lastReflectorError}`);
+	if (runtime.lastDropperError) items.push(`Dropper: ${runtime.lastDropperError}`);
+	return formatTitledSection("Last error", items);
+}
+
+function formatStatusReport(entries: Entry[], runtime: Runtime, contextWindow: number | undefined): string {
+	const folded = foldLedger(entries);
+	const visible = visibleProjection(entries);
+	const full = fullProjection(entries);
+	const drift = diffProjection(visible, full);
+
+	const visibleObservationTokens = tokenSum(visible.observations);
+	const visibleReflectionTokens = tokenSum(visible.reflections);
+	const activeObservationPool = observationPoolMetrics(
+		folded.activeObservations,
+		runtime.config.observationsPoolTargetTokens,
+	);
+	const observationLine = appendSuffixes(
+		`Observations: ${folded.observations.length} recorded / ${folded.droppedObservationIds.size} dropped / ${folded.activeObservations.length} active / ${visible.observations.length} visible`,
+		[addedSuffix(drift.observationsOnlyInFull.length), removedSuffix(drift.droppedOnlyInFull.length)],
+	);
+	const reflectionLine = appendSuffixes(
+		`Reflections:  ${folded.reflections.length} recorded / ${visible.reflections.length} visible`,
+		[addedSuffix(drift.reflectionsOnlyInFull.length)],
+	);
+	const obsProgress = rawTokensSinceObservationCoverage(entries);
+	const reflectionProgress = observedTokensSinceReflectionCoverage(entries);
+	const compactionProgress = compactionProgressFor(runtime, entries);
+	const unobservedSinceCompaction = Math.max(
+		0,
+		rawTokensSinceLastCompaction(entries) - observedTokensSinceLastCompaction(entries),
+	);
+	const compactThreshold = resolveCompactAfterTokens(runtime.config, contextWindow);
+
+	const lines = [
+		...formatPassiveLines(runtime.config.passive === true),
+		"── Memory ──",
+		observationLine,
+		reflectionLine,
+		"",
+		"── Activity ──",
+		`Next observation: ~${obsProgress.toLocaleString()} / ${runtime.config.observeAfterTokens.toLocaleString()} tokens (${pct(obsProgress, runtime.config.observeAfterTokens)}%)`,
+		`Next reflection:  ~${reflectionProgress.toLocaleString()} / ${runtime.config.reflectAfterTokens.toLocaleString()} observed tokens (${pct(reflectionProgress, runtime.config.reflectAfterTokens)}%)`,
+		`Next compaction:  ~${compactionProgress.toLocaleString()} / ${compactThreshold.toLocaleString()} ${progressLabel(runtime)} source tokens (${pct(compactionProgress, compactThreshold)}%)`,
+		`Observer backlog: ~${unobservedSinceCompaction.toLocaleString()} unobserved source tokens since the compaction boundary`,
+		`Visible observation pool: ~${visibleObservationTokens.toLocaleString()} / ${runtime.config.observationsPoolMaxTokens.toLocaleString()} tokens (${pct(visibleObservationTokens, runtime.config.observationsPoolMaxTokens)}%)`,
+		`Active observation pool: ~${activeObservationPool.observationTokens.toLocaleString()} / ${runtime.config.observationsPoolTargetTokens.toLocaleString()} target tokens (${pct(activeObservationPool.observationTokens, runtime.config.observationsPoolTargetTokens)}%)`,
+		`Reflection pool:         ~${visibleReflectionTokens.toLocaleString()} tokens`,
+		...formatInFlightLines(runtime),
+		...formatLastErrorLines(runtime),
+	];
+	return lines.join("\n");
+}
+
 export function registerStatusCommand(pi: ExtensionAPI, runtime: Runtime): void {
 	pi.registerCommand("amnesia:status", {
 		description: "Show observational memory status",
 		handler: async (_args, ctx) => {
 			runtime.ensureConfig(ctx.cwd);
 			const entries = ctx.sessionManager.getBranch() as Entry[];
-			const folded = foldLedger(entries);
-			const visible = visibleProjection(entries);
-			const full = fullProjection(entries);
-			const drift = diffProjection(visible, full);
-
-			const visibleObservationTokens = tokenSum(visible.observations);
-			const visibleReflectionTokens = tokenSum(visible.reflections);
-			const activeObservationPool = observationPoolMetrics(folded.activeObservations, runtime.config.observationsPoolTargetTokens);
-			const observationLine = appendSuffixes(
-				`Observations: ${folded.observations.length} recorded / ${folded.droppedObservationIds.size} dropped / ${folded.activeObservations.length} active / ${visible.observations.length} visible`,
-				[
-					addedSuffix(drift.observationsOnlyInFull.length),
-					removedSuffix(drift.droppedOnlyInFull.length),
-				],
-			);
-			const reflectionLine = appendSuffixes(
-				`Reflections:  ${folded.reflections.length} recorded / ${visible.reflections.length} visible`,
-				[addedSuffix(drift.reflectionsOnlyInFull.length)],
-			);
-			const obsProgress = rawTokensSinceObservationCoverage(entries);
-			const reflectionProgress = observedTokensSinceReflectionCoverage(entries);
-			const compactionProgress = compactionProgressFor(runtime, entries);
-			const unobservedSinceCompaction = Math.max(0, rawTokensSinceLastCompaction(entries) - observedTokensSinceLastCompaction(entries));
 			const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : undefined;
-			const compactThreshold = resolveCompactAfterTokens(runtime.config, contextWindow);
-
-			const passiveLines = runtime.config.passive === true
-				? [
-					"── Mode ──",
-					"Passive: automatic memory workers and auto-compaction disabled; manual/Pi compaction, commands, and recall remain active",
-					"",
-				]
-				: [];
-
-			const lines = [
-				...passiveLines,
-				"── Memory ──",
-				observationLine,
-				reflectionLine,
-				"",
-				"── Activity ──",
-				`Next observation: ~${obsProgress.toLocaleString()} / ${runtime.config.observeAfterTokens.toLocaleString()} tokens (${pct(obsProgress, runtime.config.observeAfterTokens)}%)`,
-				`Next reflection:  ~${reflectionProgress.toLocaleString()} / ${runtime.config.reflectAfterTokens.toLocaleString()} observed tokens (${pct(reflectionProgress, runtime.config.reflectAfterTokens)}%)`,
-				`Next compaction:  ~${compactionProgress.toLocaleString()} / ${compactThreshold.toLocaleString()} ${progressLabel(runtime)} source tokens (${pct(compactionProgress, compactThreshold)}%)`,
-				`Observer backlog: ~${unobservedSinceCompaction.toLocaleString()} unobserved source tokens since the compaction boundary`,
-				`Visible observation pool: ~${visibleObservationTokens.toLocaleString()} / ${runtime.config.observationsPoolMaxTokens.toLocaleString()} tokens (${pct(visibleObservationTokens, runtime.config.observationsPoolMaxTokens)}%)`,
-				`Active observation pool: ~${activeObservationPool.observationTokens.toLocaleString()} / ${runtime.config.observationsPoolTargetTokens.toLocaleString()} target tokens (${pct(activeObservationPool.observationTokens, runtime.config.observationsPoolTargetTokens)}%)`,
-				`Reflection pool:         ~${visibleReflectionTokens.toLocaleString()} tokens`,
-			];
-
-			if (runtime.consolidationInFlight || runtime.compactInFlight || runtime.compactHookInFlight) {
-				lines.push("", "── In flight ──");
-				if (runtime.consolidationInFlight) {
-					const phase = runtime.consolidationPhase ? ` (${runtime.consolidationPhase})` : "";
-					lines.push(`Consolidation: running${phase}`);
-				}
-				if (runtime.compactInFlight) lines.push("Auto-compaction: running");
-				if (runtime.compactHookInFlight) lines.push("Compaction hook: running");
-			}
-
-			if (runtime.lastObserverError || runtime.lastReflectorError || runtime.lastDropperError) {
-				lines.push("", "── Last error ──");
-				if (runtime.lastObserverError) lines.push(`Observer: ${runtime.lastObserverError}`);
-				if (runtime.lastReflectorError) lines.push(`Reflector: ${runtime.lastReflectorError}`);
-				if (runtime.lastDropperError) lines.push(`Dropper: ${runtime.lastDropperError}`);
-			}
-
-			ctx.ui.notify(lines.join("\n"), "info");
+			ctx.ui.notify(formatStatusReport(entries, runtime, contextWindow), "info");
 		},
 	});
 }

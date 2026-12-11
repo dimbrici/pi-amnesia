@@ -21,20 +21,23 @@ function observationLineTokenCount(observation) {
     `[${observation.id}] ${observation.timestamp} [${observation.relevance}] ${observation.content}`
   );
 }
+function estimateCustomContentTokens(content) {
+  if (typeof content === "string") return estimateStringTokens(content);
+  if (!Array.isArray(content)) return 0;
+  let total = 0;
+  for (const block of content) {
+    if (block?.type === "text" && typeof block.text === "string") {
+      total += estimateStringTokens(block.text);
+    }
+  }
+  return total;
+}
 function estimateEntryTokens(entry) {
   if (entry.type === "message" && entry.message) {
     return estimateMessageTokens(entry.message);
   }
   if (entry.type === "custom_message" && entry.content) {
-    const content = entry.content;
-    if (typeof content === "string") return estimateStringTokens(content);
-    if (Array.isArray(content)) {
-      let total = 0;
-      for (const block of content) {
-        if (block.type === "text" && block.text) total += estimateStringTokens(block.text);
-      }
-      return total;
-    }
+    return estimateCustomContentTokens(entry.content);
   }
   if (entry.type === "branch_summary" && typeof entry.summary === "string") {
     return estimateStringTokens(entry.summary);
@@ -123,36 +126,51 @@ function resolveCompactAfterTokens(config, contextWindow) {
 }
 var COMPACTION_RETAINED_FALLBACK_MAX_TOKENS = 6e4;
 var COMPACTION_RETAINED_CONTEXT_RATIO = 0.5;
-function resolveCompactionMaxRetainedTokens(config, contextWindow) {
-  if (config.compactionMaxRetainedTokens !== void 0 && config.compactionMaxRetainedTokens > 0) {
-    return config.compactionMaxRetainedTokens;
-  }
+function resolveContextBudget(options) {
+  const { explicit, contextWindow, ratio, fallback } = options;
+  if (explicit !== void 0 && explicit > 0) return explicit;
   if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-    return Math.max(1, Math.floor(contextWindow * COMPACTION_RETAINED_CONTEXT_RATIO));
+    return Math.max(1, Math.floor(contextWindow * ratio));
   }
-  return COMPACTION_RETAINED_FALLBACK_MAX_TOKENS;
+  return fallback;
+}
+function resolveCompactionMaxRetainedTokens(config, contextWindow) {
+  return resolveContextBudget({
+    explicit: config.compactionMaxRetainedTokens,
+    contextWindow,
+    ratio: COMPACTION_RETAINED_CONTEXT_RATIO,
+    fallback: COMPACTION_RETAINED_FALLBACK_MAX_TOKENS
+  });
 }
 var COMPACTION_SUMMARY_FALLBACK_MAX_TOKENS = 8e3;
 var COMPACTION_SUMMARY_CONTEXT_RATIO = 0.125;
 function resolveCompactionSummaryMaxTokens(config, contextWindow) {
-  if (config.compactionSummaryMaxTokens !== void 0 && config.compactionSummaryMaxTokens > 0) {
-    return config.compactionSummaryMaxTokens;
-  }
-  if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-    return Math.max(1, Math.floor(contextWindow * COMPACTION_SUMMARY_CONTEXT_RATIO));
-  }
-  return COMPACTION_SUMMARY_FALLBACK_MAX_TOKENS;
+  return resolveContextBudget({
+    explicit: config.compactionSummaryMaxTokens,
+    contextWindow,
+    ratio: COMPACTION_SUMMARY_CONTEXT_RATIO,
+    fallback: COMPACTION_SUMMARY_FALLBACK_MAX_TOKENS
+  });
 }
 var WORKER_MEMORY_FALLBACK_MAX_TOKENS = 16e3;
 var WORKER_MEMORY_CONTEXT_RATIO = 0.25;
 function resolveWorkerMemoryMaxTokens(config, contextWindow) {
-  if (config.workerMemoryMaxTokens !== void 0 && config.workerMemoryMaxTokens > 0) return config.workerMemoryMaxTokens;
-  if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-    return Math.max(1, Math.floor(contextWindow * WORKER_MEMORY_CONTEXT_RATIO));
-  }
-  return WORKER_MEMORY_FALLBACK_MAX_TOKENS;
+  return resolveContextBudget({
+    explicit: config.workerMemoryMaxTokens,
+    contextWindow,
+    ratio: WORKER_MEMORY_CONTEXT_RATIO,
+    fallback: WORKER_MEMORY_FALLBACK_MAX_TOKENS
+  });
 }
-var THINKING_LEVEL_VALUES = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+var THINKING_LEVEL_VALUES = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max"
+];
 var OBSERVER_CHUNK_FALLBACK_MAX_TOKENS = 6e4;
 var OBSERVER_CHUNK_MIN_TOKENS = 256;
 var OBSERVER_CHUNK_CONTEXT_RATIO = 0.2;
@@ -161,10 +179,7 @@ function resolveObserverChunkMaxTokens(config, contextWindow) {
     return Math.max(OBSERVER_CHUNK_MIN_TOKENS, config.observerChunkMaxTokens);
   }
   if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-    return Math.max(
-      OBSERVER_CHUNK_MIN_TOKENS,
-      Math.floor(contextWindow * OBSERVER_CHUNK_CONTEXT_RATIO)
-    );
+    return Math.max(OBSERVER_CHUNK_MIN_TOKENS, Math.floor(contextWindow * OBSERVER_CHUNK_CONTEXT_RATIO));
   }
   return OBSERVER_CHUNK_FALLBACK_MAX_TOKENS;
 }
@@ -206,49 +221,59 @@ function normalizeModel(value) {
   if (isThinkingLevel(value.thinking)) model.thinking = value.thinking;
   return model;
 }
+var POSITIVE_INTEGER_KEYS = [
+  "observeAfterTokens",
+  "reflectAfterTokens",
+  "observerChunkMaxTokens",
+  "compactAfterTokens",
+  "compactionMaxRetainedTokens",
+  "compactionSummaryMaxTokens",
+  "workerMemoryMaxTokens",
+  "observationsPoolMaxTokens",
+  "observationsPoolTargetTokens",
+  "agentMaxTurns",
+  "agentMaxTokens",
+  "evictAboveTokens",
+  "evictTargetTokens",
+  "evictMinTokens"
+];
+var NON_NEGATIVE_INTEGER_KEYS = ["compactionCatchUpMaxChunks", "evictProtectTurns", "guardTargetChars"];
+var BOOLEAN_KEYS = ["consolidateWhenIdle", "showWorkerNotifications", "passive", "evict", "debugLog"];
+function copyPositiveIntegers(value, target) {
+  for (const key of POSITIVE_INTEGER_KEYS) {
+    const normalizedValue = positiveIntegerOrUndefined(value[key]);
+    if (normalizedValue !== void 0) target[key] = normalizedValue;
+  }
+}
+function copyNonNegativeIntegers(value, target) {
+  for (const key of NON_NEGATIVE_INTEGER_KEYS) {
+    const n = value[key];
+    if (typeof n === "number" && Number.isInteger(n) && n >= 0) target[key] = n;
+  }
+}
+function copyBooleans(value, target) {
+  for (const key of BOOLEAN_KEYS) {
+    const flag = value[key];
+    if (typeof flag === "boolean") target[key] = flag;
+  }
+}
+function copyConfiguredModels(value, target) {
+  const model = normalizeModel(value.model);
+  if (model) target.model = model;
+  const fallbackModel = normalizeModel(value.fallbackModel);
+  if (fallbackModel) target.fallbackModel = fallbackModel;
+}
 function normalizeSettingsConfig(value) {
   const normalized = {};
-  const numberKeys = [
-    "observeAfterTokens",
-    "reflectAfterTokens",
-    "observerChunkMaxTokens",
-    "compactAfterTokens",
-    "compactionMaxRetainedTokens",
-    "compactionSummaryMaxTokens",
-    "workerMemoryMaxTokens",
-    "observationsPoolMaxTokens",
-    "observationsPoolTargetTokens",
-    "agentMaxTurns",
-    "agentMaxTokens",
-    "evictAboveTokens",
-    "evictTargetTokens",
-    "evictMinTokens"
-  ];
-  for (const key of numberKeys) {
-    const normalizedValue = positiveIntegerOrUndefined(value[key]);
-    if (normalizedValue !== void 0) normalized[key] = normalizedValue;
-  }
-  if (Number.isInteger(value.compactionCatchUpMaxChunks) && value.compactionCatchUpMaxChunks >= 0) {
-    normalized.compactionCatchUpMaxChunks = value.compactionCatchUpMaxChunks;
-  }
+  copyPositiveIntegers(value, normalized);
+  copyNonNegativeIntegers(value, normalized);
+  copyBooleans(value, normalized);
+  copyConfiguredModels(value, normalized);
   if (isCompactAfterTokensMode(value.compactAfterTokensMode)) {
     normalized.compactAfterTokensMode = value.compactAfterTokensMode;
   }
   const ratio = validRatioOrUndefined(value.compactAfterTokensRatio);
   if (ratio !== void 0) normalized.compactAfterTokensRatio = ratio;
-  if (typeof value.consolidateWhenIdle === "boolean") normalized.consolidateWhenIdle = value.consolidateWhenIdle;
-  if (typeof value.showWorkerNotifications === "boolean") normalized.showWorkerNotifications = value.showWorkerNotifications;
-  if (typeof value.passive === "boolean") normalized.passive = value.passive;
-  if (typeof value.evict === "boolean") normalized.evict = value.evict;
-  for (const key of ["evictProtectTurns", "guardTargetChars"]) {
-    const n = value[key];
-    if (Number.isInteger(n) && n >= 0) normalized[key] = n;
-  }
-  if (typeof value.debugLog === "boolean") normalized.debugLog = value.debugLog;
-  const model = normalizeModel(value.model);
-  if (model) normalized.model = model;
-  const fallbackModel = normalizeModel(value.fallbackModel);
-  if (fallbackModel) normalized.fallbackModel = fallbackModel;
   return normalized;
 }
 var GUARD_TARGET_ENV = "PI_REQUEST_GUARD_TARGET_CHARS";
@@ -300,10 +325,7 @@ function loadConfig(cwd, env = process.env) {
     ...projectConfig,
     ...envConfig
   };
-  const target = validTargetOrUndefined(
-    merged.observationsPoolTargetTokens,
-    merged.observationsPoolMaxTokens
-  ) ?? derivedObservationPoolTarget(merged.observationsPoolMaxTokens);
+  const target = validTargetOrUndefined(merged.observationsPoolTargetTokens, merged.observationsPoolMaxTokens) ?? derivedObservationPoolTarget(merged.observationsPoolMaxTokens);
   const piAutoCompactionEnabled = readPiCompactionEnabled(projectPath) ?? readPiCompactionEnabled(globalPath) ?? DEFAULTS.piAutoCompactionEnabled;
   const watermarksValid = merged.evictTargetTokens < merged.evictAboveTokens;
   return {
@@ -1261,72 +1283,88 @@ function appendSuffixes(line, suffixes) {
   const rendered = suffixes.filter((suffix) => suffix !== void 0);
   return rendered.length > 0 ? `${line} ${rendered.join(" ")}` : line;
 }
+function formatPassiveLines(passive) {
+  if (!passive) return [];
+  return [
+    "\u2500\u2500 Mode \u2500\u2500",
+    "Passive: automatic memory workers and auto-compaction disabled; manual/Pi compaction, commands, and recall remain active",
+    ""
+  ];
+}
+function formatTitledSection(title, items) {
+  return items.length > 0 ? ["", `\u2500\u2500 ${title} \u2500\u2500`, ...items] : [];
+}
+function formatInFlightLines(runtime) {
+  const items = [];
+  if (runtime.consolidationInFlight) {
+    const phase = runtime.consolidationPhase ? ` (${runtime.consolidationPhase})` : "";
+    items.push(`Consolidation: running${phase}`);
+  }
+  if (runtime.compactInFlight) items.push("Auto-compaction: running");
+  if (runtime.compactHookInFlight) items.push("Compaction hook: running");
+  return formatTitledSection("In flight", items);
+}
+function formatLastErrorLines(runtime) {
+  const items = [];
+  if (runtime.lastObserverError) items.push(`Observer: ${runtime.lastObserverError}`);
+  if (runtime.lastReflectorError) items.push(`Reflector: ${runtime.lastReflectorError}`);
+  if (runtime.lastDropperError) items.push(`Dropper: ${runtime.lastDropperError}`);
+  return formatTitledSection("Last error", items);
+}
+function formatStatusReport(entries, runtime, contextWindow) {
+  const folded = foldLedger(entries);
+  const visible = visibleProjection(entries);
+  const full = fullProjection(entries);
+  const drift = diffProjection(visible, full);
+  const visibleObservationTokens = tokenSum(visible.observations);
+  const visibleReflectionTokens = tokenSum(visible.reflections);
+  const activeObservationPool = observationPoolMetrics(
+    folded.activeObservations,
+    runtime.config.observationsPoolTargetTokens
+  );
+  const observationLine2 = appendSuffixes(
+    `Observations: ${folded.observations.length} recorded / ${folded.droppedObservationIds.size} dropped / ${folded.activeObservations.length} active / ${visible.observations.length} visible`,
+    [addedSuffix(drift.observationsOnlyInFull.length), removedSuffix(drift.droppedOnlyInFull.length)]
+  );
+  const reflectionLine2 = appendSuffixes(
+    `Reflections:  ${folded.reflections.length} recorded / ${visible.reflections.length} visible`,
+    [addedSuffix(drift.reflectionsOnlyInFull.length)]
+  );
+  const obsProgress = rawTokensSinceObservationCoverage(entries);
+  const reflectionProgress = observedTokensSinceReflectionCoverage(entries);
+  const compactionProgress2 = compactionProgress(runtime, entries);
+  const unobservedSinceCompaction = Math.max(
+    0,
+    rawTokensSinceLastCompaction(entries) - observedTokensSinceLastCompaction(entries)
+  );
+  const compactThreshold = resolveCompactAfterTokens(runtime.config, contextWindow);
+  const lines = [
+    ...formatPassiveLines(runtime.config.passive === true),
+    "\u2500\u2500 Memory \u2500\u2500",
+    observationLine2,
+    reflectionLine2,
+    "",
+    "\u2500\u2500 Activity \u2500\u2500",
+    `Next observation: ~${obsProgress.toLocaleString()} / ${runtime.config.observeAfterTokens.toLocaleString()} tokens (${pct(obsProgress, runtime.config.observeAfterTokens)}%)`,
+    `Next reflection:  ~${reflectionProgress.toLocaleString()} / ${runtime.config.reflectAfterTokens.toLocaleString()} observed tokens (${pct(reflectionProgress, runtime.config.reflectAfterTokens)}%)`,
+    `Next compaction:  ~${compactionProgress2.toLocaleString()} / ${compactThreshold.toLocaleString()} ${progressLabel(runtime)} source tokens (${pct(compactionProgress2, compactThreshold)}%)`,
+    `Observer backlog: ~${unobservedSinceCompaction.toLocaleString()} unobserved source tokens since the compaction boundary`,
+    `Visible observation pool: ~${visibleObservationTokens.toLocaleString()} / ${runtime.config.observationsPoolMaxTokens.toLocaleString()} tokens (${pct(visibleObservationTokens, runtime.config.observationsPoolMaxTokens)}%)`,
+    `Active observation pool: ~${activeObservationPool.observationTokens.toLocaleString()} / ${runtime.config.observationsPoolTargetTokens.toLocaleString()} target tokens (${pct(activeObservationPool.observationTokens, runtime.config.observationsPoolTargetTokens)}%)`,
+    `Reflection pool:         ~${visibleReflectionTokens.toLocaleString()} tokens`,
+    ...formatInFlightLines(runtime),
+    ...formatLastErrorLines(runtime)
+  ];
+  return lines.join("\n");
+}
 function registerStatusCommand(pi, runtime) {
   pi.registerCommand("amnesia:status", {
     description: "Show observational memory status",
     handler: async (_args, ctx) => {
       runtime.ensureConfig(ctx.cwd);
       const entries = ctx.sessionManager.getBranch();
-      const folded = foldLedger(entries);
-      const visible = visibleProjection(entries);
-      const full = fullProjection(entries);
-      const drift = diffProjection(visible, full);
-      const visibleObservationTokens = tokenSum(visible.observations);
-      const visibleReflectionTokens = tokenSum(visible.reflections);
-      const activeObservationPool = observationPoolMetrics(folded.activeObservations, runtime.config.observationsPoolTargetTokens);
-      const observationLine2 = appendSuffixes(
-        `Observations: ${folded.observations.length} recorded / ${folded.droppedObservationIds.size} dropped / ${folded.activeObservations.length} active / ${visible.observations.length} visible`,
-        [
-          addedSuffix(drift.observationsOnlyInFull.length),
-          removedSuffix(drift.droppedOnlyInFull.length)
-        ]
-      );
-      const reflectionLine2 = appendSuffixes(
-        `Reflections:  ${folded.reflections.length} recorded / ${visible.reflections.length} visible`,
-        [addedSuffix(drift.reflectionsOnlyInFull.length)]
-      );
-      const obsProgress = rawTokensSinceObservationCoverage(entries);
-      const reflectionProgress = observedTokensSinceReflectionCoverage(entries);
-      const compactionProgress2 = compactionProgress(runtime, entries);
-      const unobservedSinceCompaction = Math.max(0, rawTokensSinceLastCompaction(entries) - observedTokensSinceLastCompaction(entries));
       const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : void 0;
-      const compactThreshold = resolveCompactAfterTokens(runtime.config, contextWindow);
-      const passiveLines = runtime.config.passive === true ? [
-        "\u2500\u2500 Mode \u2500\u2500",
-        "Passive: automatic memory workers and auto-compaction disabled; manual/Pi compaction, commands, and recall remain active",
-        ""
-      ] : [];
-      const lines = [
-        ...passiveLines,
-        "\u2500\u2500 Memory \u2500\u2500",
-        observationLine2,
-        reflectionLine2,
-        "",
-        "\u2500\u2500 Activity \u2500\u2500",
-        `Next observation: ~${obsProgress.toLocaleString()} / ${runtime.config.observeAfterTokens.toLocaleString()} tokens (${pct(obsProgress, runtime.config.observeAfterTokens)}%)`,
-        `Next reflection:  ~${reflectionProgress.toLocaleString()} / ${runtime.config.reflectAfterTokens.toLocaleString()} observed tokens (${pct(reflectionProgress, runtime.config.reflectAfterTokens)}%)`,
-        `Next compaction:  ~${compactionProgress2.toLocaleString()} / ${compactThreshold.toLocaleString()} ${progressLabel(runtime)} source tokens (${pct(compactionProgress2, compactThreshold)}%)`,
-        `Observer backlog: ~${unobservedSinceCompaction.toLocaleString()} unobserved source tokens since the compaction boundary`,
-        `Visible observation pool: ~${visibleObservationTokens.toLocaleString()} / ${runtime.config.observationsPoolMaxTokens.toLocaleString()} tokens (${pct(visibleObservationTokens, runtime.config.observationsPoolMaxTokens)}%)`,
-        `Active observation pool: ~${activeObservationPool.observationTokens.toLocaleString()} / ${runtime.config.observationsPoolTargetTokens.toLocaleString()} target tokens (${pct(activeObservationPool.observationTokens, runtime.config.observationsPoolTargetTokens)}%)`,
-        `Reflection pool:         ~${visibleReflectionTokens.toLocaleString()} tokens`
-      ];
-      if (runtime.consolidationInFlight || runtime.compactInFlight || runtime.compactHookInFlight) {
-        lines.push("", "\u2500\u2500 In flight \u2500\u2500");
-        if (runtime.consolidationInFlight) {
-          const phase = runtime.consolidationPhase ? ` (${runtime.consolidationPhase})` : "";
-          lines.push(`Consolidation: running${phase}`);
-        }
-        if (runtime.compactInFlight) lines.push("Auto-compaction: running");
-        if (runtime.compactHookInFlight) lines.push("Compaction hook: running");
-      }
-      if (runtime.lastObserverError || runtime.lastReflectorError || runtime.lastDropperError) {
-        lines.push("", "\u2500\u2500 Last error \u2500\u2500");
-        if (runtime.lastObserverError) lines.push(`Observer: ${runtime.lastObserverError}`);
-        if (runtime.lastReflectorError) lines.push(`Reflector: ${runtime.lastReflectorError}`);
-        if (runtime.lastDropperError) lines.push(`Dropper: ${runtime.lastDropperError}`);
-      }
-      ctx.ui.notify(lines.join("\n"), "info");
+      ctx.ui.notify(formatStatusReport(entries, runtime, contextWindow), "info");
     }
   });
 }
@@ -1354,7 +1392,9 @@ async function copyTextToClipboard(text, runner = runClipboardCommand, commands 
   }
   return false;
 }
-function runClipboardCommand(command, text) {
+function runClipboardCommand(command, text, options = {}) {
+  const spawnFn = options.spawnFn ?? spawn;
+  const timeoutMs = options.timeoutMs ?? 2e3;
   return new Promise((resolve) => {
     let settled = false;
     let timeout;
@@ -1364,13 +1404,13 @@ function runClipboardCommand(command, text) {
       if (timeout) clearTimeout(timeout);
       resolve(ok);
     };
-    const child = spawn(command.command, command.args, {
+    const child = spawnFn(command.command, command.args, {
       stdio: ["pipe", "ignore", "ignore"]
     });
     timeout = setTimeout(() => {
       child.kill();
       finish(false);
-    }, 2e3);
+    }, timeoutMs);
     child.on("error", () => finish(false));
     child.on("close", (code) => finish(code === 0));
     child.stdin.on("error", () => void 0);
@@ -1578,33 +1618,28 @@ function formatRecallTimestamp(...values) {
   }
   return "Unknown time";
 }
+function renderThinkingBlock(record, options) {
+  if (options.omitRedactedThinking && record.redacted === true) return null;
+  if (options.includeThinking && typeof record.thinking === "string") return `[thinking: ${record.thinking}]`;
+  return "[non-text content omitted]";
+}
+function renderContentBlock(block, options) {
+  if (!block || typeof block !== "object") return "[non-text content omitted]";
+  const record = block;
+  if (record.type === "text" && typeof record.text === "string") return record.text;
+  if (record.type === "thinking") return renderThinkingBlock(record, options);
+  if (record.type === "toolCall" && typeof record.name === "string") {
+    return `[${record.name}(${JSON.stringify(record.arguments ?? {})})]`;
+  }
+  return "[non-text content omitted]";
+}
 function textAndPlaceholders(content, options = {}) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "[non-text content omitted]";
   const parts = [];
   for (const block of content) {
-    if (!block || typeof block !== "object") {
-      parts.push("[non-text content omitted]");
-      continue;
-    }
-    if (block.type === "text" && typeof block.text === "string") {
-      parts.push(block.text);
-      continue;
-    }
-    if (block.type === "thinking") {
-      if (options.omitRedactedThinking && block.redacted === true) continue;
-      if (options.includeThinking && typeof block.thinking === "string") {
-        parts.push(`[thinking: ${block.thinking}]`);
-        continue;
-      }
-      parts.push("[non-text content omitted]");
-      continue;
-    }
-    if (block.type === "toolCall" && typeof block.name === "string") {
-      parts.push(`[${block.name}(${JSON.stringify(block.arguments ?? {})})]`);
-      continue;
-    }
-    parts.push("[non-text content omitted]");
+    const rendered = renderContentBlock(block, options);
+    if (rendered !== null) parts.push(rendered);
   }
   return parts.join("\n");
 }
@@ -1667,15 +1702,14 @@ function truncateRecordContent(content) {
   const dropped = content.length - MAX_RECORD_CONTENT_CHARS;
   return `${head} \u2026 [truncated ${dropped} chars]`;
 }
+function customMessageLabel(customType, recallFormat) {
+  const prefix = recallFormat ? "Custom message" : "Custom";
+  return customType ? `${prefix} (${customType})` : prefix;
+}
 function renderCustomMessage(entry, options) {
   const time = options.recallFormat ? formatRecallTimestamp(entry.timestamp) : formatTimestamp(entry.timestamp);
-  const text = options.recallFormat ? textAndPlaceholders(entry.content) : typeof entry.content === "string" ? entry.content : Array.isArray(entry.content) ? entry.content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n") : "";
-  if (options.recallFormat) {
-    const origin = entry.customType ? `Custom message (${entry.customType})` : "Custom message";
-    return `[${origin} @ ${time}]: ${text}`;
-  }
-  const tag = entry.customType ? `Custom (${entry.customType})` : "Custom";
-  return `[${tag} @ ${time}]: ${text}`;
+  const text = options.recallFormat ? textAndPlaceholders(entry.content) : textOnly(entry.content);
+  return `[${customMessageLabel(entry.customType, options.recallFormat)} @ ${time}]: ${text}`;
 }
 function serializeBranchEntries(entries) {
   const blocks = [];
@@ -1716,33 +1750,38 @@ ${rendered.slice(0, headChars)}${SOURCE_OMISSION_MARKER}${tailChars > 0 ? render
 function isSourceRenderableEntry(entry) {
   return entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary";
 }
+function renderAddressedEntry(entry) {
+  if (!entry.id || !isSourceRenderableEntry(entry)) return void 0;
+  const rendered = serializeBranchEntries([entry]);
+  if (!rendered.trim()) return void 0;
+  return { id: entry.id, label: `[Source entry id: ${entry.id}]`, rendered };
+}
 function serializeSourceAddressedBranchEntries(entries, options = {}) {
   const blocks = [];
   const sourceEntryIds = [];
   const truncatedSourceEntryIds = [];
+  const maxTokens = options.maxTokens;
   let estimatedTokens = 0;
   for (const entry of entries) {
-    if (!entry.id || !isSourceRenderableEntry(entry)) continue;
-    const rendered = serializeBranchEntries([entry]);
-    if (!rendered.trim()) continue;
-    const label = `[Source entry id: ${entry.id}]`;
-    const block = `${label}
-${rendered}`;
+    const addressed = renderAddressedEntry(entry);
+    if (!addressed) continue;
+    const block = `${addressed.label}
+${addressed.rendered}`;
     const separator = blocks.length > 0 ? "\n\n" : "";
     const blockTokens = estimateStringTokens(`${separator}${block}`);
-    const maxTokens = options.maxTokens;
     if (maxTokens !== void 0 && estimatedTokens + blockTokens > maxTokens) {
-      if (blocks.length > 0) break;
-      const excerpt = truncateSourceBlockToTokenBudget(label, rendered, maxTokens);
-      if (!excerpt) break;
-      blocks.push(excerpt);
-      sourceEntryIds.push(entry.id);
-      truncatedSourceEntryIds.push(entry.id);
-      estimatedTokens = estimateStringTokens(excerpt);
+      if (blocks.length === 0) {
+        const excerpt = truncateSourceBlockToTokenBudget(addressed.label, addressed.rendered, maxTokens);
+        if (excerpt) {
+          blocks.push(excerpt);
+          sourceEntryIds.push(addressed.id);
+          truncatedSourceEntryIds.push(addressed.id);
+        }
+      }
       break;
     }
     blocks.push(block);
-    sourceEntryIds.push(entry.id);
+    sourceEntryIds.push(addressed.id);
     estimatedTokens += blockTokens;
   }
   const text = blocks.join("\n\n");
@@ -4199,10 +4238,10 @@ function directoryLines(groups) {
   }
   return dirLines;
 }
-function capDirectories(dirLines) {
-  if (dirLines.length <= DIR_MAX) return dirLines;
-  const omitted = dirLines.length - DIR_HEAD - DIR_TAIL;
-  return [...dirLines.slice(0, DIR_HEAD), `\u2026 ${omitted} more directories \u2026`, ...dirLines.slice(-DIR_TAIL)];
+function capHeadTail(items, { max, head, tail, marker: marker2 }) {
+  if (items.length <= max) return items;
+  const omitted = items.length - head - tail;
+  return [...items.slice(0, head), marker2(omitted), ...items.slice(-tail)];
 }
 function capLines(lines, cap) {
   if (lines.length <= cap) return lines;
@@ -4215,7 +4254,13 @@ function compressPaths(lines) {
     if (PATH_LINE_RE.test(line)) addPath(groups, line);
     else other.push(line);
   }
-  return [...capDirectories(directoryLines(groups)), ...capLines(other, OTHER_CAP)];
+  const dirs = capHeadTail(directoryLines(groups), {
+    max: DIR_MAX,
+    head: DIR_HEAD,
+    tail: DIR_TAIL,
+    marker: (omitted) => `\u2026 ${omitted} more directories \u2026`
+  });
+  return [...dirs, ...capLines(other, OTHER_CAP)];
 }
 function nameList(names) {
   const shown = names.slice(0, NAMES_SHOWN).join(", ");
@@ -4265,14 +4310,15 @@ function collectGrep(lines, matchFiles) {
   }
   return { files, notices, total };
 }
-function capFileBlocks(blocks) {
-  if (blocks.length <= FILE_MAX) return blocks;
-  const omitted = blocks.length - FILE_HEAD - FILE_TAIL;
-  return [...blocks.slice(0, FILE_HEAD), [`\u2026 ${omitted} more files \u2026`], ...blocks.slice(-FILE_TAIL)];
-}
 function compressGrep(lines, matchFiles) {
   const { files, notices, total } = collectGrep(lines, matchFiles);
-  const blocks = capFileBlocks([...files].map(([file, entry]) => [grepHeader(file, entry), ...entry.hits]));
+  const rawBlocks = [...files].map(([file, entry]) => [grepHeader(file, entry), ...entry.hits]);
+  const blocks = capHeadTail(rawBlocks, {
+    max: FILE_MAX,
+    head: FILE_HEAD,
+    tail: FILE_TAIL,
+    marker: (omitted) => [`\u2026 ${omitted} more files \u2026`]
+  });
   return [...blocks.flat(), `${total} matches in ${files.size} files`, ...capLines(notices, NOTICES_SHOWN)];
 }
 function grepHeader(file, entry) {
@@ -5358,58 +5404,42 @@ function recallText(params, entries, store) {
 // src/tools/recall-observation.ts
 var RECALL_OBSERVATION_TOOL_NAME = "recall";
 var MEMORY_ID_PATTERN2 = /^[a-f0-9]{12}$/;
-function pad2(n) {
-  return n.toString().padStart(2, "0");
-}
-function fmtLocal2(d) {
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-}
-function formatDisplayTimestamp(...values) {
-  for (const v of values) {
-    if (v === void 0) continue;
-    const d = new Date(v);
-    if (!Number.isNaN(d.getTime())) return fmtLocal2(d);
-  }
-  return "Unknown time";
-}
 function textContentBlocks(content) {
   return Array.isArray(content) ? content.filter((block) => !!block && typeof block === "object") : [];
 }
 function uniqueStrings2(items) {
   return Array.from(new Set(items));
 }
+function assistantToolCallQualifiers(content) {
+  const toolCalls = uniqueStrings2(
+    textContentBlocks(content).filter((block) => block.type === "toolCall" && typeof block.name === "string").map((block) => block.name)
+  );
+  return toolCalls.length > 0 ? [`tool calls: ${toolCalls.join(", ")}`] : [];
+}
+function messageOriginAndQualifiers(msg, entryTimestamp) {
+  const timestamp = formatRecallTimestamp(msg.timestamp, entryTimestamp);
+  if (msg.role === "user") return { origin: "User", timestamp, qualifiers: [] };
+  if (msg.role === "assistant") {
+    return { origin: "Assistant", timestamp, qualifiers: assistantToolCallQualifiers(msg.content) };
+  }
+  const toolName = msg.toolName;
+  const label = typeof toolName === "string" && toolName ? toolName : "unknown";
+  return { origin: `Tool result: ${label}`, timestamp, qualifiers: [] };
+}
+function nonMessageOriginAndQualifiers(entry) {
+  const timestamp = formatRecallTimestamp(entry.timestamp);
+  if (entry.type === "custom_message") {
+    const qualifiers = typeof entry.customType === "string" && entry.customType ? [`custom: ${entry.customType}`] : [];
+    return { origin: "Custom message", timestamp, qualifiers };
+  }
+  if (entry.type === "branch_summary") return { origin: "Branch summary", timestamp, qualifiers: [] };
+  return { origin: entry.type || "Entry", timestamp, qualifiers: [] };
+}
 function sourceOriginAndQualifiers(entry) {
   if (entry.type === "message" && entry.message && typeof entry.message === "object") {
-    const msg = entry.message;
-    const timestamp = formatDisplayTimestamp(msg.timestamp, entry.timestamp);
-    if (msg.role === "user") return { origin: "User", timestamp, qualifiers: [] };
-    if (msg.role === "assistant") {
-      const toolCalls = uniqueStrings2(
-        textContentBlocks(msg.content).filter((block) => block.type === "toolCall" && typeof block.name === "string").map((block) => block.name)
-      );
-      return {
-        origin: "Assistant",
-        timestamp,
-        qualifiers: toolCalls.length > 0 ? [`tool calls: ${toolCalls.join(", ")}`] : []
-      };
-    }
-    const toolName = msg.toolName;
-    return {
-      origin: `Tool result: ${typeof toolName === "string" && toolName ? toolName : "unknown"}`,
-      timestamp,
-      qualifiers: []
-    };
+    return messageOriginAndQualifiers(entry.message, entry.timestamp);
   }
-  if (entry.type === "custom_message") {
-    return {
-      origin: "Custom message",
-      timestamp: formatDisplayTimestamp(entry.timestamp),
-      qualifiers: typeof entry.customType === "string" && entry.customType ? [`custom: ${entry.customType}`] : []
-    };
-  }
-  if (entry.type === "branch_summary")
-    return { origin: "Branch summary", timestamp: formatDisplayTimestamp(entry.timestamp), qualifiers: [] };
-  return { origin: entry.type || "Entry", timestamp: formatDisplayTimestamp(entry.timestamp), qualifiers: [] };
+  return nonMessageOriginAndQualifiers(entry);
 }
 function renderSourceEntryContentOnly(entry) {
   const rendered = renderRecallSourceEntry(entry);
@@ -5480,14 +5510,15 @@ function emptyDetails(status, memoryId, message) {
     message
   };
 }
+function hasNoResolvedSources(details) {
+  return details.observations.length > 0 && details.sourceEntries.length === 0 && details.matches.every((match) => (match.sourceEntries ?? []).length === 0);
+}
 function aggregateStatus(details) {
-  const observationOnly = details.reflections.length === 0 && details.unavailableSupportingObservations.length === 0;
   if (details.partial) return "partial";
-  if (observationOnly && details.observations.some((match) => match.status === "source_unavailable"))
-    return "source_unavailable";
-  if (observationOnly && details.observations.length > 0 && details.sourceEntries.length === 0 && details.matches.every((match) => (match.sourceEntries ?? []).length === 0))
-    return "no_source";
-  return "ok";
+  const observationOnly = details.reflections.length === 0 && details.unavailableSupportingObservations.length === 0;
+  if (!observationOnly) return "ok";
+  if (details.observations.some((match) => match.status === "source_unavailable")) return "source_unavailable";
+  return hasNoResolvedSources(details) ? "no_source" : "ok";
 }
 function friendlyNoSourceMessage(memoryId) {
   return `Observation ${memoryId} has no source entries associated with it.`;
@@ -5534,33 +5565,46 @@ function renderObservationOnlyTextFromResult(result) {
 function unavailableSupportingLineText(item) {
   return `Supporting observation ${item.observationId} is unavailable on the current branch.`;
 }
-function renderMemoryText(result) {
+function unavailableSourceEntriesSection(missingIds, nonSourceIds) {
+  const parts = [];
+  if (missingIds.length > 0) parts.push(`missing: ${missingIds.join(", ")}`);
+  if (nonSourceIds.length > 0) parts.push(`non-source: ${nonSourceIds.join(", ")}`);
+  return parts.length > 0 ? `Unavailable source entries: ${parts.join("; ")}` : void 0;
+}
+function memoryEvidenceSections(result) {
   const sections = [];
-  if (result.collision)
+  if (result.collision) {
     sections.push(
       `Memory id ${result.memoryId} matched multiple observations/reflections; returning all available evidence from the current branch.`
     );
-  if (result.reflections.length > 0)
-    sections.push(
-      `Reflections:
-${result.reflections.map((match) => reflectionLineText(reflectionDetails(match.reflection, match.reflectionRecordIndex))).join("\n")}`
-    );
-  if (result.observations.length > 0)
-    sections.push(
-      `Observations:
-${result.observations.map((match) => observationLineText(observationDetails(match.observation, match.status))).join("\n")}`
-    );
-  if (result.missingSupportingObservationIds.length > 0)
-    sections.push(
-      `Unavailable supporting observations:
-${result.missingSupportingObservationIds.map((id) => unavailableSupportingLineText({ observationId: id })).join("\n")}`
-    );
-  if (result.missingSourceEntryIds.length > 0 || result.nonSourceEntryIds.length > 0) {
-    const parts = [];
-    if (result.missingSourceEntryIds.length > 0) parts.push(`missing: ${result.missingSourceEntryIds.join(", ")}`);
-    if (result.nonSourceEntryIds.length > 0) parts.push(`non-source: ${result.nonSourceEntryIds.join(", ")}`);
-    sections.push(`Unavailable source entries: ${parts.join("; ")}`);
   }
+  if (result.reflections.length > 0) {
+    const lines = result.reflections.map(
+      (match) => reflectionLineText(reflectionDetails(match.reflection, match.reflectionRecordIndex))
+    );
+    sections.push(`Reflections:
+${lines.join("\n")}`);
+  }
+  if (result.observations.length > 0) {
+    const lines = result.observations.map(
+      (match) => observationLineText(observationDetails(match.observation, match.status))
+    );
+    sections.push(`Observations:
+${lines.join("\n")}`);
+  }
+  return sections;
+}
+function renderMemoryText(result) {
+  const sections = memoryEvidenceSections(result);
+  if (result.missingSupportingObservationIds.length > 0) {
+    const lines = result.missingSupportingObservationIds.map(
+      (id) => unavailableSupportingLineText({ observationId: id })
+    );
+    sections.push(`Unavailable supporting observations:
+${lines.join("\n")}`);
+  }
+  const unavailableSources = unavailableSourceEntriesSection(result.missingSourceEntryIds, result.nonSourceEntryIds);
+  if (unavailableSources) sections.push(unavailableSources);
   const sourceText = renderRecallSourceEntries(result.sourceEntries);
   if (sourceText.trim()) sections.push(`Sources:
 ${sourceText}`);
@@ -5685,49 +5729,68 @@ function memoryRows(details) {
     ...details.observations.map((observation) => observationLine(observation.observation))
   ];
 }
-function noteRows(details, sources) {
-  const notes = [];
+function failureNoteLine(details) {
   if (details.status === "invalid_id") {
-    notes.push(noteLine("invalid id", `memory ids must be 12 lowercase hex characters; received ${details.memoryId}`));
-    return notes;
+    return noteLine("invalid id", `memory ids must be 12 lowercase hex characters; received ${details.memoryId}`);
   }
   if (details.status === "not_found") {
-    notes.push(
-      noteLine("not found", `no observation or reflection with id ${details.memoryId} was found on the current branch`)
+    return noteLine(
+      "not found",
+      `no observation or reflection with id ${details.memoryId} was found on the current branch`
     );
-    return notes;
   }
-  if (details.collision) notes.push(noteLine("id collision", `multiple memory items share ${details.memoryId}`));
-  if (details.observations.some((match) => match.observation.status === "dropped"))
-    notes.push(noteLine("dropped", "one or more observations are dropped from active memory but remain recallable"));
-  if (details.unavailableSupportingObservations.length > 0)
+  return void 0;
+}
+function hasAnyMemoryMatch(details) {
+  return details.reflections.length > 0 || details.observations.length > 0 || details.matches.length > 0;
+}
+function missingEvidenceNotes(details, sources) {
+  const notes = [];
+  if (details.unavailableSupportingObservations.length > 0) {
     notes.push(
       noteLine(
         "missing support",
         details.unavailableSupportingObservations.map((item) => item.observationId).join(", ")
       )
     );
-  if (details.missingSourceEntryIds.length > 0)
+  }
+  if (details.missingSourceEntryIds.length > 0) {
     notes.push(noteLine("missing source", details.missingSourceEntryIds.join(", ")));
+  }
   if (details.nonSourceEntryIds.length > 0) notes.push(noteLine("non-source", details.nonSourceEntryIds.join(", ")));
-  if (sources.length === 0 && (details.reflections.length > 0 || details.observations.length > 0 || details.matches.length > 0))
+  if (sources.length === 0 && hasAnyMemoryMatch(details)) {
     notes.push(noteLine("unavailable evidence", unavailableEvidenceMessage(details)));
+  }
   return notes;
+}
+function noteRows(details, sources) {
+  const failure = failureNoteLine(details);
+  if (failure) return [failure];
+  const notes = [];
+  if (details.collision) notes.push(noteLine("id collision", `multiple memory items share ${details.memoryId}`));
+  if (details.observations.some((match) => match.observation.status === "dropped")) {
+    notes.push(noteLine("dropped", "one or more observations are dropped from active memory but remain recallable"));
+  }
+  notes.push(...missingEvidenceNotes(details, sources));
+  return notes;
+}
+function fallbackResultText(content) {
+  const text = content.filter((part) => part.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n");
+  return text || "recall";
+}
+function appendSection(lines, section) {
+  if (section.length === 0) return;
+  if (lines.length > 0) lines.push("");
+  lines.push(...section);
 }
 function formatRecallResultForTui(result, expanded) {
   const details = result.details;
-  if (!details) {
-    const text = result.content.filter((part) => part.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n");
-    return text || "recall";
-  }
+  if (!details) return fallbackResultText(result.content);
   const sources = sourceEntriesFromDetails(details);
   const lines = [];
-  const rows = memoryRows(details);
-  const notes = noteRows(details, sources);
-  lines.push(...rows);
-  if (rows.length > 0 && notes.length > 0) lines.push("");
-  lines.push(...notes);
-  if ((rows.length > 0 || notes.length > 0) && sources.length > 0) lines.push("");
+  appendSection(lines, memoryRows(details));
+  appendSection(lines, noteRows(details, sources));
+  if (lines.length > 0 && sources.length > 0) lines.push("");
   pushSourceLines(lines, sources, expanded);
   if (!expanded && sources.some((source) => source.content)) lines.push("", "(Ctrl+O to expand)");
   return lines.join("\n").trimEnd();

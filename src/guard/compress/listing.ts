@@ -81,11 +81,11 @@ function directoryLines(groups) {
 	return dirLines;
 }
 
-/** Directory lines beyond DIR_MAX keep the first DIR_HEAD and the last DIR_TAIL. */
-function capDirectories(dirLines) {
-	if (dirLines.length <= DIR_MAX) return dirLines;
-	const omitted = dirLines.length - DIR_HEAD - DIR_TAIL;
-	return [...dirLines.slice(0, DIR_HEAD), `… ${omitted} more directories …`, ...dirLines.slice(-DIR_TAIL)];
+/** Keeps the first `head` and last `tail` items when `items` exceeds `max`, inserting `marker(omitted)` between them. */
+function capHeadTail(items, { max, head, tail, marker }) {
+	if (items.length <= max) return items;
+	const omitted = items.length - head - tail;
+	return [...items.slice(0, head), marker(omitted), ...items.slice(-tail)];
 }
 
 /** Keeps at most `cap` lines verbatim, followed by a count of the rest. */
@@ -101,7 +101,13 @@ function compressPaths(lines) {
 		if (PATH_LINE_RE.test(line)) addPath(groups, line);
 		else other.push(line);
 	}
-	return [...capDirectories(directoryLines(groups)), ...capLines(other, OTHER_CAP)];
+	const dirs = capHeadTail(directoryLines(groups), {
+		max: DIR_MAX,
+		head: DIR_HEAD,
+		tail: DIR_TAIL,
+		marker: (omitted) => `… ${omitted} more directories …`,
+	});
+	return [...dirs, ...capLines(other, OTHER_CAP)];
 }
 
 function nameList(names) {
@@ -165,16 +171,15 @@ function collectGrep(lines, matchFiles) {
 	return { files, notices, total };
 }
 
-/** File blocks beyond FILE_MAX keep the first FILE_HEAD and the last FILE_TAIL. */
-function capFileBlocks(blocks) {
-	if (blocks.length <= FILE_MAX) return blocks;
-	const omitted = blocks.length - FILE_HEAD - FILE_TAIL;
-	return [...blocks.slice(0, FILE_HEAD), [`… ${omitted} more files …`], ...blocks.slice(-FILE_TAIL)];
-}
-
 function compressGrep(lines, matchFiles) {
 	const { files, notices, total } = collectGrep(lines, matchFiles);
-	const blocks = capFileBlocks([...files].map(([file, entry]) => [grepHeader(file, entry), ...entry.hits]));
+	const rawBlocks = [...files].map(([file, entry]) => [grepHeader(file, entry), ...entry.hits]);
+	const blocks = capHeadTail(rawBlocks, {
+		max: FILE_MAX,
+		head: FILE_HEAD,
+		tail: FILE_TAIL,
+		marker: (omitted) => [`… ${omitted} more files …`],
+	});
 	return [...blocks.flat(), `${total} matches in ${files.size} files`, ...capLines(notices, NOTICES_SHOWN)];
 }
 
