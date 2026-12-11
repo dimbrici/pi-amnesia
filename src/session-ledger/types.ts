@@ -8,6 +8,9 @@ export type Relevance = (typeof RELEVANCE_VALUES)[number];
 
 export const MEMORY_ID_PATTERN = /^[a-f0-9]{12}$/;
 
+export const OBSERVATION_TAGS = ["correction"] as const;
+export type ObservationTag = (typeof OBSERVATION_TAGS)[number];
+
 export type Entry = {
 	type: string;
 	id: string;
@@ -29,6 +32,8 @@ export type Observation = {
 	relevance: Relevance;
 	sourceEntryIds: string[];
 	tokenCount: number;
+	/** Optional labels such as `"correction"` (D-43). Omitted when empty. */
+	tags?: ObservationTag[];
 };
 
 export type Reflection = {
@@ -36,6 +41,12 @@ export type Reflection = {
 	content: string;
 	supportingObservationIds: string[];
 	tokenCount: number;
+	/**
+	 * Newest timestamp among the supporting observations (D-22). Derived from
+	 * the ledger, never from wall-clock time; omitted when no supporting
+	 * observation carries one.
+	 */
+	timestamp?: string;
 };
 
 export type ObservationsRecordedEntryData = {
@@ -89,6 +100,10 @@ export function isNonEmptyStringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.length > 0 && value.every(isNonEmptyString);
 }
 
+export function isObservationTag(value: unknown): value is ObservationTag {
+	return typeof value === "string" && (OBSERVATION_TAGS as readonly string[]).includes(value);
+}
+
 export function isMemoryId(value: unknown): value is string {
 	return typeof value === "string" && MEMORY_ID_PATTERN.test(value);
 }
@@ -101,6 +116,15 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === "object";
 }
 
+function isOptionalNonEmptyString(value: unknown): boolean {
+	return value === undefined || isNonEmptyString(value);
+}
+
+function isOptionalObservationTags(value: unknown): value is ObservationTag[] | undefined {
+	if (value === undefined) return true;
+	return Array.isArray(value) && value.every(isObservationTag);
+}
+
 export function isObservation(value: unknown): value is Observation {
 	if (!isPlainRecord(value)) return false;
 	return (
@@ -109,7 +133,8 @@ export function isObservation(value: unknown): value is Observation {
 		isNonEmptyString(value.timestamp) &&
 		isRelevance(value.relevance) &&
 		isNonEmptyStringArray(value.sourceEntryIds) &&
-		isTokenCount(value.tokenCount)
+		isTokenCount(value.tokenCount) &&
+		isOptionalObservationTags(value.tags)
 	);
 }
 
@@ -120,8 +145,29 @@ export function isReflection(value: unknown): value is Reflection {
 		isNonEmptyString(value.content) &&
 		!/\r|\n/.test(value.content) &&
 		isNonEmptyStringArray(value.supportingObservationIds) &&
-		isTokenCount(value.tokenCount)
+		isTokenCount(value.tokenCount) &&
+		isOptionalNonEmptyString(value.timestamp)
 	);
+}
+
+/**
+ * Dated reflections (D-22): the reflection inherits the newest timestamp among
+ * its supporting observations, taken lexicographically (ISO-style stamps sort
+ * correctly) and never from wall-clock time. Returns undefined when no
+ * supporting observation is found or carries a usable timestamp.
+ */
+export function deriveReflectionTimestamp(
+	supportingObservationIds: readonly string[],
+	observationsById: ReadonlyMap<string, Pick<Observation, "timestamp">>,
+): string | undefined {
+	let newest: string | undefined;
+	for (const id of supportingObservationIds) {
+		const timestamp = observationsById.get(id)?.timestamp;
+		if (isNonEmptyString(timestamp) && (newest === undefined || timestamp > newest)) {
+			newest = timestamp;
+		}
+	}
+	return newest;
 }
 
 export function isObservationsRecordedData(value: unknown): value is ObservationsRecordedEntryData {

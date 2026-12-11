@@ -2,7 +2,12 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { type Static, Type } from "typebox";
 import { hashId } from "../../ids.js";
 import { truncateRecordContent } from "../../serialize.js";
-import { type Observation, type Reflection, reflectionToSummaryLine } from "../../session-ledger/index.js";
+import {
+	deriveReflectionTimestamp,
+	type Observation,
+	type Reflection,
+	reflectionToSummaryLine,
+} from "../../session-ledger/index.js";
 import { estimateStringTokens } from "../../tokens.js";
 import {
 	coverageTierForObservation,
@@ -103,8 +108,9 @@ function recordReflectionBatch(options: {
 	allowedObservationIds: readonly string[];
 	existingReflectionIds: ReadonlySet<string>;
 	accumulated: Map<string, Reflection>;
+	observationsById: ReadonlyMap<string, Pick<Observation, "timestamp">>;
 }): { added: number; duplicates: number; rejected: number } {
-	const { proposals, allowedObservationIds, existingReflectionIds, accumulated } = options;
+	const { proposals, allowedObservationIds, existingReflectionIds, accumulated, observationsById } = options;
 	let added = 0;
 	let duplicates = 0;
 	let rejected = 0;
@@ -123,7 +129,14 @@ function recordReflectionBatch(options: {
 			duplicates++;
 			continue;
 		}
-		accumulated.set(id, { id, content, supportingObservationIds, tokenCount: estimateStringTokens(content) });
+		const timestamp = deriveReflectionTimestamp(supportingObservationIds, observationsById);
+		accumulated.set(id, {
+			id,
+			content,
+			supportingObservationIds,
+			tokenCount: estimateStringTokens(content),
+			...(timestamp ? { timestamp } : {}),
+		});
 		added++;
 	}
 	return { added, duplicates, rejected };
@@ -133,9 +146,10 @@ function buildRecordReflectionsTool(options: {
 	allowedObservationIds: readonly string[];
 	existingReflectionIds: ReadonlySet<string>;
 	accumulated: Map<string, Reflection>;
+	observationsById: ReadonlyMap<string, Pick<Observation, "timestamp">>;
 	stats: ReflectorRunStats;
 }): AgentTool<typeof RecordReflectionsSchema> {
-	const { allowedObservationIds, existingReflectionIds, accumulated, stats } = options;
+	const { allowedObservationIds, existingReflectionIds, accumulated, observationsById, stats } = options;
 	return {
 		name: "record_reflections",
 		label: "Record reflections",
@@ -149,6 +163,7 @@ function buildRecordReflectionsTool(options: {
 				allowedObservationIds,
 				existingReflectionIds,
 				accumulated,
+				observationsById,
 			});
 			stats.acceptedReflectionCount += added;
 			stats.duplicateReflectionCount += duplicates;
@@ -197,6 +212,7 @@ export async function runReflector(args: RunReflectorArgs): Promise<Reflection[]
 	});
 
 	const accumulated = new Map<string, Reflection>();
+	const observationsById = new Map(observations.map((observation) => [observation.id, observation]));
 	const stats: ReflectorRunStats = {
 		toolCallCount: 0,
 		rawProposedReflectionCount: 0,
@@ -208,6 +224,7 @@ export async function runReflector(args: RunReflectorArgs): Promise<Reflection[]
 		allowedObservationIds: observations.map((observation) => observation.id),
 		existingReflectionIds: new Set(reflections.map((reflection) => reflection.id)),
 		accumulated,
+		observationsById,
 		stats,
 	});
 

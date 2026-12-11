@@ -59,6 +59,9 @@ Frame state changes as supersession so the old state is explicit.
   GOOD: User will use React Query (switching from SWR).
 Why this matters: without supersession framing, the reflector may crystallize both the old and the new as equally valid preferences.
 
+Tag corrections explicitly.
+Set tags: ["correction"] on an observation when the user or a tool result corrects, reverses, or supersedes an earlier fact, decision, or status (for example "no, we switched to pnpm" or a failed run that invalidates an earlier success). Leave tags off everything else; do not add tags speculatively.
+
 Mark concrete completions explicitly.
 Use "completed:", "resolved:", "confirmed working", or similar phrasing so future runs know not to redo the work.
   BAD:  Wrote the login handler.

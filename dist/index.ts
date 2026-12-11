@@ -381,6 +381,7 @@ var AMNESIA_OBSERVATIONS_DROPPED = "amnesia.observations.dropped";
 var AMNESIA_FOLDED = "amnesia.folded";
 var RELEVANCE_VALUES = ["low", "medium", "high", "critical"];
 var MEMORY_ID_PATTERN = /^[a-f0-9]{12}$/;
+var OBSERVATION_TAGS = ["correction"];
 function isRelevance(value) {
   return typeof value === "string" && RELEVANCE_VALUES.includes(value);
 }
@@ -389,6 +390,9 @@ function isNonEmptyString(value) {
 }
 function isNonEmptyStringArray(value) {
   return Array.isArray(value) && value.length > 0 && value.every(isNonEmptyString);
+}
+function isObservationTag(value) {
+  return typeof value === "string" && OBSERVATION_TAGS.includes(value);
 }
 function isMemoryId(value) {
   return typeof value === "string" && MEMORY_ID_PATTERN.test(value);
@@ -399,13 +403,30 @@ function isTokenCount(value) {
 function isPlainRecord(value) {
   return !!value && typeof value === "object";
 }
+function isOptionalNonEmptyString(value) {
+  return value === void 0 || isNonEmptyString(value);
+}
+function isOptionalObservationTags(value) {
+  if (value === void 0) return true;
+  return Array.isArray(value) && value.every(isObservationTag);
+}
 function isObservation(value) {
   if (!isPlainRecord(value)) return false;
-  return isMemoryId(value.id) && isNonEmptyString(value.content) && isNonEmptyString(value.timestamp) && isRelevance(value.relevance) && isNonEmptyStringArray(value.sourceEntryIds) && isTokenCount(value.tokenCount);
+  return isMemoryId(value.id) && isNonEmptyString(value.content) && isNonEmptyString(value.timestamp) && isRelevance(value.relevance) && isNonEmptyStringArray(value.sourceEntryIds) && isTokenCount(value.tokenCount) && isOptionalObservationTags(value.tags);
 }
 function isReflection(value) {
   if (!isPlainRecord(value)) return false;
-  return isMemoryId(value.id) && isNonEmptyString(value.content) && !/\r|\n/.test(value.content) && isNonEmptyStringArray(value.supportingObservationIds) && isTokenCount(value.tokenCount);
+  return isMemoryId(value.id) && isNonEmptyString(value.content) && !/\r|\n/.test(value.content) && isNonEmptyStringArray(value.supportingObservationIds) && isTokenCount(value.tokenCount) && isOptionalNonEmptyString(value.timestamp);
+}
+function deriveReflectionTimestamp(supportingObservationIds, observationsById) {
+  let newest;
+  for (const id of supportingObservationIds) {
+    const timestamp = observationsById.get(id)?.timestamp;
+    if (isNonEmptyString(timestamp) && (newest === void 0 || timestamp > newest)) {
+      newest = timestamp;
+    }
+  }
+  return newest;
 }
 function isObservationsRecordedData(value) {
   if (!isPlainRecord(value)) return false;
@@ -958,6 +979,7 @@ function observationToSummaryLine(observation) {
   return `[${observation.id}] ${observation.timestamp} [${observation.relevance}] ${observation.content}`;
 }
 function reflectionToSummaryLine(reflection) {
+  if (reflection.timestamp) return `[${reflection.id}] ${reflection.timestamp} ${reflection.content}`;
   return `[${reflection.id}] ${reflection.content}`;
 }
 var SUMMARY_FILES_MAX_SHARE = 0.2;
@@ -2025,6 +2047,9 @@ Frame state changes as supersession so the old state is explicit.
   GOOD: User will use React Query (switching from SWR).
 Why this matters: without supersession framing, the reflector may crystallize both the old and the new as equally valid preferences.
 
+Tag corrections explicitly.
+Set tags: ["correction"] on an observation when the user or a tool result corrects, reverses, or supersedes an earlier fact, decision, or status (for example "no, we switched to pnpm" or a failed run that invalidates an earlier success). Leave tags off everything else; do not add tags speculatively.
+
 Mark concrete completions explicitly.
 Use "completed:", "resolved:", "confirmed working", or similar phrasing so future runs know not to redo the work.
   BAD:  Wrote the login handler.
@@ -2107,7 +2132,12 @@ var RecordObservationsSchema = Type.Object({
       sourceEntryIds: Type.Array(Type.String({ minLength: 1 }), {
         minItems: 1,
         description: "Exact source entry ids from the chunk that directly support this observation. Use only ids shown in '[Source entry id: ...]' labels; never invent ids."
-      })
+      }),
+      tags: Type.Optional(
+        Type.Array(Type.Literal("correction"), {
+          description: 'Optional tags. Set ["correction"] when the user or a tool result corrects, reverses, or supersedes an earlier fact, decision, or status.'
+        })
+      )
     }),
     { description: "Batch of new observations. May be empty only if the tool is not called at all." }
   )
@@ -2134,6 +2164,11 @@ function formatObserverAck(counts) {
   const rejectedPart = rejected > 0 ? ` ${rejected} ${pluralize(rejected, "observation")} rejected for missing or invalid sourceEntryIds.` : "";
   return `Recorded ${added} new ${pluralize(added, "observation")} ` + duplicatesPart + rejectedPart + ` Total so far this run: ${total}. Continue if the chunk still has uncovered content; otherwise stop calling the tool and emit a short plain-text confirmation.`;
 }
+function dedupeObservationTags(tags) {
+  if (!tags) return [];
+  const valid = tags.filter(isObservationTag);
+  return Array.from(new Set(valid));
+}
 function recordObserverBatch(params, allowedSourceEntryIds, accumulated) {
   let added = 0;
   let duplicates = 0;
@@ -2150,13 +2185,15 @@ function recordObserverBatch(params, allowedSourceEntryIds, accumulated) {
       duplicates++;
       continue;
     }
+    const tags = dedupeObservationTags(obs.tags);
     accumulated.set(id, {
       id,
       content,
       timestamp: obs.timestamp,
       relevance: obs.relevance,
       sourceEntryIds,
-      tokenCount: observationLineTokenCount({ id, timestamp: obs.timestamp, relevance: obs.relevance, content })
+      tokenCount: observationLineTokenCount({ id, timestamp: obs.timestamp, relevance: obs.relevance, content }),
+      ...tags.length > 0 ? { tags } : {}
     });
     added++;
   }
@@ -2753,7 +2790,7 @@ function normalizeReflectionContent(content) {
   return normalized;
 }
 function recordReflectionBatch(options) {
-  const { proposals, allowedObservationIds, existingReflectionIds, accumulated } = options;
+  const { proposals, allowedObservationIds, existingReflectionIds, accumulated, observationsById } = options;
   let added = 0;
   let duplicates = 0;
   let rejected = 0;
@@ -2772,13 +2809,20 @@ function recordReflectionBatch(options) {
       duplicates++;
       continue;
     }
-    accumulated.set(id, { id, content, supportingObservationIds, tokenCount: estimateStringTokens(content) });
+    const timestamp = deriveReflectionTimestamp(supportingObservationIds, observationsById);
+    accumulated.set(id, {
+      id,
+      content,
+      supportingObservationIds,
+      tokenCount: estimateStringTokens(content),
+      ...timestamp ? { timestamp } : {}
+    });
     added++;
   }
   return { added, duplicates, rejected };
 }
 function buildRecordReflectionsTool(options) {
-  const { allowedObservationIds, existingReflectionIds, accumulated, stats } = options;
+  const { allowedObservationIds, existingReflectionIds, accumulated, observationsById, stats } = options;
   return {
     name: "record_reflections",
     label: "Record reflections",
@@ -2791,7 +2835,8 @@ function buildRecordReflectionsTool(options) {
         proposals: params.reflections,
         allowedObservationIds,
         existingReflectionIds,
-        accumulated
+        accumulated,
+        observationsById
       });
       stats.acceptedReflectionCount += added;
       stats.duplicateReflectionCount += duplicates;
@@ -2837,6 +2882,7 @@ async function runReflector(args) {
     coverageSummaryByRelevance: summarizeCoverageByRelevance(observations, coverageById)
   });
   const accumulated = /* @__PURE__ */ new Map();
+  const observationsById = new Map(observations.map((observation) => [observation.id, observation]));
   const stats = {
     toolCallCount: 0,
     rawProposedReflectionCount: 0,
@@ -2848,6 +2894,7 @@ async function runReflector(args) {
     allowedObservationIds: observations.map((observation) => observation.id),
     existingReflectionIds: new Set(reflections.map((reflection) => reflection.id)),
     accumulated,
+    observationsById,
     stats
   });
   const { streamError } = await runWorkerLoop({
