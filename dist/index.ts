@@ -419,11 +419,12 @@ function isReflection(value) {
   if (!isPlainRecord(value)) return false;
   return isMemoryId(value.id) && isNonEmptyString(value.content) && !/\r|\n/.test(value.content) && isNonEmptyStringArray(value.supportingObservationIds) && isTokenCount(value.tokenCount) && isOptionalNonEmptyString(value.timestamp);
 }
+var CONCRETE_TIMESTAMP_PATTERN = /^[0-9]{4}-[0-9]{2}-[0-9]{2}/;
 function deriveReflectionTimestamp(supportingObservationIds, observationsById) {
   let newest;
   for (const id of supportingObservationIds) {
     const timestamp = observationsById.get(id)?.timestamp;
-    if (isNonEmptyString(timestamp) && (newest === void 0 || timestamp > newest)) {
+    if (isNonEmptyString(timestamp) && CONCRETE_TIMESTAMP_PATTERN.test(timestamp) && (newest === void 0 || timestamp > newest)) {
       newest = timestamp;
     }
   }
@@ -444,9 +445,12 @@ function isObservationsDroppedData(value) {
 function isOptionalMemoryId(value) {
   return value === void 0 || isMemoryId(value);
 }
+function isOptionalSingleLineString(value) {
+  return value === void 0 || isNonEmptyString(value) && !/\r|\n/.test(value);
+}
 function isReflectionSupersession(value) {
   if (!isPlainRecord(value)) return false;
-  return isMemoryId(value.supersededId) && isOptionalMemoryId(value.replacedById) && isOptionalNonEmptyString(value.reason);
+  return isMemoryId(value.supersededId) && isOptionalMemoryId(value.replacedById) && value.replacedById !== value.supersededId && isOptionalSingleLineString(value.reason);
 }
 function isReflectionsSupersededData(value) {
   if (!isPlainRecord(value)) return false;
@@ -499,6 +503,16 @@ function addFirstById(target, items) {
     if (!target.has(item.id)) target.set(item.id, item);
   }
 }
+function applyReflectionsRecorded(reflections, state) {
+  for (const reflection of reflections) {
+    if (state.supersededReflectionIds.delete(reflection.id)) {
+      state.supersessionsById.delete(reflection.id);
+      state.reflectionsById.set(reflection.id, reflection);
+      continue;
+    }
+    if (!state.reflectionsById.has(reflection.id)) state.reflectionsById.set(reflection.id, reflection);
+  }
+}
 function applyReflectionsSuperseded(entry, state) {
   if (!isCustomEntry(entry, AMNESIA_REFLECTIONS_SUPERSEDED)) return;
   if (!isReflectionsSupersededData(entry.data)) return;
@@ -515,7 +529,7 @@ function applyLedgerEntry(entry, state) {
     return;
   }
   if (isCustomEntry(entry, AMNESIA_REFLECTIONS_RECORDED)) {
-    if (isReflectionsRecordedData(entry.data)) addFirstById(state.reflectionsById, entry.data.reflections);
+    if (isReflectionsRecordedData(entry.data)) applyReflectionsRecorded(entry.data.reflections, state);
     return;
   }
   if (isCustomEntry(entry, AMNESIA_OBSERVATIONS_DROPPED) && isObservationsDroppedData(entry.data)) {
@@ -814,8 +828,13 @@ function realContextTokensAtCoverage(entries, coverageIdx) {
   }
   return void 0;
 }
+function anchorCoverageIndex(entries, customType) {
+  if (!customType) return -1;
+  if (customType === AMNESIA_REFLECTIONS_RECORDED) return latestReflectionCoverageIndex(entries);
+  return latestCoverageIndex(entries, customType);
+}
 function realTokensSinceAnchor(entries, customType, currentContextTokens) {
-  const coverageIdx = customType ? latestCoverageIndex(entries, customType) : -1;
+  const coverageIdx = anchorCoverageIndex(entries, customType);
   const compactionIdx = findLastCompactionIndex(entries);
   if (compactionIdx > coverageIdx) {
     const baseline = realContextTokensAfterCompaction(entries, compactionIdx);
@@ -895,15 +914,21 @@ function appendUniqueById(target, seen, items) {
     target.push(item);
   }
 }
-function applyProjectionEntry(entry, state, boundaries, indexes) {
-  if (isObservationsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.observations)) {
-    appendUniqueById(state.observations, state.observationsById, entry.data.observations);
-    return;
+function appendReflectionsForProjection(state, reflections) {
+  for (const reflection of reflections) {
+    if (state.supersededReflectionIds.delete(reflection.id)) {
+      const existingIndex = state.reflections.findIndex((item) => item.id === reflection.id);
+      if (existingIndex >= 0) state.reflections[existingIndex] = reflection;
+      else state.reflections.push(reflection);
+      state.reflectionsById.add(reflection.id);
+      continue;
+    }
+    if (state.reflectionsById.has(reflection.id)) continue;
+    state.reflectionsById.add(reflection.id);
+    state.reflections.push(reflection);
   }
-  if (isReflectionsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.reflections)) {
-    appendUniqueById(state.reflections, state.reflectionsById, entry.data.reflections);
-    return;
-  }
+}
+function applyProjectionMaintenanceEntry(entry, state, boundaries, indexes) {
   if (isReflectionsSupersededEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.reflections)) {
     for (const supersession of entry.data.supersessions) {
       state.supersededReflectionIds.add(supersession.supersededId);
@@ -913,6 +938,17 @@ function applyProjectionEntry(entry, state, boundaries, indexes) {
   if (isObservationsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.drops)) {
     for (const observationId of entry.data.observationIds) state.droppedObservationIds.add(observationId);
   }
+}
+function applyProjectionEntry(entry, state, boundaries, indexes) {
+  if (isObservationsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.observations)) {
+    appendUniqueById(state.observations, state.observationsById, entry.data.observations);
+    return;
+  }
+  if (isReflectionsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.reflections)) {
+    appendReflectionsForProjection(state, entry.data.reflections);
+    return;
+  }
+  applyProjectionMaintenanceEntry(entry, state, boundaries, indexes);
 }
 function foldProjection(entries, options) {
   const indexes = entryIndexById(entries);
@@ -1035,6 +1071,7 @@ function indexLedger(entries) {
     }
     if (isReflectionsRecordedEntry(entry)) {
       entry.data.reflections.forEach((reflection, recordIndex) => {
+        supersessionsById.delete(reflection.id);
         reflections.push({ reflection, entryId: entry.id, entryIndex, recordIndex });
       });
       continue;
@@ -1331,10 +1368,10 @@ function lineTokens(line) {
 }
 function pickOrder(records, from, priorityIndices) {
   const base = from === "newest" ? records.map((_, i) => records.length - 1 - i) : records.map((_, i) => i);
-  if (!priorityIndices || priorityIndices.size === 0) return base;
-  const prioritized = base.filter((i) => priorityIndices.has(i));
-  const rest = base.filter((i) => !priorityIndices.has(i));
-  return [...prioritized, ...rest];
+  if (!priorityIndices || priorityIndices.length === 0) return base;
+  const prioritySet = new Set(priorityIndices);
+  const rest = base.filter((i) => !prioritySet.has(i));
+  return [...priorityIndices, ...rest];
 }
 function pick(records, line, budget, from, priorityIndices) {
   const indexes = [];
@@ -1349,10 +1386,16 @@ function pick(records, line, budget, from, priorityIndices) {
   return { kept: indexes.map((i) => records[i]), tokens };
 }
 function reflectionPriorityIndices(reflections, priorityIds) {
-  if (!priorityIds || priorityIds.size === 0) return void 0;
-  const indices = /* @__PURE__ */ new Set();
-  for (let i = 0; i < reflections.length; i++) {
-    if (priorityIds.has(reflections[i].id)) indices.add(i);
+  if (!priorityIds || priorityIds.length === 0) return void 0;
+  const indexById = /* @__PURE__ */ new Map();
+  for (let i = 0; i < reflections.length; i++) indexById.set(reflections[i].id, i);
+  const indices = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const id of priorityIds) {
+    const index = indexById.get(id);
+    if (index === void 0 || seen.has(index)) continue;
+    seen.add(index);
+    indices.push(index);
   }
   return indices;
 }
@@ -3238,7 +3281,8 @@ async function runReflector(args) {
   if (totalAccepted === 0 && streamError) {
     throw new ReflectorStreamError(streamError.stopReason, streamError.errorMessage);
   }
-  const afterCoverageById = reflectionCoverageMap(observations, [...reflections, ...acceptedReflections]);
+  const survivingReflections = reflections.filter((reflection) => !supersessionsById.has(reflection.id));
+  const afterCoverageById = reflectionCoverageMap(observations, [...survivingReflections, ...acceptedReflections]);
   agentLog("reflector.result", {
     reason: classifyReflectorReason(totalAccepted, stats.toolCallCount),
     ...stats,
@@ -3734,22 +3778,41 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
     tokens
   });
 }
+function toConsolidationCtx(ctx) {
+  return {
+    cwd: ctx.cwd,
+    hasUI: ctx.hasUI,
+    ui: ctx.ui,
+    model: ctx.model,
+    modelRegistry: ctx.modelRegistry,
+    getContextUsage: ctx.getContextUsage,
+    sessionManager: ctx.sessionManager
+  };
+}
 function persistReflectorResult(pi, result, coversUpToId) {
   if (!result) return { recordedReflections: [], supersededCount: 0 };
   const recordedData = buildReflectionsRecordedData(result.reflections, coversUpToId);
   if (recordedData) appendEntry(pi, AMNESIA_REFLECTIONS_RECORDED, recordedData);
   const supersededData = buildReflectionsSupersededData(result.supersessions, coversUpToId);
   if (supersededData) appendEntry(pi, AMNESIA_REFLECTIONS_SUPERSEDED, supersededData);
-  const wrote = recordedData !== void 0 || supersededData !== void 0;
-  return {
-    recordedReflections: recordedData?.reflections ?? [],
-    supersededCount: supersededData?.supersessions.length ?? 0,
-    ...wrote ? { coversUpToId } : {}
-  };
+  const recordedReflections = recordedData ? recordedData.reflections : [];
+  const supersededCount = supersededData ? supersededData.supersessions.length : 0;
+  if (recordedReflections.length === 0 && supersededCount === 0) {
+    return { recordedReflections, supersededCount };
+  }
+  return { recordedReflections, supersededCount, coversUpToId };
+}
+function unreflectedObservations(folded) {
+  const cited = /* @__PURE__ */ new Set();
+  for (const reflection of folded.activeReflections) {
+    for (const id of reflection.supportingObservationIds) cited.add(id);
+  }
+  const unreflected = folded.activeObservations.filter((observation) => !cited.has(observation.id));
+  return unreflected.length > 0 ? unreflected : folded.activeObservations;
 }
 function selectReflectorMemory(runtime, folded, contextWindow) {
-  const related = rankRelatedReflections(folded.activeReflections, folded.activeObservations);
-  const priorityReflectionIds = new Set(related.map((reflection) => reflection.id));
+  const related = rankRelatedReflections(folded.activeReflections, unreflectedObservations(folded));
+  const priorityReflectionIds = related.map((reflection) => reflection.id);
   return boundWorkerMemory(
     folded.activeReflections,
     folded.activeObservations,
@@ -3911,17 +3974,6 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
 }
 
 // src/hooks/compaction-catch-up.ts
-function toConsolidationCtx(ctx) {
-  return {
-    cwd: ctx.cwd,
-    hasUI: ctx.hasUI,
-    ui: ctx.ui,
-    model: ctx.model,
-    modelRegistry: ctx.modelRegistry,
-    getContextUsage: ctx.getContextUsage,
-    sessionManager: ctx.sessionManager
-  };
-}
 function notifyCatchUpChunk(options) {
   const { runtime, ctx, count, estimatedTokens } = options;
   if (!runtime.config.showWorkerNotifications || !ctx.hasUI) return;
@@ -4065,17 +4117,6 @@ async function catchUpObserver(args) {
 }
 
 // src/hooks/compaction-correction-gate.ts
-function toConsolidationCtx2(ctx) {
-  return {
-    cwd: ctx.cwd,
-    hasUI: ctx.hasUI,
-    ui: ctx.ui,
-    model: ctx.model,
-    modelRegistry: ctx.modelRegistry,
-    getContextUsage: ctx.getContextUsage,
-    sessionManager: ctx.sessionManager
-  };
-}
 function notifyGateStart(runtime, ctx) {
   if (!runtime.config.showWorkerNotifications || !ctx.hasUI) return;
   ctx.ui.notify("Amnesia: running reflector before compaction to reconcile unreflected corrections", "info");
@@ -4089,24 +4130,11 @@ function handleGateError(ctx, error, signal) {
 function refreshBranch2(ctx, fallback) {
   return ctx.sessionManager?.getBranch?.() ?? fallback;
 }
-async function runCompactionCorrectionGate(args) {
-  const { pi, runtime, ctx, entries, signal } = args;
-  const skipped = { ran: false, recordedReflections: 0, supersededCount: 0, entries };
-  if (runtime.consolidationInFlight || signal?.aborted || !hasUnreflectedCorrection(entries)) return skipped;
-  const observationCoverageId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
-  if (!observationCoverageId) return skipped;
-  const workerCtx = toConsolidationCtx2(ctx);
-  const resolver = makeModelResolver(runtime, workerCtx);
-  const resolved = await resolver.resolve("reflector");
-  if (!resolved) {
-    debugLog("compaction.correction_gate.model_unavailable", {});
-    return skipped;
-  }
-  notifyGateStart(runtime, ctx);
+async function invokeGateReflector(options) {
+  const { runtime, ctx, workerCtx, resolved, resolver, entries, signal } = options;
   const folded = foldLedger(entries);
-  let result;
   try {
-    result = await runStageWithFallback(
+    const result = await runStageWithFallback(
       workerCtx,
       "reflector",
       resolved,
@@ -4133,12 +4161,32 @@ async function runCompactionCorrectionGate(args) {
       },
       signal
     );
+    return { ok: true, result };
   } catch (error) {
     handleGateError(ctx, error, signal);
-    return { ran: true, recordedReflections: 0, supersededCount: 0, entries };
+    return { ok: false };
   }
-  if (signal?.aborted) return { ran: true, recordedReflections: 0, supersededCount: 0, entries };
-  const persisted = persistReflectorResult(pi, result, observationCoverageId);
+}
+function correctionGateCoverageId(runtime, entries, signal) {
+  if (runtime.consolidationInFlight || signal?.aborted || !hasUnreflectedCorrection(entries)) return void 0;
+  return latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
+}
+async function runCompactionCorrectionGate(args) {
+  const { pi, runtime, ctx, entries, signal } = args;
+  const skipped = { ran: false, recordedReflections: 0, supersededCount: 0, entries };
+  const observationCoverageId = correctionGateCoverageId(runtime, entries, signal);
+  if (!observationCoverageId) return skipped;
+  const workerCtx = toConsolidationCtx(ctx);
+  const resolver = makeModelResolver(runtime, workerCtx);
+  const resolved = await resolver.resolve("reflector");
+  if (!resolved) {
+    debugLog("compaction.correction_gate.model_unavailable", {});
+    return skipped;
+  }
+  notifyGateStart(runtime, ctx);
+  const outcome = await invokeGateReflector({ runtime, ctx, workerCtx, resolved, resolver, entries, signal });
+  if (!outcome.ok || signal?.aborted) return { ran: true, recordedReflections: 0, supersededCount: 0, entries };
+  const persisted = persistReflectorResult(pi, outcome.result, observationCoverageId);
   debugLog("compaction.correction_gate.done", {
     recordedReflections: persisted.recordedReflections.length,
     supersededCount: persisted.supersededCount,

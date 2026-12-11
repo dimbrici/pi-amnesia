@@ -251,12 +251,18 @@ export function realContextTokensAtCoverage(entries: Entry[], coverageIdx: numbe
  * that case; clamping a stale baseline to 0 would starve the stage forever,
  * and measuring from zero would over-fire it.
  */
+function anchorCoverageIndex(entries: Entry[], customType: AmnesiaLedgerCustomType | undefined): number {
+	if (!customType) return -1;
+	if (customType === AMNESIA_REFLECTIONS_RECORDED) return latestReflectionCoverageIndex(entries);
+	return latestCoverageIndex(entries, customType);
+}
+
 export function realTokensSinceAnchor(
 	entries: Entry[],
 	customType: AmnesiaLedgerCustomType | undefined,
 	currentContextTokens: number,
 ): number | undefined {
-	const coverageIdx = customType ? latestCoverageIndex(entries, customType) : -1;
+	const coverageIdx = anchorCoverageIndex(entries, customType);
 	const compactionIdx = findLastCompactionIndex(entries);
 	if (compactionIdx > coverageIdx) {
 		const baseline = realContextTokensAfterCompaction(entries, compactionIdx);

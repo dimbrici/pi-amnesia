@@ -92,6 +92,38 @@ type ResolvedBoundaries = {
 	drops: number;
 };
 
+function appendReflectionsForProjection(state: ProjectionFoldState, reflections: Reflection[]): void {
+	for (const reflection of reflections) {
+		if (state.supersededReflectionIds.delete(reflection.id)) {
+			const existingIndex = state.reflections.findIndex((item) => item.id === reflection.id);
+			if (existingIndex >= 0) state.reflections[existingIndex] = reflection;
+			else state.reflections.push(reflection);
+			state.reflectionsById.add(reflection.id);
+			continue;
+		}
+		if (state.reflectionsById.has(reflection.id)) continue;
+		state.reflectionsById.add(reflection.id);
+		state.reflections.push(reflection);
+	}
+}
+
+function applyProjectionMaintenanceEntry(
+	entry: Entry,
+	state: ProjectionFoldState,
+	boundaries: ResolvedBoundaries,
+	indexes: Map<string, number>,
+): void {
+	if (isReflectionsSupersededEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.reflections)) {
+		for (const supersession of entry.data.supersessions) {
+			state.supersededReflectionIds.add(supersession.supersededId);
+		}
+		return;
+	}
+	if (isObservationsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.drops)) {
+		for (const observationId of entry.data.observationIds) state.droppedObservationIds.add(observationId);
+	}
+}
+
 function applyProjectionEntry(
 	entry: Entry,
 	state: ProjectionFoldState,
@@ -103,18 +135,10 @@ function applyProjectionEntry(
 		return;
 	}
 	if (isReflectionsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.reflections)) {
-		appendUniqueById(state.reflections, state.reflectionsById, entry.data.reflections);
+		appendReflectionsForProjection(state, entry.data.reflections);
 		return;
 	}
-	if (isReflectionsSupersededEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.reflections)) {
-		for (const supersession of entry.data.supersessions) {
-			state.supersededReflectionIds.add(supersession.supersededId);
-		}
-		return;
-	}
-	if (isObservationsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.drops)) {
-		for (const observationId of entry.data.observationIds) state.droppedObservationIds.add(observationId);
-	}
+	applyProjectionMaintenanceEntry(entry, state, boundaries, indexes);
 }
 
 function foldProjection(entries: Entry[], options: ProjectionFoldOptions): Projection {
@@ -177,21 +201,21 @@ export function visibleProjection(entries: Entry[], upToEntryId?: string): Proje
 	return buildCompactionProjection(entries, upToEntryId, { observationsPoolMaxTokens: Number.POSITIVE_INFINITY });
 }
 
+function fullFoldBoundaryForEntry(entry: Entry, indexes: Map<string, number>): string | undefined {
+	if (entry.type !== "compaction" || !isMemoryDetails(entry.details) || !entry.details.fullFold) return undefined;
+	// Prefer the recorded fold boundary: when the hook retained unobserved
+	// source, the fold went through a different entry than the retention
+	// boundary, and drops/reflections were applied through the former.
+	const foldThroughId = entry.details.foldThroughEntryId;
+	if (foldThroughId && indexes.has(foldThroughId)) return foldThroughId;
+	return entry.firstKeptEntryId && indexes.has(entry.firstKeptEntryId) ? entry.firstKeptEntryId : undefined;
+}
+
 export function latestFullFoldBoundaryId(entries: Entry[]): string | undefined {
 	const indexes = entryIndexById(entries);
 	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (entry.type !== "compaction") continue;
-		if (!isMemoryDetails(entry.details)) continue;
-		if (!entry.details.fullFold) continue;
-		// Prefer the recorded fold boundary: when the hook retained unobserved
-		// source, the fold went through a different entry than the retention
-		// boundary, and drops/reflections were applied through the former.
-		const foldThroughId = entry.details.foldThroughEntryId;
-		if (foldThroughId && indexes.has(foldThroughId)) return foldThroughId;
-		if (!entry.firstKeptEntryId) continue;
-		if (!indexes.has(entry.firstKeptEntryId)) continue;
-		return entry.firstKeptEntryId;
+		const boundaryId = fullFoldBoundaryForEntry(entries[i], indexes);
+		if (boundaryId) return boundaryId;
 	}
 	return undefined;
 }

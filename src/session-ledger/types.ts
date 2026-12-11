@@ -167,11 +167,14 @@ export function isReflection(value: unknown): value is Reflection {
 	);
 }
 
+const CONCRETE_TIMESTAMP_PATTERN = /^[0-9]{4}-[0-9]{2}-[0-9]{2}/;
+
 /**
- * Dated reflections (D-22): the reflection inherits the newest timestamp among
- * its supporting observations, taken lexicographically (ISO-style stamps sort
- * correctly) and never from wall-clock time. Returns undefined when no
- * supporting observation is found or carries a usable timestamp.
+ * Dated reflections (D-22): the reflection inherits the newest concrete
+ * timestamp among its supporting observations, taken lexicographically
+ * (ISO-style stamps sort correctly) and never from wall-clock time. Unknown
+ * placeholder timestamps (e.g. `"????-??-?? ??:??"`) are ignored. Returns
+ * undefined when no supporting observation carries a concrete timestamp.
  */
 export function deriveReflectionTimestamp(
 	supportingObservationIds: readonly string[],
@@ -180,7 +183,11 @@ export function deriveReflectionTimestamp(
 	let newest: string | undefined;
 	for (const id of supportingObservationIds) {
 		const timestamp = observationsById.get(id)?.timestamp;
-		if (isNonEmptyString(timestamp) && (newest === undefined || timestamp > newest)) {
+		if (
+			isNonEmptyString(timestamp) &&
+			CONCRETE_TIMESTAMP_PATTERN.test(timestamp) &&
+			(newest === undefined || timestamp > newest)
+		) {
 			newest = timestamp;
 		}
 	}
@@ -216,10 +223,17 @@ function isOptionalMemoryId(value: unknown): boolean {
 	return value === undefined || isMemoryId(value);
 }
 
+function isOptionalSingleLineString(value: unknown): boolean {
+	return value === undefined || (isNonEmptyString(value) && !/\r|\n/.test(value));
+}
+
 export function isReflectionSupersession(value: unknown): value is ReflectionSupersession {
 	if (!isPlainRecord(value)) return false;
 	return (
-		isMemoryId(value.supersededId) && isOptionalMemoryId(value.replacedById) && isOptionalNonEmptyString(value.reason)
+		isMemoryId(value.supersededId) &&
+		isOptionalMemoryId(value.replacedById) &&
+		value.replacedById !== value.supersededId &&
+		isOptionalSingleLineString(value.reason)
 	);
 }
 

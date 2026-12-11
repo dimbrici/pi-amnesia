@@ -366,7 +366,8 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 	if (totalAccepted === 0 && streamError) {
 		throw new ReflectorStreamError(streamError.stopReason, streamError.errorMessage);
 	}
-	const afterCoverageById = reflectionCoverageMap(observations, [...reflections, ...acceptedReflections]);
+	const survivingReflections = reflections.filter((reflection) => !supersessionsById.has(reflection.id));
+	const afterCoverageById = reflectionCoverageMap(observations, [...survivingReflections, ...acceptedReflections]);
 	agentLog("reflector.result", {
 		reason: classifyReflectorReason(totalAccepted, stats.toolCallCount),
 		...stats,

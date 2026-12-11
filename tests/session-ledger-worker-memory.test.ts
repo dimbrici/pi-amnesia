@@ -45,12 +45,18 @@ describe("bounded worker memory", () => {
 		expect(slice.reflections).toHaveLength(4);
 	});
 
-	it("prioritizes matching older reflections before newest-first fill while keeping chronological order", () => {
+	it("prioritizes matching older reflections in relevance order before newest-first fill while keeping chronological order", () => {
 		const slice = boundWorkerMemory(reflections, observations, 200, {
-			priorityReflectionIds: new Set(["e1eeeeeeeeee"]),
+			priorityReflectionIds: ["e1eeeeeeeeee"],
 		});
 
 		expect(slice.reflections.map((ref) => ref.id)).toEqual(["e1eeeeeeeeee", "e4eeeeeeeeee"]);
 		expect(slice.omittedReflections).toBe(2);
+
+		// Tighter budget (1 reflection slot: ~47 obs + ~39 ref <= 110) keeps higher-ranked e1 over newer e2.
+		const tight = boundWorkerMemory(reflections, observations, 110, {
+			priorityReflectionIds: ["e1eeeeeeeeee", "e2eeeeeeeeee"],
+		});
+		expect(tight.reflections.map((ref) => ref.id)).toEqual(["e1eeeeeeeeee"]);
 	});
 });

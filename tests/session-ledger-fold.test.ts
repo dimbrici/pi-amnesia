@@ -198,4 +198,39 @@ describe("session-ledger V3 folding", () => {
 		expect(folded.supersededReflectionIds.size).toBe(0);
 		expect(folded.supersessionsById.size).toBe(0);
 	});
+
+	it("revives a previously superseded reflection on A -> B -> A revert without losing both facts", () => {
+		const obs = observation("bbbbbbbbbbbb", { sourceEntryIds: ["raw-1"] });
+		const refA = reflection("aaaaaaaaaaaa", ["bbbbbbbbbbbb"], { content: "Database is SQLite." });
+		const refB = reflection("cccccccccccc", ["bbbbbbbbbbbb"], { content: "Database is Postgres." });
+		const refARevived = reflection("aaaaaaaaaaaa", ["bbbbbbbbbbbb"], {
+			content: "Database is SQLite.",
+			timestamp: "2026-05-03 12:00",
+		});
+		const entries = [
+			textCustomMessage("raw-1", "a"),
+			observationsRecordedEntry("obs-1", { observations: [obs], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("ref-1", { reflections: [refA], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("ref-2", { reflections: [refB], coversUpToId: "raw-1" }),
+			reflectionsSupersededEntry("sup-1", {
+				supersessions: [{ supersededId: "aaaaaaaaaaaa", replacedById: "cccccccccccc" }],
+				coversUpToId: "raw-1",
+			}),
+			reflectionsRecordedEntry("ref-3", { reflections: [refARevived], coversUpToId: "raw-1" }),
+			reflectionsSupersededEntry("sup-2", {
+				supersessions: [{ supersededId: "cccccccccccc", replacedById: "aaaaaaaaaaaa" }],
+				coversUpToId: "raw-1",
+			}),
+		];
+
+		const folded = foldLedger(entries);
+
+		expect(folded.activeReflections).toEqual([refARevived]);
+		expect(folded.supersededReflectionIds.has("aaaaaaaaaaaa")).toBe(false);
+		expect(folded.supersededReflectionIds.has("cccccccccccc")).toBe(true);
+		expect(folded.supersessionsById.get("cccccccccccc")).toEqual({
+			supersededId: "cccccccccccc",
+			replacedById: "aaaaaaaaaaaa",
+		});
+	});
 });

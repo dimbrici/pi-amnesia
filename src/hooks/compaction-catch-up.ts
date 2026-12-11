@@ -25,6 +25,7 @@ import {
 	makeModelResolver,
 	observerChunkContextWindow,
 	runStageWithFallback,
+	toConsolidationCtx,
 	workerThinkingLevel,
 } from "./consolidation-trigger.js";
 
@@ -46,18 +47,6 @@ export type CatchUpArgs = {
 	maxChunks: number;
 	signal?: AbortSignal;
 };
-
-function toConsolidationCtx(ctx: ExtensionContext): ConsolidationCtx {
-	return {
-		cwd: ctx.cwd,
-		hasUI: ctx.hasUI,
-		ui: ctx.ui,
-		model: ctx.model,
-		modelRegistry: ctx.modelRegistry,
-		getContextUsage: ctx.getContextUsage,
-		sessionManager: ctx.sessionManager as ConsolidationCtx["sessionManager"],
-	};
-}
 
 function notifyCatchUpChunk(options: {
 	runtime: Runtime;

@@ -96,6 +96,19 @@ describe("session-ledger V3 type guards and builders", () => {
 		expect(
 			deriveReflectionTimestamp(["aaaaaaaaaaaa", "missing"], new Map([["aaaaaaaaaaaa", { timestamp: "" }]])),
 		).toBeUndefined();
+		// Unknown placeholder timestamps ("????-??-?? ??:??") must not sort above concrete dates.
+		expect(
+			deriveReflectionTimestamp(
+				["aaaaaaaaaaaa", "dddddddddddd"],
+				new Map([
+					["aaaaaaaaaaaa", { timestamp: "2026-05-01 09:00" }],
+					["dddddddddddd", { timestamp: "????-??-?? ??:??" }],
+				]),
+			),
+		).toBe("2026-05-01 09:00");
+		expect(
+			deriveReflectionTimestamp(["dddddddddddd"], new Map([["dddddddddddd", { timestamp: "????-??-?? ??:??" }]])),
+		).toBeUndefined();
 	});
 
 	it("accepts non-empty V3 ledger entry data", () => {
@@ -216,6 +229,8 @@ describe("session-ledger V3 type guards and builders", () => {
 		expect(isReflectionSupersession({ supersededId: "aaaaaaaaaaaa", reason: 42 })).toBe(false);
 		expect(isReflectionSupersession(undefined)).toBe(false);
 		expect(isReflectionSupersession({ replacedById: "bbbbbbbbbbbb" })).toBe(false);
+		expect(isReflectionSupersession({ supersededId: "aaaaaaaaaaaa", replacedById: "aaaaaaaaaaaa" })).toBe(false);
+		expect(isReflectionSupersession({ supersededId: "aaaaaaaaaaaa", reason: "line1\nline2" })).toBe(false);
 	});
 
 	it("validates reflection superseded entry data and entries", () => {

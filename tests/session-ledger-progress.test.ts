@@ -23,6 +23,7 @@ import {
 	rawMessage,
 	reflection,
 	reflectionsRecordedEntry,
+	reflectionsSupersededEntry,
 	textCustomMessage,
 	V3_OBSERVATIONS_DROPPED,
 	V3_OBSERVATIONS_RECORDED,
@@ -256,5 +257,19 @@ describe("realTokensSinceAnchor", () => {
 				700,
 			),
 		).toBeUndefined();
+	});
+
+	it("anchors reflection provider deltas on retraction-only amnesia.reflections.superseded entries", () => {
+		const entries = [
+			usageEntry("a1", { totalTokens: 1_000 }),
+			rawMessage("u1", "first"),
+			reflectionsSupersededEntry("sup-1", {
+				supersessions: [{ supersededId: "eeeeeeeeeeee" }],
+				coversUpToId: "u1",
+			}),
+			usageEntry("a2", { totalTokens: 2_500 }),
+		];
+
+		expect(realTokensSinceAnchor(entries, V3_REFLECTIONS_RECORDED, 2_800)).toBe(1_800);
 	});
 });

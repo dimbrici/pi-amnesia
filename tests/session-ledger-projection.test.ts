@@ -330,6 +330,31 @@ describe("fold boundary persisted by a moved-cut full fold (PR #81 review, issue
 		expect(result.details.reflections.map((ref) => ref.id)).toEqual(["ffffffffffff"]);
 	});
 
+	it("revives a re-recorded reflection on A -> B -> A revert during projection", () => {
+		const obs = observation("aaaaaaaaaaaa");
+		const refA = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"], { content: "Database is SQLite." });
+		const refB = reflection("ffffffffffff", ["aaaaaaaaaaaa"], { content: "Database is Postgres." });
+		const entries = [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("obs-1", { observations: [obs], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("ref-1", { reflections: [refA], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("ref-2", { reflections: [refB], coversUpToId: "raw-1" }),
+			reflectionsSupersededEntry("sup-1", {
+				supersessions: [{ supersededId: "eeeeeeeeeeee", replacedById: "ffffffffffff" }],
+				coversUpToId: "raw-1",
+			}),
+			reflectionsRecordedEntry("ref-3", { reflections: [refA], coversUpToId: "raw-1" }),
+			reflectionsSupersededEntry("sup-2", {
+				supersessions: [{ supersededId: "ffffffffffff", replacedById: "eeeeeeeeeeee" }],
+				coversUpToId: "raw-1",
+			}),
+		];
+
+		const projection = fullProjection(entries, "raw-1");
+
+		expect(projection.reflections.map((ref) => ref.id)).toEqual(["eeeeeeeeeeee"]);
+	});
+
 	it("still falls back to firstKeptEntryId for older compactions without the field", () => {
 		const entries = branch(
 			memoryDetails({ fullFold: true, observations: [obsB], reflections: [refR] }) as Record<string, unknown>,

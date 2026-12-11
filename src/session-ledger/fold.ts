@@ -63,6 +63,17 @@ type LedgerFoldState = {
 	supersessionsById: Map<string, ReflectionSupersession>;
 };
 
+function applyReflectionsRecorded(reflections: Reflection[], state: LedgerFoldState): void {
+	for (const reflection of reflections) {
+		if (state.supersededReflectionIds.delete(reflection.id)) {
+			state.supersessionsById.delete(reflection.id);
+			state.reflectionsById.set(reflection.id, reflection);
+			continue;
+		}
+		if (!state.reflectionsById.has(reflection.id)) state.reflectionsById.set(reflection.id, reflection);
+	}
+}
+
 function applyReflectionsSuperseded(entry: Entry, state: LedgerFoldState): void {
 	if (!isCustomEntry(entry, AMNESIA_REFLECTIONS_SUPERSEDED)) return;
 	if (!isReflectionsSupersededData(entry.data)) return;
@@ -80,7 +91,7 @@ function applyLedgerEntry(entry: Entry, state: LedgerFoldState): void {
 		return;
 	}
 	if (isCustomEntry(entry, AMNESIA_REFLECTIONS_RECORDED)) {
-		if (isReflectionsRecordedData(entry.data)) addFirstById(state.reflectionsById, entry.data.reflections);
+		if (isReflectionsRecordedData(entry.data)) applyReflectionsRecorded(entry.data.reflections, state);
 		return;
 	}
 	if (isCustomEntry(entry, AMNESIA_OBSERVATIONS_DROPPED) && isObservationsDroppedData(entry.data)) {

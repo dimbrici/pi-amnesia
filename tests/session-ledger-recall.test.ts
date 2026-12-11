@@ -301,4 +301,36 @@ describe("session-ledger recall", () => {
 		expect(result.observations).toHaveLength(1);
 		expect(result.reflections).toHaveLength(1);
 	});
+
+	it("marks a revived reflection active again on A -> B -> A revert with no cycle", () => {
+		const refB = "111111111111";
+		const entries = [
+			sourceEntry("src-1"),
+			observationsEntry("obs-1", [observation({ id: OBS_1, sourceEntryIds: ["src-1"] })]),
+			reflectionsEntry("ref-1", [reflection({ id: REF_1, supportingObservationIds: [OBS_1] })]),
+			reflectionsEntry("ref-2", [reflection({ id: refB, supportingObservationIds: [OBS_1] })]),
+			{
+				type: "custom",
+				id: "sup-1",
+				customType: AMNESIA_REFLECTIONS_SUPERSEDED,
+				data: { supersessions: [{ supersededId: REF_1, replacedById: refB }], coversUpToId: "src-1" },
+			},
+			reflectionsEntry("ref-3", [reflection({ id: REF_1, supportingObservationIds: [OBS_1] })]),
+			{
+				type: "custom",
+				id: "sup-2",
+				customType: AMNESIA_REFLECTIONS_SUPERSEDED,
+				data: { supersessions: [{ supersededId: refB, replacedById: REF_1 }], coversUpToId: "src-1" },
+			},
+		];
+
+		const recalledA = recallMemorySources(entries, REF_1);
+		const recalledB = recallMemorySources(entries, refB);
+		expect(recalledA.status).toBe("found");
+		expect(recalledB.status).toBe("found");
+		if (recalledA.status !== "found" || recalledB.status !== "found") return;
+		expect(recalledA.reflections[0].status).toBe("active");
+		expect(recalledB.reflections[0].status).toBe("superseded");
+		expect(recalledB.reflections[0].replacedById).toBe(REF_1);
+	});
 });

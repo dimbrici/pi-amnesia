@@ -1,4 +1,4 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { runDropper } from "../agents/dropper/agent.js";
 import { observationPoolMetrics } from "../agents/dropper/pool.js";
 import { ObserverStreamError, runObserver } from "../agents/observer/agent.js";
@@ -776,6 +776,18 @@ async function runObserverStage(
 	});
 }
 
+export function toConsolidationCtx(ctx: ExtensionContext): ConsolidationCtx {
+	return {
+		cwd: ctx.cwd,
+		hasUI: ctx.hasUI,
+		ui: ctx.ui,
+		model: ctx.model,
+		modelRegistry: ctx.modelRegistry,
+		getContextUsage: ctx.getContextUsage,
+		sessionManager: ctx.sessionManager as ConsolidationCtx["sessionManager"],
+	};
+}
+
 export function persistReflectorResult(
 	pi: ExtensionAPI,
 	result: ReflectorResult | undefined,
@@ -786,12 +798,21 @@ export function persistReflectorResult(
 	if (recordedData) appendEntry(pi, AMNESIA_REFLECTIONS_RECORDED, recordedData);
 	const supersededData = buildReflectionsSupersededData(result.supersessions, coversUpToId);
 	if (supersededData) appendEntry(pi, AMNESIA_REFLECTIONS_SUPERSEDED, supersededData);
-	const wrote = recordedData !== undefined || supersededData !== undefined;
-	return {
-		recordedReflections: recordedData?.reflections ?? [],
-		supersededCount: supersededData?.supersessions.length ?? 0,
-		...(wrote ? { coversUpToId } : {}),
-	};
+	const recordedReflections = recordedData ? recordedData.reflections : [];
+	const supersededCount = supersededData ? supersededData.supersessions.length : 0;
+	if (recordedReflections.length === 0 && supersededCount === 0) {
+		return { recordedReflections, supersededCount };
+	}
+	return { recordedReflections, supersededCount, coversUpToId };
+}
+
+function unreflectedObservations(folded: ReturnType<typeof foldLedger>): Observation[] {
+	const cited = new Set<string>();
+	for (const reflection of folded.activeReflections) {
+		for (const id of reflection.supportingObservationIds) cited.add(id);
+	}
+	const unreflected = folded.activeObservations.filter((observation) => !cited.has(observation.id));
+	return unreflected.length > 0 ? unreflected : folded.activeObservations;
 }
 
 export function selectReflectorMemory(
@@ -799,8 +820,8 @@ export function selectReflectorMemory(
 	folded: ReturnType<typeof foldLedger>,
 	contextWindow: number | undefined,
 ) {
-	const related = rankRelatedReflections(folded.activeReflections, folded.activeObservations);
-	const priorityReflectionIds = new Set(related.map((reflection) => reflection.id));
+	const related = rankRelatedReflections(folded.activeReflections, unreflectedObservations(folded));
+	const priorityReflectionIds = related.map((reflection) => reflection.id);
 	return boundWorkerMemory(
 		folded.activeReflections,
 		folded.activeObservations,

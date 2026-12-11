@@ -125,6 +125,7 @@ function indexLedger(entries: Entry[]): {
 		}
 		if (isReflectionsRecordedEntry(entry)) {
 			entry.data.reflections.forEach((reflection, recordIndex) => {
+				supersessionsById.delete(reflection.id);
 				reflections.push({ reflection, entryId: entry.id, entryIndex, recordIndex });
 			});
 			continue;
