@@ -454,6 +454,24 @@ function foldEndIndex(entries, upToEntryId) {
 function isCustomEntry(entry, customType) {
   return entry.type === "custom" && entry.customType === customType;
 }
+function addFirstById(target, items) {
+  for (const item of items) {
+    if (!target.has(item.id)) target.set(item.id, item);
+  }
+}
+function applyLedgerEntry(entry, observationsById, reflectionsById, droppedObservationIds) {
+  if (isCustomEntry(entry, OM_OBSERVATIONS_RECORDED)) {
+    if (isObservationsRecordedData(entry.data)) addFirstById(observationsById, entry.data.observations);
+    return;
+  }
+  if (isCustomEntry(entry, OM_REFLECTIONS_RECORDED)) {
+    if (isReflectionsRecordedData(entry.data)) addFirstById(reflectionsById, entry.data.reflections);
+    return;
+  }
+  if (isCustomEntry(entry, OM_OBSERVATIONS_DROPPED) && isObservationsDroppedData(entry.data)) {
+    for (const observationId of entry.data.observationIds) droppedObservationIds.add(observationId);
+  }
+}
 function foldLedger(entries, options = {}) {
   const observationsById = /* @__PURE__ */ new Map();
   const reflectionsById = /* @__PURE__ */ new Map();
@@ -461,31 +479,7 @@ function foldLedger(entries, options = {}) {
   const endIdx = foldEndIndex(entries, options.upToEntryId);
   for (let i = 0; i <= endIdx; i++) {
     const entry = entries[i];
-    if (!entry) continue;
-    if (isCustomEntry(entry, OM_OBSERVATIONS_RECORDED)) {
-      if (!isObservationsRecordedData(entry.data)) continue;
-      for (const observation of entry.data.observations) {
-        if (!observationsById.has(observation.id)) {
-          observationsById.set(observation.id, observation);
-        }
-      }
-      continue;
-    }
-    if (isCustomEntry(entry, OM_REFLECTIONS_RECORDED)) {
-      if (!isReflectionsRecordedData(entry.data)) continue;
-      for (const reflection of entry.data.reflections) {
-        if (!reflectionsById.has(reflection.id)) {
-          reflectionsById.set(reflection.id, reflection);
-        }
-      }
-      continue;
-    }
-    if (isCustomEntry(entry, OM_OBSERVATIONS_DROPPED)) {
-      if (!isObservationsDroppedData(entry.data)) continue;
-      for (const observationId of entry.data.observationIds) {
-        droppedObservationIds.add(observationId);
-      }
-    }
+    if (entry) applyLedgerEntry(entry, observationsById, reflectionsById, droppedObservationIds);
   }
   const observations = Array.from(observationsById.values());
   const activeObservations = observations.filter((observation) => !droppedObservationIds.has(observation.id));
@@ -586,17 +580,21 @@ function findLastCompactionIndex(entries) {
   }
   return -1;
 }
+function positiveFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : void 0;
+}
+function isFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
 function contextTokensFromUsage(usage) {
   if (!usage || typeof usage !== "object") return void 0;
   const u = usage;
-  const total = typeof u.totalTokens === "number" && Number.isFinite(u.totalTokens) && u.totalTokens > 0 ? u.totalTokens : void 0;
+  const total = positiveFiniteNumber(u.totalTokens);
   if (total !== void 0) return total;
   const parts = [u.input, u.output, u.cacheRead, u.cacheWrite];
-  if (parts.every((p) => typeof p === "number" && Number.isFinite(p))) {
-    const sum = parts.reduce((acc, p) => acc + (p ?? 0), 0);
-    return sum > 0 ? sum : void 0;
-  }
-  return void 0;
+  if (!parts.every(isFiniteNumber)) return void 0;
+  const sum = parts.reduce((acc, p) => acc + p, 0);
+  return sum > 0 ? sum : void 0;
 }
 function validAssistantContextTokens(entry) {
   if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return void 0;
@@ -674,11 +672,6 @@ function unobservedSourceSpanBefore(entries, cutIndex) {
 }
 
 // src/session-ledger/projection.ts
-function entryIndexById2(entries) {
-  const indexes = /* @__PURE__ */ new Map();
-  for (let i = 0; i < entries.length; i++) indexes.set(entries[i].id, i);
-  return indexes;
-}
 function entryBoundary(entryId) {
   return { kind: "entry", entryId };
 }
@@ -702,40 +695,46 @@ function isAtOrBefore(index, boundaryIndex2) {
 function isCoveredAtOrBefore(entry, indexes, boundaryIndex2) {
   return isAtOrBefore(coverageIndex(entry, indexes), boundaryIndex2);
 }
+function appendUniqueById(target, seen, items) {
+  for (const item of items) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    target.push(item);
+  }
+}
+function applyProjectionEntry(entry, state, boundaries, indexes) {
+  if (isObservationsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.observations)) {
+    appendUniqueById(state.observations, state.observationsById, entry.data.observations);
+    return;
+  }
+  if (isReflectionsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.reflections)) {
+    appendUniqueById(state.reflections, state.reflectionsById, entry.data.reflections);
+    return;
+  }
+  if (isObservationsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.drops)) {
+    for (const observationId of entry.data.observationIds) state.droppedObservationIds.add(observationId);
+  }
+}
 function foldProjection(entries, options) {
-  const indexes = entryIndexById2(entries);
-  const observationsBoundary = boundaryIndex(entries, indexes, options.observationsBoundary);
-  const reflectionsBoundary = boundaryIndex(entries, indexes, options.reflectionsBoundary);
-  const dropsBoundary = boundaryIndex(entries, indexes, options.dropsBoundary);
-  const observations = [];
-  const reflections = [];
-  const observationsById = /* @__PURE__ */ new Set();
-  const reflectionsById = /* @__PURE__ */ new Set();
-  const droppedObservationIds = /* @__PURE__ */ new Set();
+  const indexes = entryIndexById(entries);
+  const boundaries = {
+    observations: boundaryIndex(entries, indexes, options.observationsBoundary),
+    reflections: boundaryIndex(entries, indexes, options.reflectionsBoundary),
+    drops: boundaryIndex(entries, indexes, options.dropsBoundary)
+  };
+  const state = {
+    observations: [],
+    reflections: [],
+    observationsById: /* @__PURE__ */ new Set(),
+    reflectionsById: /* @__PURE__ */ new Set(),
+    droppedObservationIds: /* @__PURE__ */ new Set()
+  };
   for (const entry of entries) {
-    if (isObservationsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, observationsBoundary)) {
-      for (const observation of entry.data.observations) {
-        if (observationsById.has(observation.id)) continue;
-        observationsById.add(observation.id);
-        observations.push(observation);
-      }
-      continue;
-    }
-    if (isReflectionsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, reflectionsBoundary)) {
-      for (const reflection of entry.data.reflections) {
-        if (reflectionsById.has(reflection.id)) continue;
-        reflectionsById.add(reflection.id);
-        reflections.push(reflection);
-      }
-      continue;
-    }
-    if (isObservationsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, dropsBoundary)) {
-      for (const observationId of entry.data.observationIds) droppedObservationIds.add(observationId);
-    }
+    applyProjectionEntry(entry, state, boundaries, indexes);
   }
   return {
-    observations: observations.filter((observation) => !droppedObservationIds.has(observation.id)),
-    reflections
+    observations: state.observations.filter((observation) => !state.droppedObservationIds.has(observation.id)),
+    reflections: state.reflections
   };
 }
 function projectionFromMemoryDetails(details) {
@@ -768,7 +767,7 @@ function visibleProjection(entries, upToEntryId) {
   return buildCompactionProjection(entries, upToEntryId, { observationsPoolMaxTokens: Number.POSITIVE_INFINITY });
 }
 function latestFullFoldBoundaryId(entries) {
-  const indexes = entryIndexById2(entries);
+  const indexes = entryIndexById(entries);
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (entry.type !== "compaction") continue;
@@ -859,7 +858,7 @@ function indexLedger(entries) {
       continue;
     }
     if (isObservationsDroppedEntry(entry)) {
-      entry.data.observationIds.forEach((id) => droppedIds.add(id));
+      for (const id of entry.data.observationIds) droppedIds.add(id);
     }
   }
   return { observations, reflections, droppedIds };
@@ -908,35 +907,50 @@ function notFound(memoryId) {
     partial: false
   };
 }
-function recallMemorySources(entries, memoryId) {
-  const { observations: indexedObservations, reflections: indexedReflections, droppedIds } = indexLedger(entries);
-  const directObservationMatches2 = indexedObservations.filter(({ observation }) => observation.id === memoryId);
-  const reflectionMatches = indexedReflections.filter(({ reflection }) => reflection.id === memoryId);
-  if (directObservationMatches2.length === 0 && reflectionMatches.length === 0) return notFound(memoryId);
-  const observationsById = /* @__PURE__ */ new Map();
+function firstObservationById(indexedObservations) {
+  const byId = /* @__PURE__ */ new Map();
   for (const indexed of indexedObservations) {
-    if (!observationsById.has(indexed.observation.id)) observationsById.set(indexed.observation.id, indexed);
+    if (!byId.has(indexed.observation.id)) byId.set(indexed.observation.id, indexed);
   }
-  const recalledByKey = /* @__PURE__ */ new Map();
-  const missingSupportingObservationIds = [];
-  function addObservation(indexed) {
-    const key = `${indexed.entryId}:${indexed.recordIndex}`;
-    if (recalledByKey.has(key)) return;
-    const recalled = resolveObservationSources(entries, indexed.observation, indexed);
-    recalled.status = droppedIds.has(indexed.observation.id) ? "dropped" : "active";
-    recalledByKey.set(key, recalled);
-  }
-  for (const match of directObservationMatches2) addObservation(match);
+  return byId;
+}
+function classifyRecallKind(directCount, reflectionCount) {
+  if (directCount > 0 && reflectionCount > 0) return "mixed";
+  return reflectionCount > 0 ? "reflection" : "observation";
+}
+function collectSupportingObservations(reflectionMatches, observationsById, addObservation) {
+  const missing = [];
   for (const { reflection } of reflectionMatches) {
     for (const observationId of uniqueStrings(reflection.supportingObservationIds)) {
       const indexed = observationsById.get(observationId);
       if (!indexed) {
-        missingSupportingObservationIds.push(observationId);
+        missing.push(observationId);
         continue;
       }
       addObservation(indexed);
     }
   }
+  return uniqueStrings(missing);
+}
+function recallMemorySources(entries, memoryId) {
+  const { observations: indexedObservations, reflections: indexedReflections, droppedIds } = indexLedger(entries);
+  const directObservationMatches2 = indexedObservations.filter(({ observation }) => observation.id === memoryId);
+  const reflectionMatches = indexedReflections.filter(({ reflection }) => reflection.id === memoryId);
+  if (directObservationMatches2.length === 0 && reflectionMatches.length === 0) return notFound(memoryId);
+  const recalledByKey = /* @__PURE__ */ new Map();
+  const addObservation = (indexed) => {
+    const key = `${indexed.entryId}:${indexed.recordIndex}`;
+    if (recalledByKey.has(key)) return;
+    const recalled = resolveObservationSources(entries, indexed.observation, indexed);
+    recalled.status = droppedIds.has(indexed.observation.id) ? "dropped" : "active";
+    recalledByKey.set(key, recalled);
+  };
+  for (const match of directObservationMatches2) addObservation(match);
+  const missingSupportingObservationIds = collectSupportingObservations(
+    reflectionMatches,
+    firstObservationById(indexedObservations),
+    addObservation
+  );
   const recalledObservations = Array.from(recalledByKey.values());
   const recalledReflections = reflectionMatches.map(({ reflection, entryId, recordIndex }) => ({
     reflection,
@@ -946,20 +960,19 @@ function recallMemorySources(entries, memoryId) {
   const sourceEntries = uniqueById(recalledObservations.flatMap((match) => match.sourceEntries));
   const missingSourceEntryIds = uniqueStrings(recalledObservations.flatMap((match) => match.missingSourceEntryIds));
   const nonSourceEntryIds = uniqueStrings(recalledObservations.flatMap((match) => match.nonSourceEntryIds));
-  const uniqueMissingSupportingObservationIds = uniqueStrings(missingSupportingObservationIds);
   const matchCount = directObservationMatches2.length + reflectionMatches.length;
   return {
     status: "found",
     memoryId,
-    kind: directObservationMatches2.length > 0 && reflectionMatches.length > 0 ? "mixed" : reflectionMatches.length > 0 ? "reflection" : "observation",
+    kind: classifyRecallKind(directObservationMatches2.length, reflectionMatches.length),
     reflections: recalledReflections,
     observations: recalledObservations,
     sourceEntries,
     missingSourceEntryIds,
     nonSourceEntryIds,
-    missingSupportingObservationIds: uniqueMissingSupportingObservationIds,
+    missingSupportingObservationIds,
     collision: matchCount > 1,
-    partial: missingSourceEntryIds.length > 0 || nonSourceEntryIds.length > 0 || uniqueMissingSupportingObservationIds.length > 0
+    partial: missingSourceEntryIds.length > 0 || nonSourceEntryIds.length > 0 || missingSupportingObservationIds.length > 0
   };
 }
 
@@ -1032,74 +1045,82 @@ function renderFiles(selection) {
 
 ${note}` : note;
 }
+function hasPositiveBudget(maxTokens) {
+  return maxTokens !== void 0 && Number.isFinite(maxTokens) && maxTokens > 0;
+}
+function selectSummaryRecords(reflections, observations, wantedFiles, maxTokens) {
+  if (!hasPositiveBudget(maxTokens)) {
+    const fileSelection2 = wantedFiles ? { files: wantedFiles, omitted: 0 } : void 0;
+    return {
+      reflections,
+      observations,
+      fileSelection: fileSelection2,
+      filesText: fileSelection2 ? renderFiles(fileSelection2) : ""
+    };
+  }
+  const fixed = estimateTokens(CONTEXT_USAGE_INSTRUCTIONS) + estimateTokens("## Reflections\n## Observations\n\n\n\n") + 40;
+  let budget = Math.max(0, maxTokens - fixed);
+  let fileSelection;
+  let filesText = "";
+  if (wantedFiles) {
+    fileSelection = selectFilesWithinBudget(wantedFiles, Math.floor(budget * SUMMARY_FILES_MAX_SHARE));
+    filesText = renderFiles(fileSelection);
+    if (filesText) budget = Math.max(0, budget - estimateTokens(filesText) - 1);
+  }
+  const reserved = selectWithinBudget(
+    observations,
+    observationToSummaryLine,
+    Math.floor(budget * SUMMARY_OBSERVATIONS_MIN_SHARE)
+  );
+  const pickedReflections = selectWithinBudget(reflections, reflectionToSummaryLine, budget - reserved.tokens);
+  const keptObservations = selectWithinBudget(
+    observations,
+    observationToSummaryLine,
+    budget - pickedReflections.tokens
+  ).kept;
+  return { reflections: pickedReflections.kept, observations: keptObservations, fileSelection, filesText };
+}
+function formatOmittedRecordCount(all, kept, singular) {
+  const count = all.length - kept.length;
+  if (count <= 0) return void 0;
+  return `${count} ${omittedQualifier(all, kept)}${singular}${count === 1 ? "" : "s"}`;
+}
+function formatOmittedSummaryNote(reflections, keptReflections, observations, keptObservations) {
+  const omitted = [
+    formatOmittedRecordCount(reflections, keptReflections, "reflection"),
+    formatOmittedRecordCount(observations, keptObservations, "observation")
+  ].filter((part) => part !== void 0);
+  if (omitted.length === 0) return void 0;
+  return `(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`;
+}
+function assembleSummaryText(reflections, observations, selected) {
+  const parts = [CONTEXT_USAGE_INSTRUCTIONS];
+  if (selected.reflections.length > 0) {
+    parts.push(`## Reflections
+${selected.reflections.map(reflectionToSummaryLine).join("\n")}`);
+  }
+  if (selected.observations.length > 0) {
+    parts.push(`## Observations
+${selected.observations.map(observationToSummaryLine).join("\n")}`);
+  }
+  if (selected.filesText) parts.push(selected.filesText);
+  const omittedNote = formatOmittedSummaryNote(reflections, selected.reflections, observations, selected.observations);
+  if (omittedNote) parts.push(omittedNote);
+  return parts.join("\n\n");
+}
 function renderSummaryWithBudget(reflections, observations, options = {}) {
   if (reflections.length === 0 && observations.length === 0) {
     return { text: "", reflections: [], observations: [], omittedReflections: 0, omittedObservations: 0 };
   }
-  let keptReflections = reflections;
-  let keptObservations = observations;
-  const maxTokens = options.maxTokens;
   const wantedFiles = options.files && options.files.readFiles.length + options.files.modifiedFiles.length > 0 ? options.files : void 0;
-  let fileSelection;
-  let filesText = "";
-  if (maxTokens !== void 0 && Number.isFinite(maxTokens) && maxTokens > 0) {
-    const fixed = estimateTokens(CONTEXT_USAGE_INSTRUCTIONS) + estimateTokens("## Reflections\n## Observations\n\n\n\n") + 40;
-    let budget = Math.max(0, maxTokens - fixed);
-    if (wantedFiles) {
-      fileSelection = selectFilesWithinBudget(wantedFiles, Math.floor(budget * SUMMARY_FILES_MAX_SHARE));
-      filesText = renderFiles(fileSelection);
-      if (filesText) budget = Math.max(0, budget - estimateTokens(filesText) - 1);
-    }
-    const reserved = selectWithinBudget(
-      observations,
-      observationToSummaryLine,
-      Math.floor(budget * SUMMARY_OBSERVATIONS_MIN_SHARE)
-    );
-    const pickedReflections = selectWithinBudget(reflections, reflectionToSummaryLine, budget - reserved.tokens);
-    keptReflections = pickedReflections.kept;
-    keptObservations = selectWithinBudget(
-      observations,
-      observationToSummaryLine,
-      budget - pickedReflections.tokens
-    ).kept;
-  }
-  if (wantedFiles && !fileSelection) {
-    fileSelection = { files: wantedFiles, omitted: 0 };
-    filesText = renderFiles(fileSelection);
-  }
-  const omittedReflections = reflections.length - keptReflections.length;
-  const omittedObservations = observations.length - keptObservations.length;
-  const parts = [CONTEXT_USAGE_INSTRUCTIONS];
-  if (keptReflections.length > 0) {
-    parts.push(`## Reflections
-${keptReflections.map(reflectionToSummaryLine).join("\n")}`);
-  }
-  if (keptObservations.length > 0) {
-    parts.push(`## Observations
-${keptObservations.map(observationToSummaryLine).join("\n")}`);
-  }
-  if (filesText) parts.push(filesText);
-  if (omittedReflections > 0 || omittedObservations > 0) {
-    const omitted = [];
-    if (omittedReflections > 0)
-      omitted.push(
-        `${omittedReflections} ${omittedQualifier(reflections, keptReflections)}reflection${omittedReflections === 1 ? "" : "s"}`
-      );
-    if (omittedObservations > 0)
-      omitted.push(
-        `${omittedObservations} ${omittedQualifier(observations, keptObservations)}observation${omittedObservations === 1 ? "" : "s"}`
-      );
-    parts.push(
-      `(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`
-    );
-  }
+  const selected = selectSummaryRecords(reflections, observations, wantedFiles, options.maxTokens);
   return {
-    text: parts.join("\n\n"),
-    reflections: keptReflections,
-    observations: keptObservations,
-    omittedReflections,
-    omittedObservations,
-    ...fileSelection ? { files: fileSelection.files, omittedFiles: fileSelection.omitted } : {}
+    text: assembleSummaryText(reflections, observations, selected),
+    reflections: selected.reflections,
+    observations: selected.observations,
+    omittedReflections: reflections.length - selected.reflections.length,
+    omittedObservations: observations.length - selected.observations.length,
+    ...selected.fileSelection ? { files: selected.fileSelection.files, omittedFiles: selected.fileSelection.omitted } : {}
   };
 }
 
@@ -3809,40 +3830,62 @@ function textOf(content) {
   if (!Array.isArray(content)) return typeof content === "string" ? content : "";
   return content.map((block) => typeof block?.text === "string" ? block.text : "").join("\n");
 }
-function planEvictions(entries, options) {
-  const start = compactionRangeStartIndex(entries);
-  const edits = latestEdits(entries);
+function sumInContextSourceTokens(entries, start, edits) {
   let total = 0;
   for (let i = start; i < entries.length; i++) {
     if (isSourceEntry(entries[i])) total += editedEntryTokens(entries[i], edits);
   }
-  const beforeTokens = total;
-  if (total <= options.aboveTokens) return { drafts: [], beforeTokens, afterTokens: total, reason: "under-watermark" };
-  const limit = Math.min(latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) + 1, protectedFrom(entries, options.protectTurns));
-  const bySource = observationsBySource(entries);
+  return total;
+}
+function collectQuotedObservationIds(edits) {
   const quoted = /* @__PURE__ */ new Set();
   for (const replacement of edits.values()) {
-    if (replacement) for (const id of quotedObservationIds(textOf(replacement.content))) quoted.add(id);
+    if (!replacement) continue;
+    for (const id of quotedObservationIds(textOf(replacement.content))) quoted.add(id);
   }
+  return quoted;
+}
+function buildEvictionDraft(entry, bySource, quoted, minTokens) {
+  if (entry.message?.role !== "toolResult") return void 0;
+  const output = toolOutputOf(entry);
+  if (!output) return void 0;
+  const tokens = estimateEntryTokens(entry);
+  if (tokens < minTokens) return void 0;
+  const marker2 = buildMarker(
+    { entryId: entry.id, toolName: output.toolName, lines: output.text.split("\n").length, chars: output.text.length },
+    bySource.get(entry.id) ?? [],
+    quoted
+  );
+  const saved = tokens - estimateStringTokens(marker2);
+  if (saved <= 0) return void 0;
+  for (const id of quotedObservationIds(marker2)) quoted.add(id);
+  return {
+    draft: { type: "context_edit", targetId: entry.id, replacement: { content: [{ type: "text", text: marker2 }] } },
+    saved
+  };
+}
+function planEvictions(entries, options) {
+  const start = compactionRangeStartIndex(entries);
+  const edits = latestEdits(entries);
+  const beforeTokens = sumInContextSourceTokens(entries, start, edits);
+  if (beforeTokens <= options.aboveTokens) {
+    return { drafts: [], beforeTokens, afterTokens: beforeTokens, reason: "under-watermark" };
+  }
+  const limit = Math.min(
+    latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) + 1,
+    protectedFrom(entries, options.protectTurns)
+  );
+  const bySource = observationsBySource(entries);
+  const quoted = collectQuotedObservationIds(edits);
   const drafts = [];
+  let total = beforeTokens;
   for (let i = start; i < limit && total > options.targetTokens; i++) {
     const entry = entries[i];
     if (edits.has(entry.id)) continue;
-    if (entry.message?.role !== "toolResult") continue;
-    const output = toolOutputOf(entry);
-    if (!output) continue;
-    const tokens = estimateEntryTokens(entry);
-    if (tokens < options.minTokens) continue;
-    const marker2 = buildMarker(
-      { entryId: entry.id, toolName: output.toolName, lines: output.text.split("\n").length, chars: output.text.length },
-      bySource.get(entry.id) ?? [],
-      quoted
-    );
-    const saved = tokens - estimateStringTokens(marker2);
-    if (saved <= 0) continue;
-    for (const id of quotedObservationIds(marker2)) quoted.add(id);
-    drafts.push({ type: "context_edit", targetId: entry.id, replacement: { content: [{ type: "text", text: marker2 }] } });
-    total -= saved;
+    const planned = buildEvictionDraft(entry, bySource, quoted, options.minTokens);
+    if (!planned) continue;
+    drafts.push(planned.draft);
+    total -= planned.saved;
   }
   return drafts.length > 0 ? { drafts, beforeTokens, afterTokens: total } : { drafts, beforeTokens, afterTokens: total, reason: "nothing-evictable" };
 }
@@ -5021,6 +5064,20 @@ function hasConfiguredProviderCredential(registry, model) {
     return false;
   }
 }
+function fallbackField(primary, fallback) {
+  return typeof primary === "string" && primary.length > 0 ? primary : fallback ?? "unknown";
+}
+function classifyCandidateAuth(auth, isOAuth) {
+  const usable = hasUsableAuth(auth);
+  const resolvedEmptyApiKey = typeof auth.apiKey === "string" && auth.apiKey.length === 0;
+  const ambientEligible = auth.ok === true && !isOAuth && !resolvedEmptyApiKey;
+  return { usable, resolvedEmptyApiKey, ambientEligible };
+}
+function inspectCandidateModel(ctx, model) {
+  const provider = model.provider ?? "unknown";
+  const isOAuth = ctx.modelRegistry.isUsingOAuth?.(model) === true;
+  return { provider, isOAuth };
+}
 var Runtime = class {
   config = { ...DEFAULTS };
   configLoaded = false;
@@ -5044,6 +5101,19 @@ var Runtime = class {
     this.config = loadConfig(cwd);
     this.configLoaded = true;
   }
+  notifyFallbackUsed(ctx, fallbackModel, primaryFailure) {
+    const target = this.config.fallbackModel;
+    const candidate = fallbackModel;
+    const provider = fallbackField(candidate.provider, target?.provider);
+    const id = fallbackField(candidate.id, target?.id);
+    if (ctx.hasUI && ctx.ui) {
+      ctx.ui.notify(
+        `Observational memory: primary model unavailable (${primaryFailure}); using fallback ${provider}/${id}`,
+        "warning"
+      );
+    }
+    debugLog("resolve.fallback_used", { provider, id, primaryFailure });
+  }
   /**
    * Resolve the model memory workers should use.
    *
@@ -5059,16 +5129,7 @@ var Runtime = class {
     if (!fallback.ok) {
       return this.config.fallbackModel ? { ok: false, reason: `${primary.reason}; ${fallback.reason}` } : primary;
     }
-    const target = this.config.fallbackModel;
-    const provider = fallback.model.provider ?? target?.provider ?? "unknown";
-    const id = fallback.model.id ?? target?.id ?? "unknown";
-    if (ctx.hasUI && ctx.ui) {
-      ctx.ui.notify(
-        `Observational memory: primary model unavailable (${primary.reason}); using fallback ${provider}/${id}`,
-        "warning"
-      );
-    }
-    debugLog("resolve.fallback_used", { provider, id, primaryFailure: primary.reason });
+    this.notifyFallbackUsed(ctx, fallback.model, primary.reason);
     return { ...fallback, fallbackUsed: true, primaryFailure: primary.reason };
   }
   /** `config.model` when it resolves in Pi's registry, otherwise the session model. */
@@ -5085,7 +5146,8 @@ var Runtime = class {
         );
       }
     }
-    if (!model) return { ok: false, reason: "no model available (session has no model and no pi-amnesia model configured)" };
+    if (!model)
+      return { ok: false, reason: "no model available (session has no model and no pi-amnesia model configured)" };
     return this.resolveCandidate(ctx, model);
   }
   /**
@@ -5101,43 +5163,33 @@ var Runtime = class {
     const configuredResolved = configured ? ctx.modelRegistry.find(configured.provider, configured.id) : void 0;
     const effectivePrimary = configuredResolved ?? ctx.model;
     if (effectivePrimary && effectivePrimary.provider === target.provider && effectivePrimary.id === target.id) {
-      return { ok: false, reason: `fallback model ${target.provider}/${target.id} is identical to the effective primary model` };
+      return {
+        ok: false,
+        reason: `fallback model ${target.provider}/${target.id} is identical to the effective primary model`
+      };
     }
     const model = ctx.modelRegistry.find(target.provider, target.id);
     if (!model) return { ok: false, reason: `fallback model ${target.provider}/${target.id} not found` };
     return this.resolveCandidate(ctx, model);
   }
-  /** Apply Pi's request-auth acceptance rule to one already-selected model. */
-  async resolveCandidate(ctx, model) {
-    const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-    const provider = model.provider ?? "unknown";
-    const isOAuth = ctx.modelRegistry.isUsingOAuth?.(model) === true;
-    const usable = hasUsableAuth(auth);
-    const resolvedEmptyApiKey = typeof auth.apiKey === "string" && auth.apiKey.length === 0;
-    let providerCredentialConfigured = hasConfiguredProviderCredential(ctx.modelRegistry, model);
-    if (auth.ok === true && !usable && !isOAuth && !resolvedEmptyApiKey && !providerCredentialConfigured) {
-      providerCredentialConfigured = await this.recheckProviderCredential(ctx.modelRegistry, model, provider);
-    }
-    const signsAtRequestTime = auth.ok === true && !isOAuth && !resolvedEmptyApiKey && providerCredentialConfigured;
-    if (!auth.ok || !usable && !signsAtRequestTime) {
-      const reason = isOAuth ? `authentication failed for provider "${provider}" \u2014 OAuth credentials may have expired; run '/login ${provider}' to re-authenticate` : `no API key or auth headers for provider "${provider}"`;
-      debugLog("resolve.rejected", {
-        provider,
-        reason,
-        authOk: auth.ok === true,
-        hasApiKey: typeof auth.apiKey === "string" && auth.apiKey.length > 0,
-        resolvedEmptyApiKey,
-        headerCount: countHeaders(auth.headers),
-        usableHeaderCount: countUsableHeaders(auth.headers),
-        isOAuth,
-        providerCredentialConfigured,
-        signsAtRequestTime
-      });
-      return { ok: false, reason };
-    }
-    if (!usable) {
-      debugLog("resolve.request_time_signing", { provider, providerCredentialConfigured });
-    }
+  rejectCandidate(options) {
+    const { provider, isOAuth, auth, resolvedEmptyApiKey, providerCredentialConfigured, signsAtRequestTime } = options;
+    const reason = isOAuth ? `authentication failed for provider "${provider}" \u2014 OAuth credentials may have expired; run '/login ${provider}' to re-authenticate` : `no API key or auth headers for provider "${provider}"`;
+    debugLog("resolve.rejected", {
+      provider,
+      reason,
+      authOk: auth.ok === true,
+      hasApiKey: typeof auth.apiKey === "string" && auth.apiKey.length > 0,
+      resolvedEmptyApiKey,
+      headerCount: countHeaders(auth.headers),
+      usableHeaderCount: countUsableHeaders(auth.headers),
+      isOAuth,
+      providerCredentialConfigured,
+      signsAtRequestTime
+    });
+    return { ok: false, reason };
+  }
+  buildAcceptedCandidate(model, auth) {
     const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
     return {
       ok: true,
@@ -5147,6 +5199,38 @@ var Runtime = class {
       env: auth.env,
       baseUrl: auth.baseUrl
     };
+  }
+  async resolveProviderCredentialConfigured(options) {
+    const configured = hasConfiguredProviderCredential(options.registry, options.model);
+    if (configured || !options.canRecheck) return configured;
+    return this.recheckProviderCredential(options.registry, options.model, options.provider);
+  }
+  /** Apply Pi's request-auth acceptance rule to one already-selected model. */
+  async resolveCandidate(ctx, model) {
+    const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+    const { provider, isOAuth } = inspectCandidateModel(ctx, model);
+    const { usable, resolvedEmptyApiKey, ambientEligible } = classifyCandidateAuth(auth, isOAuth);
+    const providerCredentialConfigured = await this.resolveProviderCredentialConfigured({
+      registry: ctx.modelRegistry,
+      model,
+      provider,
+      canRecheck: ambientEligible && !usable
+    });
+    const signsAtRequestTime = ambientEligible && providerCredentialConfigured;
+    if (!auth.ok || !usable && !signsAtRequestTime) {
+      return this.rejectCandidate({
+        provider,
+        isOAuth,
+        auth,
+        resolvedEmptyApiKey,
+        providerCredentialConfigured,
+        signsAtRequestTime
+      });
+    }
+    if (!usable) {
+      debugLog("resolve.request_time_signing", { provider, providerCredentialConfigured });
+    }
+    return this.buildAcceptedCandidate(model, auth);
   }
   /**
    * Re-check one provider's credential live, then re-read pi's snapshot.

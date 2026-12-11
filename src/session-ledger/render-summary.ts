@@ -122,6 +122,101 @@ function renderFiles(selection: FileSelection): string {
 	return text ? `${text}\n\n${note}` : note;
 }
 
+type BudgetedSummarySelection = {
+	reflections: Reflection[];
+	observations: Observation[];
+	fileSelection?: FileSelection;
+	filesText: string;
+};
+
+function hasPositiveBudget(maxTokens: number | undefined): maxTokens is number {
+	return maxTokens !== undefined && Number.isFinite(maxTokens) && maxTokens > 0;
+}
+
+function selectSummaryRecords(
+	reflections: Reflection[],
+	observations: Observation[],
+	wantedFiles: FileLists | undefined,
+	maxTokens: number | undefined,
+): BudgetedSummarySelection {
+	if (!hasPositiveBudget(maxTokens)) {
+		const fileSelection = wantedFiles ? { files: wantedFiles, omitted: 0 } : undefined;
+		return {
+			reflections,
+			observations,
+			fileSelection,
+			filesText: fileSelection ? renderFiles(fileSelection) : "",
+		};
+	}
+
+	const fixed =
+		estimateTokens(CONTEXT_USAGE_INSTRUCTIONS) + estimateTokens("## Reflections\n## Observations\n\n\n\n") + 40;
+	let budget = Math.max(0, maxTokens - fixed);
+	let fileSelection: FileSelection | undefined;
+	let filesText = "";
+	if (wantedFiles) {
+		fileSelection = selectFilesWithinBudget(wantedFiles, Math.floor(budget * SUMMARY_FILES_MAX_SHARE));
+		filesText = renderFiles(fileSelection);
+		if (filesText) budget = Math.max(0, budget - estimateTokens(filesText) - 1);
+	}
+	// Observations are the chronological record and must not be crowded out
+	// by verbose reflections: reserve them a share first, give reflections
+	// the remainder, then let observations reclaim whatever reflections left.
+	const reserved = selectWithinBudget(
+		observations,
+		observationToSummaryLine,
+		Math.floor(budget * SUMMARY_OBSERVATIONS_MIN_SHARE),
+	);
+	const pickedReflections = selectWithinBudget(reflections, reflectionToSummaryLine, budget - reserved.tokens);
+	const keptObservations = selectWithinBudget(
+		observations,
+		observationToSummaryLine,
+		budget - pickedReflections.tokens,
+	).kept;
+
+	return { reflections: pickedReflections.kept, observations: keptObservations, fileSelection, filesText };
+}
+
+function formatOmittedRecordCount<T>(all: T[], kept: T[], singular: string): string | undefined {
+	const count = all.length - kept.length;
+	if (count <= 0) return undefined;
+	return `${count} ${omittedQualifier(all, kept)}${singular}${count === 1 ? "" : "s"}`;
+}
+
+function formatOmittedSummaryNote(
+	reflections: Reflection[],
+	keptReflections: Reflection[],
+	observations: Observation[],
+	keptObservations: Observation[],
+): string | undefined {
+	// "older" is only true when every omitted record predates every kept one;
+	// a skipped long newest record leaves older ones in the summary.
+	const omitted = [
+		formatOmittedRecordCount(reflections, keptReflections, "reflection"),
+		formatOmittedRecordCount(observations, keptObservations, "observation"),
+	].filter((part): part is string => part !== undefined);
+	if (omitted.length === 0) return undefined;
+	return `(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`;
+}
+
+function assembleSummaryText(
+	reflections: Reflection[],
+	observations: Observation[],
+	selected: BudgetedSummarySelection,
+): string {
+	const parts: string[] = [CONTEXT_USAGE_INSTRUCTIONS];
+	if (selected.reflections.length > 0) {
+		parts.push(`## Reflections\n${selected.reflections.map(reflectionToSummaryLine).join("\n")}`);
+	}
+	if (selected.observations.length > 0) {
+		parts.push(`## Observations\n${selected.observations.map(observationToSummaryLine).join("\n")}`);
+	}
+	if (selected.filesText) parts.push(selected.filesText);
+	const omittedNote = formatOmittedSummaryNote(reflections, selected.reflections, observations, selected.observations);
+	if (omittedNote) parts.push(omittedNote);
+	return parts.join("\n\n");
+}
+
 export function renderSummaryWithBudget(
 	reflections: Reflection[],
 	observations: Observation[],
@@ -131,79 +226,21 @@ export function renderSummaryWithBudget(
 		return { text: "", reflections: [], observations: [], omittedReflections: 0, omittedObservations: 0 };
 	}
 
-	let keptReflections = reflections;
-	let keptObservations = observations;
-	const maxTokens = options.maxTokens;
 	const wantedFiles =
 		options.files && options.files.readFiles.length + options.files.modifiedFiles.length > 0
 			? options.files
 			: undefined;
-	let fileSelection: FileSelection | undefined;
-	let filesText = "";
-	if (maxTokens !== undefined && Number.isFinite(maxTokens) && maxTokens > 0) {
-		const fixed =
-			estimateTokens(CONTEXT_USAGE_INSTRUCTIONS) + estimateTokens("## Reflections\n## Observations\n\n\n\n") + 40;
-		let budget = Math.max(0, maxTokens - fixed);
-		if (wantedFiles) {
-			fileSelection = selectFilesWithinBudget(wantedFiles, Math.floor(budget * SUMMARY_FILES_MAX_SHARE));
-			filesText = renderFiles(fileSelection);
-			if (filesText) budget = Math.max(0, budget - estimateTokens(filesText) - 1);
-		}
-		// Observations are the chronological record and must not be crowded out
-		// by verbose reflections: reserve them a share first, give reflections
-		// the remainder, then let observations reclaim whatever reflections left.
-		const reserved = selectWithinBudget(
-			observations,
-			observationToSummaryLine,
-			Math.floor(budget * SUMMARY_OBSERVATIONS_MIN_SHARE),
-		);
-		const pickedReflections = selectWithinBudget(reflections, reflectionToSummaryLine, budget - reserved.tokens);
-		keptReflections = pickedReflections.kept;
-		keptObservations = selectWithinBudget(
-			observations,
-			observationToSummaryLine,
-			budget - pickedReflections.tokens,
-		).kept;
-	}
+	const selected = selectSummaryRecords(reflections, observations, wantedFiles, options.maxTokens);
 
-	if (wantedFiles && !fileSelection) {
-		fileSelection = { files: wantedFiles, omitted: 0 };
-		filesText = renderFiles(fileSelection);
-	}
-
-	const omittedReflections = reflections.length - keptReflections.length;
-	const omittedObservations = observations.length - keptObservations.length;
-	const parts: string[] = [CONTEXT_USAGE_INSTRUCTIONS];
-	if (keptReflections.length > 0) {
-		parts.push(`## Reflections\n${keptReflections.map(reflectionToSummaryLine).join("\n")}`);
-	}
-	if (keptObservations.length > 0) {
-		parts.push(`## Observations\n${keptObservations.map(observationToSummaryLine).join("\n")}`);
-	}
-	if (filesText) parts.push(filesText);
-	if (omittedReflections > 0 || omittedObservations > 0) {
-		const omitted: string[] = [];
-		// "older" is only true when every omitted record predates every kept one;
-		// a skipped long newest record leaves older ones in the summary.
-		if (omittedReflections > 0)
-			omitted.push(
-				`${omittedReflections} ${omittedQualifier(reflections, keptReflections)}reflection${omittedReflections === 1 ? "" : "s"}`,
-			);
-		if (omittedObservations > 0)
-			omitted.push(
-				`${omittedObservations} ${omittedQualifier(observations, keptObservations)}observation${omittedObservations === 1 ? "" : "s"}`,
-			);
-		parts.push(
-			`(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`,
-		);
-	}
 	return {
-		text: parts.join("\n\n"),
-		reflections: keptReflections,
-		observations: keptObservations,
-		omittedReflections,
-		omittedObservations,
-		...(fileSelection ? { files: fileSelection.files, omittedFiles: fileSelection.omitted } : {}),
+		text: assembleSummaryText(reflections, observations, selected),
+		reflections: selected.reflections,
+		observations: selected.observations,
+		omittedReflections: reflections.length - selected.reflections.length,
+		omittedObservations: observations.length - selected.observations.length,
+		...(selected.fileSelection
+			? { files: selected.fileSelection.files, omittedFiles: selected.fileSelection.omitted }
+			: {}),
 	};
 }
 

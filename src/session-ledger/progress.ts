@@ -151,20 +151,23 @@ type UsageLike = {
 	cacheWrite?: number;
 };
 
+function positiveFiniteNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value);
+}
+
 export function contextTokensFromUsage(usage: unknown): number | undefined {
 	if (!usage || typeof usage !== "object") return undefined;
 	const u = usage as UsageLike;
-	const total =
-		typeof u.totalTokens === "number" && Number.isFinite(u.totalTokens) && u.totalTokens > 0
-			? u.totalTokens
-			: undefined;
+	const total = positiveFiniteNumber(u.totalTokens);
 	if (total !== undefined) return total;
 	const parts = [u.input, u.output, u.cacheRead, u.cacheWrite];
-	if (parts.every((p) => typeof p === "number" && Number.isFinite(p))) {
-		const sum = parts.reduce<number>((acc, p) => acc + (p ?? 0), 0);
-		return sum > 0 ? sum : undefined;
-	}
-	return undefined;
+	if (!parts.every(isFiniteNumber)) return undefined;
+	const sum = parts.reduce((acc, p) => acc + p, 0);
+	return sum > 0 ? sum : undefined;
 }
 
 function validAssistantContextTokens(entry: Entry): number | undefined {
