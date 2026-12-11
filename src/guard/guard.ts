@@ -6,9 +6,9 @@
  */
 import { createHash } from "node:crypto";
 import { COMPRESSORS } from "./compress/index.js";
-import { PROTECTED_TAIL, REASONING_TRIMMED, guardMessages, isToolOutput, requestSize } from "./trim.js";
 import { route } from "./router.js";
 import { hashId } from "./store.js";
+import { guardMessages, isToolOutput, PROTECTED_TAIL, REASONING_TRIMMED, requestSize } from "./trim.js";
 
 /** Texts shorter than this are never compressed. */
 export const MIN_COMPRESS_CHARS = 2_000;
@@ -27,16 +27,26 @@ const KEEP_RATIO = 0.8;
 export const HARD_LIMIT_CHARS = 190_000;
 
 export { requestSize };
+
 const lineCount = (text) => text.split("\n").length;
 
 export function marker(id, kind, lineCountValue) {
-  return `\n[compressed ${kind}: ${lineCountValue} lines → summary · full text: recall id=${id}]`;
+	return `\n[compressed ${kind}: ${lineCountValue} lines → summary · full text: recall id=${id}]`;
 }
 
 function headTail(text) {
-  const head = Math.floor(HEAD_TAIL_BUDGET * 0.7);
-  const tail = HEAD_TAIL_BUDGET - head;
-  return `${text.slice(0, head)}\n[…]\n${text.slice(text.length - tail)}`;
+	const head = Math.floor(HEAD_TAIL_BUDGET * 0.7);
+	const tail = HEAD_TAIL_BUDGET - head;
+	return `${text.slice(0, head)}\n[…]\n${text.slice(text.length - tail)}`;
+}
+
+const fitsKeepRatio = (result, text) => result.length < KEEP_RATIO * text.length;
+
+/** The kind-specific compressor's result with its marker, or undefined when that compressor does not apply. */
+function kindSummary(text, id, kind, compressors) {
+	if (kind === "plain") return undefined;
+	const body = compressors[kind](text);
+	return body === text ? undefined : body + marker(id, kind, lineCount(text));
 }
 
 /**
@@ -44,47 +54,57 @@ function headTail(text) {
  * useful, the head and tail of the text are kept instead, so nothing is cut without a marker.
  */
 export function compressText(text, toolName, store, compressors = COMPRESSORS) {
-  if (typeof text !== "string" || store.isForm("out", text)) return text;
-  const id = hashId(text);
-  const applied = store.form("out", id);
-  if (applied) return applied.compressed;
-  if (text.length < MIN_COMPRESS_CHARS) return text;
-  const lines = lineCount(text);
-  const fits = (result) => result.length < KEEP_RATIO * text.length;
-  const kind = route(text, toolName);
-  let result;
-  if (kind !== "plain") {
-    const body = compressors[kind](text);
-    if (body !== text) result = body + marker(id, kind, lines);
-  }
-  if (result === undefined || !fits(result)) result = headTail(text) + marker(id, "plain", lines);
-  if (!fits(result)) return text;
-  store.remember("out", text, result);
-  return result;
+	if (typeof text !== "string" || store.isForm("out", text)) return text;
+	const id = hashId(text);
+	const applied = store.form("out", id);
+	if (applied) return applied.compressed;
+	if (text.length < MIN_COMPRESS_CHARS) return text;
+	let result = kindSummary(text, id, route(text, toolName), compressors);
+	if (result === undefined || !fitsKeepRatio(result, text))
+		result = headTail(text) + marker(id, "plain", lineCount(text));
+	if (!fitsKeepRatio(result, text)) return text;
+	store.remember("out", text, result);
+	return result;
 }
 
+/** Applies `rewrite` to a tool-result block: text blocks only, every other block comes back as it is. */
+function rewriteTextBlock(block, rewrite, toolName) {
+	if (block?.type !== "text" || typeof block.text !== "string") return block;
+	const next = rewrite(block.text, toolName);
+	return next === block.text ? block : { ...block, text: next };
+}
+
+function rewriteToolResult(message, rewrite) {
+	if (!Array.isArray(message.content)) return message;
+	let changed = false;
+	const content = message.content.map((block) => {
+		const next = rewriteTextBlock(block, rewrite, message.toolName);
+		if (next !== block) changed = true;
+		return next;
+	});
+	return changed ? { ...message, content } : message;
+}
+
+function rewriteBashOutput(message, rewrite) {
+	if (typeof message.output !== "string") return message;
+	const output = rewrite(message.output, "bash");
+	return output === message.output ? message : { ...message, output };
+}
+
+/** Rewriter per role. Only tool output is rewritten; every other role comes back as it is. */
+const REWRITERS = new Map([
+	["toolResult", rewriteToolResult],
+	["bashExecution", rewriteBashOutput],
+]);
+
 /**
- * Applies `text` to each tool-output text (toolResult text blocks, bashExecution output). Returns
+ * Applies `rewrite` to each tool-output text (toolResult text blocks, bashExecution output). Returns
  * the same message when nothing changed. Tool-call arguments are never rewritten: models copy
  * the markers as real commands or file bodies, so an argument must stay exactly as the model wrote it.
  */
-function rewriteMessage(message, text) {
-  if (message?.role === "toolResult" && Array.isArray(message.content)) {
-    let changed = false;
-    const content = message.content.map((block) => {
-      if (block?.type !== "text" || typeof block.text !== "string") return block;
-      const next = text(block.text, message.toolName);
-      if (next === block.text) return block;
-      changed = true;
-      return { ...block, text: next };
-    });
-    return changed ? { ...message, content } : message;
-  }
-  if (message?.role === "bashExecution" && typeof message.output === "string") {
-    const output = text(message.output, "bash");
-    return output === message.output ? message : { ...message, output };
-  }
-  return message;
+function rewriteMessage(message, rewrite) {
+	const handler = REWRITERS.get(message?.role);
+	return handler ? handler(message, rewrite) : message;
 }
 
 /**
@@ -99,32 +119,34 @@ function rewriteMessage(message, text) {
  * indices of it.
  */
 function pinnedFor(messages, turnStart) {
-  const lastAssistant = lastIndexWhere(messages, (m) => m?.role === "assistant");
-  const retrieveFrom = Math.max(turnStart, 0);
-  return (m, i) =>
-    (lastAssistant >= 0 && i > lastAssistant && isToolOutput(m)) ||
-    (i >= retrieveFrom && m?.role === "toolResult" && m.toolName === "recall");
+	const lastAssistant = lastIndexWhere(messages, (m) => m?.role === "assistant");
+	const retrieveFrom = Math.max(turnStart, 0);
+	return (m, i) =>
+		(lastAssistant >= 0 && i > lastAssistant && isToolOutput(m)) ||
+		(i >= retrieveFrom && m?.role === "toolResult" && m.toolName === "recall");
 }
 
 /** Re-applies whatever form a text got on an earlier turn. */
 function stickyOne(message, store) {
-  return rewriteMessage(message, (s) => store.form("out", hashId(s))?.compressed ?? s);
+	return rewriteMessage(message, (s) => store.form("out", hashId(s))?.compressed ?? s);
 }
 
 /** Phase A: compress tool output. Built from out[i]. */
 function compressOne(message, store, compressors) {
-  return rewriteMessage(message, (s, toolName) => compressText(s, toolName, store, compressors));
+	return rewriteMessage(message, (s, toolName) => compressText(s, toolName, store, compressors));
 }
 
 /** Phase A2: replace long tool output with a one-line marker. */
 function collapseText(text, toolName, store) {
-  const stub = `[old ${toolName || "bash"} output: ${lineCount(text)} lines, ${text.length} chars hidden · recall id=${hashId(text)}]`;
-  store.remember("out", text, stub, true);
-  return stub;
+	const stub = `[old ${toolName || "bash"} output: ${lineCount(text)} lines, ${text.length} chars hidden · recall id=${hashId(text)}]`;
+	store.remember("out", text, stub, true);
+	return stub;
 }
 
 function collapseOne(message, store) {
-  return rewriteMessage(message, (s, toolName) => (s.length > COLLAPSE_MIN_CHARS ? collapseText(s, toolName, store) : s));
+	return rewriteMessage(message, (s, toolName) =>
+		s.length > COLLAPSE_MIN_CHARS ? collapseText(s, toolName, store) : s,
+	);
 }
 
 /**
@@ -132,13 +154,30 @@ function collapseOne(message, store) {
  * means "nothing to add": whatever out[i] holds (the sticky form) stays.
  */
 function apply(out, i, base, candidate, total) {
-  if (candidate === base) return total;
-  const delta = requestSize(candidate) - requestSize(out[i]);
-  out[i] = candidate;
-  return total + delta;
+	if (candidate === base) return total;
+	const delta = requestSize(candidate) - requestSize(out[i]);
+	out[i] = candidate;
+	return total + delta;
 }
 
 const turnStates = new WeakMap();
+
+/**
+ * Phases A and A2 of cutHistory, oldest message first, each down to BAND of the target: compress tool
+ * output, then collapse what is still above it. Returns the new total.
+ */
+function shrinkToBand(list, out, limit, total, target, store, compressors, pinned) {
+	const goal = BAND * target;
+	for (let i = 0; i < limit && total > goal; i++) {
+		if (pinned(list[i], i)) continue;
+		total = apply(out, i, out[i], compressOne(out[i], store, compressors), total);
+	}
+	for (let i = 0; i < limit && total > goal; i++) {
+		if (pinned(list[i], i)) continue;
+		total = apply(out, i, list[i], collapseOne(list[i], store), total);
+	}
+	return total;
+}
 
 /**
  * The pipeline that shrinks one history list toward `target` serialized characters:
@@ -150,23 +189,21 @@ const turnStates = new WeakMap();
  * The newest PROTECTED_TAIL messages of `list` are never touched. Finally, signed reasoning
  * after the first changed message is dropped (see dropSignedThinking).
  */
-function cutHistory(list, target, store, compressors, protect = PROTECTED_TAIL, turnStart = list.length - 1, pinned = () => false) {
-  const limit = Math.max(0, list.length - protect);
-  const out = list.map((m, i) => (i < limit && !pinned(m, i) ? stickyOne(m, store) : m));
-  let total = requestSize(out);
-  if (total > target) {
-    const goal = BAND * target;
-    for (let i = 0; i < limit && total > goal; i++) {
-      if (pinned(list[i], i)) continue;
-      total = apply(out, i, out[i], compressOne(out[i], store, compressors), total);
-    }
-    for (let i = 0; i < limit && total > goal; i++) {
-      if (pinned(list[i], i)) continue;
-      total = apply(out, i, list[i], collapseOne(list[i], store), total);
-    }
-  }
-  const result = total > target ? guardMessages(out, target, store, pinned) : out;
-  return dropSignedThinking(list, result, turnStart);
+function cutHistory(
+	list,
+	target,
+	store,
+	compressors,
+	protect = PROTECTED_TAIL,
+	turnStart = list.length - 1,
+	pinned = () => false,
+) {
+	const limit = Math.max(0, list.length - protect);
+	const out = list.map((m, i) => (i < limit && !pinned(m, i) ? stickyOne(m, store) : m));
+	let total = requestSize(out);
+	if (total > target) total = shrinkToBand(list, out, limit, total, target, store, compressors, pinned);
+	const result = total > target ? guardMessages(out, target, store, pinned) : out;
+	return dropSignedThinking(list, result, turnStart);
 }
 
 /**
@@ -177,11 +214,11 @@ const SIGNING_APIS = new Set(["anthropic-messages", "bedrock-converse-stream"]);
 
 /** A block the provider verifies against the text before it: Anthropic signed thinking, or redacted thinking. */
 export const isSignedBlock = (block, message) =>
-  block?.type === "redacted_thinking"
-  || (block?.type === "thinking" && SIGNING_APIS.has(message?.api) && Boolean(block.thinkingSignature || block.signature));
+	block?.type === "redacted_thinking" ||
+	(block?.type === "thinking" && SIGNING_APIS.has(message?.api) && Boolean(block.thinkingSignature || block.signature));
 
 export const hasSignedBlock = (m) =>
-  m?.role === "assistant" && Array.isArray(m.content) && m.content.some((block) => isSignedBlock(block, m));
+	m?.role === "assistant" && Array.isArray(m.content) && m.content.some((block) => isSignedBlock(block, m));
 
 /**
  * Anthropic signs every thinking block over everything before it, so a signed block is only
@@ -192,19 +229,19 @@ export const hasSignedBlock = (m) =>
  * REASONING_TRIMMED. Returns `result` untouched when nothing changed.
  */
 function dropSignedThinking(list, result, turnStart) {
-  const first = result.findIndex((m, i) => m !== list[i]);
-  if (first === -1) return result;
-  return result.map((message, i) => {
-    if (i < first || i > turnStart || !hasSignedBlock(message)) return message;
-    let content = message.content.filter((block) => !isSignedBlock(block, message));
-    if (content.length === 0) content = [{ type: "text", text: REASONING_TRIMMED }];
-    return { ...message, content };
-  });
+	const first = result.findIndex((m, i) => m !== list[i]);
+	if (first === -1) return result;
+	return result.map((message, i) => {
+		if (i < first || i > turnStart || !hasSignedBlock(message)) return message;
+		let content = message.content.filter((block) => !isSignedBlock(block, message));
+		if (content.length === 0) content = [{ type: "text", text: REASONING_TRIMMED }];
+		return { ...message, content };
+	});
 }
 
 function lastIndexWhere(list, predicate) {
-  for (let i = list.length - 1; i >= 0; i--) if (predicate(list[i], i)) return i;
-  return -1;
+	for (let i = list.length - 1; i >= 0; i--) if (predicate(list[i], i)) return i;
+	return -1;
 }
 
 /**
@@ -213,7 +250,9 @@ function lastIndexWhere(list, predicate) {
  * same tool loop, and the provider merges it into the tool-result turn, so the turn goes on.
  */
 const isTurnStart = (messages, t) =>
-  messages[t]?.role !== "assistant" && messages[t]?.role !== "toolResult" && (t === 0 || messages[t - 1]?.role !== "toolResult");
+	messages[t]?.role !== "assistant" &&
+	messages[t]?.role !== "toolResult" &&
+	(t === 0 || messages[t - 1]?.role !== "toolResult");
 
 export const turnStartIndex = (messages) => lastIndexWhere(messages, (_, i) => isTurnStart(messages, i));
 
@@ -224,10 +263,24 @@ const fingerprint = (list) => createHash("sha1").update(JSON.stringify(list)).di
  * replay keeps the current message object everywhere else.
  */
 function freeze(raw, out) {
-  return { n: raw.length, key: fingerprint(raw), forms: out.map((m, i) => (m !== raw[i] ? m : undefined)) };
+	return { n: raw.length, key: fingerprint(raw), forms: out.map((m, i) => (m !== raw[i] ? m : undefined)) };
 }
 
-const replay = (frozen, messages) => messages.map((m, i) => (i < frozen.n ? frozen.forms[i] ?? m : m));
+const replay = (frozen, messages) => messages.map((m, i) => (i < frozen.n ? (frozen.forms[i] ?? m) : m));
+
+/** Puts back the original assistant messages after `from`: the current turn's assistant messages are never changed. */
+function restoreAssistants(out, messages, from) {
+	for (let i = from + 1; i < out.length; i++) if (messages[i]?.role === "assistant") out[i] = messages[i];
+}
+
+/** Applies `pass` to the tool output after index `from`, oldest first, while the total is over `hard`. Returns the new total. */
+function cutToolOutputAfter(out, messages, from, hard, total, pinned, pass) {
+	for (let i = from + 1; i < out.length && total > hard; i++) {
+		if (!isToolOutput(messages[i]) || pinned(messages[i], i)) continue;
+		total = apply(out, i, messages[i], pass(messages[i]), total);
+	}
+	return total;
+}
 
 /**
  * The emergency cut, for a list that is over `hard` after the normal cut. The current turn is
@@ -240,24 +293,57 @@ const replay = (frozen, messages) => messages.map((m, i) => (i < frozen.n ? froz
  * (see pinnedFor) are never cut here either.
  */
 function emergencyCut(messages, base, turnStart, target, hard, store, compressors, pinned) {
-  const currentSigned = messages.slice(turnStart + 1).some(hasSignedBlock);
-  // The current turn's assistant messages are never changed: cutHistory's trim passes may
-  // strip reasoning from them (the provider then rejects their tool calls), so they are restored.
-  const from = turnStart >= 0 ? turnStart : messages.length - 1;
-  const out = currentSigned ? base.slice() : cutHistory(messages, target, store, compressors, PROTECTED_TAIL, from, pinned);
-  for (let i = from + 1; i < out.length; i++) if (messages[i]?.role === "assistant") out[i] = messages[i];
-  let total = requestSize(out);
-  if (total <= hard) return out;
-  // In a turn with signed blocks this loop only reaches output after the newest signed assistant and
-  // before the last assistant message (pinned output is skipped below).
-  const newestSigned = Math.max(turnStart, lastIndexWhere(messages, hasSignedBlock));
-  for (const pass of [(m) => compressOne(m, store, compressors), (m) => collapseOne(m, store)]) {
-    for (let i = newestSigned + 1; i < out.length && total > hard; i++) {
-      if (!isToolOutput(messages[i]) || pinned(messages[i], i)) continue;
-      total = apply(out, i, messages[i], pass(messages[i]), total);
-    }
-  }
-  return out;
+	const currentSigned = messages.slice(turnStart + 1).some(hasSignedBlock);
+	// The current turn's assistant messages are never changed: cutHistory's trim passes may
+	// strip reasoning from them (the provider then rejects their tool calls), so they are restored.
+	const from = turnStart >= 0 ? turnStart : messages.length - 1;
+	const out = currentSigned
+		? base.slice()
+		: cutHistory(messages, target, store, compressors, PROTECTED_TAIL, from, pinned);
+	restoreAssistants(out, messages, from);
+	let total = requestSize(out);
+	if (total <= hard) return out;
+	// In a turn with signed blocks this loop only reaches output after the newest signed assistant and
+	// before the last assistant message (pinned output is skipped below).
+	const newestSigned = Math.max(turnStart, lastIndexWhere(messages, hasSignedBlock));
+	for (const pass of [(m) => compressOne(m, store, compressors), (m) => collapseOne(m, store)]) {
+		total = cutToolOutputAfter(out, messages, newestSigned, hard, total, pinned, pass);
+	}
+	return out;
+}
+
+/**
+ * The cut for this request, as { state, mode }. A frozen cut that still applies is replayed (mode
+ * "reuse"). Otherwise the head up to the current turn start is cut afresh ("turn"), or the whole
+ * list when there is no turn start ("none").
+ */
+function cutForTurn(messages, turnStart, target, store, compressors, pinned) {
+	const frozen = turnStates.get(store);
+	if (isReplayable(frozen, messages, turnStart)) return { state: frozen, mode: "reuse" };
+	if (turnStart >= 0) {
+		const head = messages.slice(0, turnStart + 1);
+		return {
+			state: freeze(head, cutHistory(head, target, store, compressors, PROTECTED_TAIL, turnStart, pinned)),
+			mode: "turn",
+		};
+	}
+	return {
+		state: freeze(
+			messages,
+			cutHistory(messages, target, store, compressors, PROTECTED_TAIL, messages.length - 1, pinned),
+		),
+		mode: "none",
+	};
+}
+
+/** A frozen cut still applies when the messages start with the same bytes and the current turn starts within the frozen prefix. */
+function isReplayable(frozen, messages, turnStart) {
+	return (
+		Boolean(frozen) &&
+		frozen.n <= messages.length &&
+		turnStart < frozen.n &&
+		fingerprint(messages.slice(0, frozen.n)) === frozen.key
+	);
 }
 
 /**
@@ -284,30 +370,17 @@ function emergencyCut(messages, base, turnStart, target, hard, store, compressor
  * mode is "turn", "reuse", "emergency", "over", "none" (no turn start), or "off" when target is 0.
  */
 export function guard(messages, { target, store, compressors = COMPRESSORS, hardLimit = HARD_LIMIT_CHARS } = {}) {
-  if (!(target > 0)) return { messages, mode: "off" };
-  const hard = Math.max(target, hardLimit);
-  const turnStart = turnStartIndex(messages);
-  const pinned = pinnedFor(messages, turnStart);
-  const frozen = turnStates.get(store);
-  let state;
-  let mode;
-  if (frozen && frozen.n <= messages.length && turnStart < frozen.n && fingerprint(messages.slice(0, frozen.n)) === frozen.key) {
-    state = frozen;
-    mode = "reuse";
-  } else if (turnStart >= 0) {
-    const head = messages.slice(0, turnStart + 1);
-    state = freeze(head, cutHistory(head, target, store, compressors, PROTECTED_TAIL, turnStart, pinned));
-    mode = "turn";
-  } else {
-    state = freeze(messages, cutHistory(messages, target, store, compressors, PROTECTED_TAIL, messages.length - 1, pinned));
-    mode = "none";
-  }
-  let out = replay(state, messages);
-  if (requestSize(out) > hard) {
-    state = freeze(messages, emergencyCut(messages, out, turnStart, target, hard, store, compressors, pinned));
-    out = replay(state, messages);
-    mode = requestSize(out) > hard ? "over" : "emergency";
-  }
-  turnStates.set(store, state);
-  return { messages: out.some((m, i) => m !== messages[i]) ? out : messages, mode };
+	if (!(target > 0)) return { messages, mode: "off" };
+	const hard = Math.max(target, hardLimit);
+	const turnStart = turnStartIndex(messages);
+	const pinned = pinnedFor(messages, turnStart);
+	let { state, mode } = cutForTurn(messages, turnStart, target, store, compressors, pinned);
+	let out = replay(state, messages);
+	if (requestSize(out) > hard) {
+		state = freeze(messages, emergencyCut(messages, out, turnStart, target, hard, store, compressors, pinned));
+		out = replay(state, messages);
+		mode = requestSize(out) > hard ? "over" : "emergency";
+	}
+	turnStates.set(store, state);
+	return { messages: out.some((m, i) => m !== messages[i]) ? out : messages, mode };
 }
