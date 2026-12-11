@@ -454,6 +454,24 @@ function foldEndIndex(entries, upToEntryId) {
 function isCustomEntry(entry, customType) {
   return entry.type === "custom" && entry.customType === customType;
 }
+function addFirstById(target, items) {
+  for (const item of items) {
+    if (!target.has(item.id)) target.set(item.id, item);
+  }
+}
+function applyLedgerEntry(entry, observationsById, reflectionsById, droppedObservationIds) {
+  if (isCustomEntry(entry, OM_OBSERVATIONS_RECORDED)) {
+    if (isObservationsRecordedData(entry.data)) addFirstById(observationsById, entry.data.observations);
+    return;
+  }
+  if (isCustomEntry(entry, OM_REFLECTIONS_RECORDED)) {
+    if (isReflectionsRecordedData(entry.data)) addFirstById(reflectionsById, entry.data.reflections);
+    return;
+  }
+  if (isCustomEntry(entry, OM_OBSERVATIONS_DROPPED) && isObservationsDroppedData(entry.data)) {
+    for (const observationId of entry.data.observationIds) droppedObservationIds.add(observationId);
+  }
+}
 function foldLedger(entries, options = {}) {
   const observationsById = /* @__PURE__ */ new Map();
   const reflectionsById = /* @__PURE__ */ new Map();
@@ -461,31 +479,7 @@ function foldLedger(entries, options = {}) {
   const endIdx = foldEndIndex(entries, options.upToEntryId);
   for (let i = 0; i <= endIdx; i++) {
     const entry = entries[i];
-    if (!entry) continue;
-    if (isCustomEntry(entry, OM_OBSERVATIONS_RECORDED)) {
-      if (!isObservationsRecordedData(entry.data)) continue;
-      for (const observation of entry.data.observations) {
-        if (!observationsById.has(observation.id)) {
-          observationsById.set(observation.id, observation);
-        }
-      }
-      continue;
-    }
-    if (isCustomEntry(entry, OM_REFLECTIONS_RECORDED)) {
-      if (!isReflectionsRecordedData(entry.data)) continue;
-      for (const reflection of entry.data.reflections) {
-        if (!reflectionsById.has(reflection.id)) {
-          reflectionsById.set(reflection.id, reflection);
-        }
-      }
-      continue;
-    }
-    if (isCustomEntry(entry, OM_OBSERVATIONS_DROPPED)) {
-      if (!isObservationsDroppedData(entry.data)) continue;
-      for (const observationId of entry.data.observationIds) {
-        droppedObservationIds.add(observationId);
-      }
-    }
+    if (entry) applyLedgerEntry(entry, observationsById, reflectionsById, droppedObservationIds);
   }
   const observations = Array.from(observationsById.values());
   const activeObservations = observations.filter((observation) => !droppedObservationIds.has(observation.id));
@@ -586,17 +580,21 @@ function findLastCompactionIndex(entries) {
   }
   return -1;
 }
+function positiveFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : void 0;
+}
+function isFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
 function contextTokensFromUsage(usage) {
   if (!usage || typeof usage !== "object") return void 0;
   const u = usage;
-  const total = typeof u.totalTokens === "number" && Number.isFinite(u.totalTokens) && u.totalTokens > 0 ? u.totalTokens : void 0;
+  const total = positiveFiniteNumber(u.totalTokens);
   if (total !== void 0) return total;
   const parts = [u.input, u.output, u.cacheRead, u.cacheWrite];
-  if (parts.every((p) => typeof p === "number" && Number.isFinite(p))) {
-    const sum = parts.reduce((acc, p) => acc + (p ?? 0), 0);
-    return sum > 0 ? sum : void 0;
-  }
-  return void 0;
+  if (!parts.every(isFiniteNumber)) return void 0;
+  const sum = parts.reduce((acc, p) => acc + p, 0);
+  return sum > 0 ? sum : void 0;
 }
 function validAssistantContextTokens(entry) {
   if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return void 0;
@@ -674,11 +672,6 @@ function unobservedSourceSpanBefore(entries, cutIndex) {
 }
 
 // src/session-ledger/projection.ts
-function entryIndexById2(entries) {
-  const indexes = /* @__PURE__ */ new Map();
-  for (let i = 0; i < entries.length; i++) indexes.set(entries[i].id, i);
-  return indexes;
-}
 function entryBoundary(entryId) {
   return { kind: "entry", entryId };
 }
@@ -702,40 +695,46 @@ function isAtOrBefore(index, boundaryIndex2) {
 function isCoveredAtOrBefore(entry, indexes, boundaryIndex2) {
   return isAtOrBefore(coverageIndex(entry, indexes), boundaryIndex2);
 }
+function appendUniqueById(target, seen, items) {
+  for (const item of items) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    target.push(item);
+  }
+}
+function applyProjectionEntry(entry, state, boundaries, indexes) {
+  if (isObservationsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.observations)) {
+    appendUniqueById(state.observations, state.observationsById, entry.data.observations);
+    return;
+  }
+  if (isReflectionsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.reflections)) {
+    appendUniqueById(state.reflections, state.reflectionsById, entry.data.reflections);
+    return;
+  }
+  if (isObservationsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.drops)) {
+    for (const observationId of entry.data.observationIds) state.droppedObservationIds.add(observationId);
+  }
+}
 function foldProjection(entries, options) {
-  const indexes = entryIndexById2(entries);
-  const observationsBoundary = boundaryIndex(entries, indexes, options.observationsBoundary);
-  const reflectionsBoundary = boundaryIndex(entries, indexes, options.reflectionsBoundary);
-  const dropsBoundary = boundaryIndex(entries, indexes, options.dropsBoundary);
-  const observations = [];
-  const reflections = [];
-  const observationsById = /* @__PURE__ */ new Set();
-  const reflectionsById = /* @__PURE__ */ new Set();
-  const droppedObservationIds = /* @__PURE__ */ new Set();
+  const indexes = entryIndexById(entries);
+  const boundaries = {
+    observations: boundaryIndex(entries, indexes, options.observationsBoundary),
+    reflections: boundaryIndex(entries, indexes, options.reflectionsBoundary),
+    drops: boundaryIndex(entries, indexes, options.dropsBoundary)
+  };
+  const state = {
+    observations: [],
+    reflections: [],
+    observationsById: /* @__PURE__ */ new Set(),
+    reflectionsById: /* @__PURE__ */ new Set(),
+    droppedObservationIds: /* @__PURE__ */ new Set()
+  };
   for (const entry of entries) {
-    if (isObservationsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, observationsBoundary)) {
-      for (const observation of entry.data.observations) {
-        if (observationsById.has(observation.id)) continue;
-        observationsById.add(observation.id);
-        observations.push(observation);
-      }
-      continue;
-    }
-    if (isReflectionsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, reflectionsBoundary)) {
-      for (const reflection of entry.data.reflections) {
-        if (reflectionsById.has(reflection.id)) continue;
-        reflectionsById.add(reflection.id);
-        reflections.push(reflection);
-      }
-      continue;
-    }
-    if (isObservationsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, dropsBoundary)) {
-      for (const observationId of entry.data.observationIds) droppedObservationIds.add(observationId);
-    }
+    applyProjectionEntry(entry, state, boundaries, indexes);
   }
   return {
-    observations: observations.filter((observation) => !droppedObservationIds.has(observation.id)),
-    reflections
+    observations: state.observations.filter((observation) => !state.droppedObservationIds.has(observation.id)),
+    reflections: state.reflections
   };
 }
 function projectionFromMemoryDetails(details) {
@@ -768,7 +767,7 @@ function visibleProjection(entries, upToEntryId) {
   return buildCompactionProjection(entries, upToEntryId, { observationsPoolMaxTokens: Number.POSITIVE_INFINITY });
 }
 function latestFullFoldBoundaryId(entries) {
-  const indexes = entryIndexById2(entries);
+  const indexes = entryIndexById(entries);
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (entry.type !== "compaction") continue;
@@ -859,7 +858,7 @@ function indexLedger(entries) {
       continue;
     }
     if (isObservationsDroppedEntry(entry)) {
-      entry.data.observationIds.forEach((id) => droppedIds.add(id));
+      for (const id of entry.data.observationIds) droppedIds.add(id);
     }
   }
   return { observations, reflections, droppedIds };
@@ -908,35 +907,50 @@ function notFound(memoryId) {
     partial: false
   };
 }
-function recallMemorySources(entries, memoryId) {
-  const { observations: indexedObservations, reflections: indexedReflections, droppedIds } = indexLedger(entries);
-  const directObservationMatches2 = indexedObservations.filter(({ observation }) => observation.id === memoryId);
-  const reflectionMatches = indexedReflections.filter(({ reflection }) => reflection.id === memoryId);
-  if (directObservationMatches2.length === 0 && reflectionMatches.length === 0) return notFound(memoryId);
-  const observationsById = /* @__PURE__ */ new Map();
+function firstObservationById(indexedObservations) {
+  const byId = /* @__PURE__ */ new Map();
   for (const indexed of indexedObservations) {
-    if (!observationsById.has(indexed.observation.id)) observationsById.set(indexed.observation.id, indexed);
+    if (!byId.has(indexed.observation.id)) byId.set(indexed.observation.id, indexed);
   }
-  const recalledByKey = /* @__PURE__ */ new Map();
-  const missingSupportingObservationIds = [];
-  function addObservation(indexed) {
-    const key = `${indexed.entryId}:${indexed.recordIndex}`;
-    if (recalledByKey.has(key)) return;
-    const recalled = resolveObservationSources(entries, indexed.observation, indexed);
-    recalled.status = droppedIds.has(indexed.observation.id) ? "dropped" : "active";
-    recalledByKey.set(key, recalled);
-  }
-  for (const match of directObservationMatches2) addObservation(match);
+  return byId;
+}
+function classifyRecallKind(directCount, reflectionCount) {
+  if (directCount > 0 && reflectionCount > 0) return "mixed";
+  return reflectionCount > 0 ? "reflection" : "observation";
+}
+function collectSupportingObservations(reflectionMatches, observationsById, addObservation) {
+  const missing = [];
   for (const { reflection } of reflectionMatches) {
     for (const observationId of uniqueStrings(reflection.supportingObservationIds)) {
       const indexed = observationsById.get(observationId);
       if (!indexed) {
-        missingSupportingObservationIds.push(observationId);
+        missing.push(observationId);
         continue;
       }
       addObservation(indexed);
     }
   }
+  return uniqueStrings(missing);
+}
+function recallMemorySources(entries, memoryId) {
+  const { observations: indexedObservations, reflections: indexedReflections, droppedIds } = indexLedger(entries);
+  const directObservationMatches2 = indexedObservations.filter(({ observation }) => observation.id === memoryId);
+  const reflectionMatches = indexedReflections.filter(({ reflection }) => reflection.id === memoryId);
+  if (directObservationMatches2.length === 0 && reflectionMatches.length === 0) return notFound(memoryId);
+  const recalledByKey = /* @__PURE__ */ new Map();
+  const addObservation = (indexed) => {
+    const key = `${indexed.entryId}:${indexed.recordIndex}`;
+    if (recalledByKey.has(key)) return;
+    const recalled = resolveObservationSources(entries, indexed.observation, indexed);
+    recalled.status = droppedIds.has(indexed.observation.id) ? "dropped" : "active";
+    recalledByKey.set(key, recalled);
+  };
+  for (const match of directObservationMatches2) addObservation(match);
+  const missingSupportingObservationIds = collectSupportingObservations(
+    reflectionMatches,
+    firstObservationById(indexedObservations),
+    addObservation
+  );
   const recalledObservations = Array.from(recalledByKey.values());
   const recalledReflections = reflectionMatches.map(({ reflection, entryId, recordIndex }) => ({
     reflection,
@@ -946,20 +960,19 @@ function recallMemorySources(entries, memoryId) {
   const sourceEntries = uniqueById(recalledObservations.flatMap((match) => match.sourceEntries));
   const missingSourceEntryIds = uniqueStrings(recalledObservations.flatMap((match) => match.missingSourceEntryIds));
   const nonSourceEntryIds = uniqueStrings(recalledObservations.flatMap((match) => match.nonSourceEntryIds));
-  const uniqueMissingSupportingObservationIds = uniqueStrings(missingSupportingObservationIds);
   const matchCount = directObservationMatches2.length + reflectionMatches.length;
   return {
     status: "found",
     memoryId,
-    kind: directObservationMatches2.length > 0 && reflectionMatches.length > 0 ? "mixed" : reflectionMatches.length > 0 ? "reflection" : "observation",
+    kind: classifyRecallKind(directObservationMatches2.length, reflectionMatches.length),
     reflections: recalledReflections,
     observations: recalledObservations,
     sourceEntries,
     missingSourceEntryIds,
     nonSourceEntryIds,
-    missingSupportingObservationIds: uniqueMissingSupportingObservationIds,
+    missingSupportingObservationIds,
     collision: matchCount > 1,
-    partial: missingSourceEntryIds.length > 0 || nonSourceEntryIds.length > 0 || uniqueMissingSupportingObservationIds.length > 0
+    partial: missingSourceEntryIds.length > 0 || nonSourceEntryIds.length > 0 || missingSupportingObservationIds.length > 0
   };
 }
 
@@ -1032,74 +1045,82 @@ function renderFiles(selection) {
 
 ${note}` : note;
 }
+function hasPositiveBudget(maxTokens) {
+  return maxTokens !== void 0 && Number.isFinite(maxTokens) && maxTokens > 0;
+}
+function selectSummaryRecords(reflections, observations, wantedFiles, maxTokens) {
+  if (!hasPositiveBudget(maxTokens)) {
+    const fileSelection2 = wantedFiles ? { files: wantedFiles, omitted: 0 } : void 0;
+    return {
+      reflections,
+      observations,
+      fileSelection: fileSelection2,
+      filesText: fileSelection2 ? renderFiles(fileSelection2) : ""
+    };
+  }
+  const fixed = estimateTokens(CONTEXT_USAGE_INSTRUCTIONS) + estimateTokens("## Reflections\n## Observations\n\n\n\n") + 40;
+  let budget = Math.max(0, maxTokens - fixed);
+  let fileSelection;
+  let filesText = "";
+  if (wantedFiles) {
+    fileSelection = selectFilesWithinBudget(wantedFiles, Math.floor(budget * SUMMARY_FILES_MAX_SHARE));
+    filesText = renderFiles(fileSelection);
+    if (filesText) budget = Math.max(0, budget - estimateTokens(filesText) - 1);
+  }
+  const reserved = selectWithinBudget(
+    observations,
+    observationToSummaryLine,
+    Math.floor(budget * SUMMARY_OBSERVATIONS_MIN_SHARE)
+  );
+  const pickedReflections = selectWithinBudget(reflections, reflectionToSummaryLine, budget - reserved.tokens);
+  const keptObservations = selectWithinBudget(
+    observations,
+    observationToSummaryLine,
+    budget - pickedReflections.tokens
+  ).kept;
+  return { reflections: pickedReflections.kept, observations: keptObservations, fileSelection, filesText };
+}
+function formatOmittedRecordCount(all, kept, singular) {
+  const count = all.length - kept.length;
+  if (count <= 0) return void 0;
+  return `${count} ${omittedQualifier(all, kept)}${singular}${count === 1 ? "" : "s"}`;
+}
+function formatOmittedSummaryNote(reflections, keptReflections, observations, keptObservations) {
+  const omitted = [
+    formatOmittedRecordCount(reflections, keptReflections, "reflection"),
+    formatOmittedRecordCount(observations, keptObservations, "observation")
+  ].filter((part) => part !== void 0);
+  if (omitted.length === 0) return void 0;
+  return `(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`;
+}
+function assembleSummaryText(reflections, observations, selected) {
+  const parts = [CONTEXT_USAGE_INSTRUCTIONS];
+  if (selected.reflections.length > 0) {
+    parts.push(`## Reflections
+${selected.reflections.map(reflectionToSummaryLine).join("\n")}`);
+  }
+  if (selected.observations.length > 0) {
+    parts.push(`## Observations
+${selected.observations.map(observationToSummaryLine).join("\n")}`);
+  }
+  if (selected.filesText) parts.push(selected.filesText);
+  const omittedNote = formatOmittedSummaryNote(reflections, selected.reflections, observations, selected.observations);
+  if (omittedNote) parts.push(omittedNote);
+  return parts.join("\n\n");
+}
 function renderSummaryWithBudget(reflections, observations, options = {}) {
   if (reflections.length === 0 && observations.length === 0) {
     return { text: "", reflections: [], observations: [], omittedReflections: 0, omittedObservations: 0 };
   }
-  let keptReflections = reflections;
-  let keptObservations = observations;
-  const maxTokens = options.maxTokens;
   const wantedFiles = options.files && options.files.readFiles.length + options.files.modifiedFiles.length > 0 ? options.files : void 0;
-  let fileSelection;
-  let filesText = "";
-  if (maxTokens !== void 0 && Number.isFinite(maxTokens) && maxTokens > 0) {
-    const fixed = estimateTokens(CONTEXT_USAGE_INSTRUCTIONS) + estimateTokens("## Reflections\n## Observations\n\n\n\n") + 40;
-    let budget = Math.max(0, maxTokens - fixed);
-    if (wantedFiles) {
-      fileSelection = selectFilesWithinBudget(wantedFiles, Math.floor(budget * SUMMARY_FILES_MAX_SHARE));
-      filesText = renderFiles(fileSelection);
-      if (filesText) budget = Math.max(0, budget - estimateTokens(filesText) - 1);
-    }
-    const reserved = selectWithinBudget(
-      observations,
-      observationToSummaryLine,
-      Math.floor(budget * SUMMARY_OBSERVATIONS_MIN_SHARE)
-    );
-    const pickedReflections = selectWithinBudget(reflections, reflectionToSummaryLine, budget - reserved.tokens);
-    keptReflections = pickedReflections.kept;
-    keptObservations = selectWithinBudget(
-      observations,
-      observationToSummaryLine,
-      budget - pickedReflections.tokens
-    ).kept;
-  }
-  if (wantedFiles && !fileSelection) {
-    fileSelection = { files: wantedFiles, omitted: 0 };
-    filesText = renderFiles(fileSelection);
-  }
-  const omittedReflections = reflections.length - keptReflections.length;
-  const omittedObservations = observations.length - keptObservations.length;
-  const parts = [CONTEXT_USAGE_INSTRUCTIONS];
-  if (keptReflections.length > 0) {
-    parts.push(`## Reflections
-${keptReflections.map(reflectionToSummaryLine).join("\n")}`);
-  }
-  if (keptObservations.length > 0) {
-    parts.push(`## Observations
-${keptObservations.map(observationToSummaryLine).join("\n")}`);
-  }
-  if (filesText) parts.push(filesText);
-  if (omittedReflections > 0 || omittedObservations > 0) {
-    const omitted = [];
-    if (omittedReflections > 0)
-      omitted.push(
-        `${omittedReflections} ${omittedQualifier(reflections, keptReflections)}reflection${omittedReflections === 1 ? "" : "s"}`
-      );
-    if (omittedObservations > 0)
-      omitted.push(
-        `${omittedObservations} ${omittedQualifier(observations, keptObservations)}observation${omittedObservations === 1 ? "" : "s"}`
-      );
-    parts.push(
-      `(${omitted.join(" and ")} omitted to fit the summary budget; they remain in the session memory ledger, see /amnesia:view full.)`
-    );
-  }
+  const selected = selectSummaryRecords(reflections, observations, wantedFiles, options.maxTokens);
   return {
-    text: parts.join("\n\n"),
-    reflections: keptReflections,
-    observations: keptObservations,
-    omittedReflections,
-    omittedObservations,
-    ...fileSelection ? { files: fileSelection.files, omittedFiles: fileSelection.omitted } : {}
+    text: assembleSummaryText(reflections, observations, selected),
+    reflections: selected.reflections,
+    observations: selected.observations,
+    omittedReflections: reflections.length - selected.reflections.length,
+    omittedObservations: observations.length - selected.observations.length,
+    ...selected.fileSelection ? { files: selected.fileSelection.files, omittedFiles: selected.fileSelection.omitted } : {}
   };
 }
 
@@ -1202,68 +1223,76 @@ function progressLabel(runtime) {
 function registerCompactionTrigger(pi, runtime) {
   pi.on("agent_settled", (_event, ctx) => maybeTriggerCompaction(runtime, ctx));
 }
-function maybeTriggerCompaction(runtime, ctx) {
-  {
-    runtime.ensureConfig(ctx.cwd);
-    if (runtime.config.passive === true) return;
-    if (runtime.compactInFlight) return;
-    const entries = ctx.sessionManager?.getBranch?.();
-    if (!entries) return;
-    const progress = compactionProgress(runtime, entries);
-    const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : void 0;
-    const threshold = resolveCompactAfterTokens(runtime.config, contextWindow);
-    if (progress < threshold) return;
-    const hasUI = ctx.hasUI;
-    const ui = ctx.ui;
-    if (hasUI) ui?.notify(
-      `Observational memory: compaction threshold reached (~${progress.toLocaleString()} ${progressLabel(runtime)} source tokens); triggering compaction`,
+function createNotifier(ctx) {
+  const hasUI = ctx.hasUI;
+  const ui = ctx.ui;
+  return (message, level) => {
+    if (hasUI && ui) ui.notify(message, level);
+  };
+}
+function branchEntries(ctx) {
+  return ctx.sessionManager?.getBranch?.();
+}
+function buildCompactCallbacks(runtime, notify) {
+  return {
+    onComplete: () => {
+      runtime.compactInFlight = false;
+      notify("Observational memory: compaction complete", "info");
+    },
+    onError: (error) => {
+      runtime.compactInFlight = false;
+      if (error.message === "Compaction cancelled") {
+        return;
+      }
+      notify(`Observational memory: ${error.message}`, "error");
+    }
+  };
+}
+function shouldRunDeferredCompaction(runtime, ctx, threshold, notify) {
+  if (!ctx.isIdle()) {
+    notify("Observational memory: compaction deferred \u2014 agent became busy before compaction", "info");
+    return false;
+  }
+  const currentEntries = branchEntries(ctx);
+  if (!currentEntries) return false;
+  if (compactionProgress(runtime, currentEntries) < threshold) {
+    notify(
+      "Observational memory: compaction skipped \u2014 another compaction already ran before deferred compaction",
       "info"
     );
-    runtime.compactInFlight = true;
-    setTimeout(() => {
-      try {
-        if (!ctx.isIdle()) {
-          runtime.compactInFlight = false;
-          if (hasUI) ui?.notify(
-            "Observational memory: compaction deferred \u2014 agent became busy before compaction",
-            "info"
-          );
-          return;
-        }
-        const currentEntries = ctx.sessionManager?.getBranch?.();
-        if (!currentEntries) {
-          runtime.compactInFlight = false;
-          return;
-        }
-        const currentProgress = compactionProgress(runtime, currentEntries);
-        if (currentProgress < threshold) {
-          runtime.compactInFlight = false;
-          if (hasUI) ui?.notify(
-            "Observational memory: compaction skipped \u2014 another compaction already ran before deferred compaction",
-            "info"
-          );
-          return;
-        }
-        ctx.compact({
-          onComplete: () => {
-            runtime.compactInFlight = false;
-            if (hasUI) ui?.notify("Observational memory: compaction complete", "info");
-          },
-          onError: (error) => {
-            runtime.compactInFlight = false;
-            if (error.message === "Compaction cancelled") {
-              return;
-            }
-            if (hasUI) ui?.notify(`Observational memory: ${error.message}`, "error");
-          }
-        });
-      } catch (error) {
-        runtime.compactInFlight = false;
-        const msg = error instanceof Error ? error.message : String(error);
-        if (hasUI) ui?.notify(`Observational memory: compact threw: ${msg}`, "error");
-      }
-    }, 0);
+    return false;
   }
+  return true;
+}
+function runDeferredCompaction(runtime, ctx, threshold, notify) {
+  try {
+    if (!shouldRunDeferredCompaction(runtime, ctx, threshold, notify)) {
+      runtime.compactInFlight = false;
+      return;
+    }
+    ctx.compact(buildCompactCallbacks(runtime, notify));
+  } catch (error) {
+    runtime.compactInFlight = false;
+    const msg = error instanceof Error ? error.message : String(error);
+    notify(`Observational memory: compact threw: ${msg}`, "error");
+  }
+}
+function maybeTriggerCompaction(runtime, ctx) {
+  runtime.ensureConfig(ctx.cwd);
+  if (runtime.config.passive === true || runtime.compactInFlight) return;
+  const entries = branchEntries(ctx);
+  if (!entries) return;
+  const progress = compactionProgress(runtime, entries);
+  const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : void 0;
+  const threshold = resolveCompactAfterTokens(runtime.config, contextWindow);
+  if (progress < threshold) return;
+  const notify = createNotifier(ctx);
+  notify(
+    `Observational memory: compaction threshold reached (~${progress.toLocaleString()} ${progressLabel(runtime)} source tokens); triggering compaction`,
+    "info"
+  );
+  runtime.compactInFlight = true;
+  setTimeout(() => runDeferredCompaction(runtime, ctx, threshold, notify), 0);
 }
 
 // src/commands/status.ts
@@ -1583,19 +1612,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 // src/agents/observer/agent.ts
-import { agentLoop } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
 
 // src/ids.ts
 import { createHash as createHash2 } from "node:crypto";
 function hashId2(content) {
   return createHash2("sha256").update(content).digest("hex").slice(0, 12);
-}
-
-// src/model-budget.ts
-var AGENT_LOOP_MAX_TOKENS = 32e3;
-function boundedMaxTokens(model, requested = AGENT_LOOP_MAX_TOKENS) {
-  return typeof model.maxTokens === "number" && model.maxTokens > 0 ? Math.min(model.maxTokens, requested) : requested;
 }
 
 // src/serialize.ts
@@ -1822,6 +1844,15 @@ function renderRecallSourceEntries(entries) {
   return entries.map(renderRecallSourceEntry).filter((block) => block !== null && block.trim().length > 0).join("\n\n");
 }
 
+// src/agents/worker-loop.ts
+import { agentLoop } from "@earendil-works/pi-agent-core";
+
+// src/model-budget.ts
+var AGENT_LOOP_MAX_TOKENS = 32e3;
+function boundedMaxTokens(model, requested = AGENT_LOOP_MAX_TOKENS) {
+  return typeof model.maxTokens === "number" && model.maxTokens > 0 ? Math.min(model.maxTokens, requested) : requested;
+}
+
 // src/agents/stream-errors.ts
 function logAgentStreamError(stage, event) {
   if (event.type !== "message_end") return;
@@ -1836,21 +1867,129 @@ function logAgentStreamError(stage, event) {
 
 // src/agents/worker-stream.ts
 import { streamSimple as compatStreamSimple } from "@earendil-works/pi-ai/compat";
+function resolveRegisteredProviderStream(model, modelRegistry) {
+  if (!modelRegistry?.getRegisteredProviderConfig) return void 0;
+  try {
+    const config = modelRegistry.getRegisteredProviderConfig(model.provider);
+    if (config && config.api === model.api && typeof config.streamSimple === "function") {
+      return config.streamSimple;
+    }
+  } catch {
+  }
+  return void 0;
+}
 function resolveWorkerStreamSimple(model, modelRegistry, override) {
   if (override) return override;
   const registryStream = modelRegistry?.streamSimple;
   if (typeof registryStream === "function") {
     return (nextModel, context, options) => registryStream.call(modelRegistry, nextModel, context, options);
   }
-  try {
-    const config = modelRegistry?.getRegisteredProviderConfig?.(model.provider);
-    const composed = config?.streamSimple;
-    if (config?.api === model.api && typeof composed === "function") {
-      return composed;
-    }
-  } catch {
+  return resolveRegisteredProviderStream(model, modelRegistry) ?? compatStreamSimple;
+}
+
+// src/agents/worker-loop.ts
+var WorkerStreamError = class extends Error {
+  stopReason;
+  constructor(agentName, stopReason, errorMessage) {
+    super(`${agentName} stream ended with stopReason "${stopReason}"${errorMessage ? `: ${errorMessage}` : ""}`);
+    this.name = "WorkerStreamError";
+    this.stopReason = stopReason;
   }
-  return compatStreamSimple;
+};
+function joinOrEmpty(items) {
+  return items.length ? items.join("\n") : "(none yet)";
+}
+function pluralize(count, singular) {
+  return count === 1 ? singular : `${singular}s`;
+}
+function indexFirstAppearance(allowedIds) {
+  const allowedOrder = /* @__PURE__ */ new Map();
+  for (let i = 0; i < allowedIds.length; i++) {
+    if (!allowedOrder.has(allowedIds[i])) allowedOrder.set(allowedIds[i], i);
+  }
+  return allowedOrder;
+}
+function normalizeAllowedIds(ids, allowedIds) {
+  if (!ids || ids.length === 0) return void 0;
+  const allowedOrder = indexFirstAppearance(allowedIds);
+  const seen = /* @__PURE__ */ new Set();
+  const ordered = [];
+  for (const id of ids) {
+    const order = allowedOrder.get(id);
+    if (order === void 0) return void 0;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    ordered.push({ id, order });
+  }
+  ordered.sort((a, b) => a.order - b.order);
+  return ordered.map((item) => item.id);
+}
+function positiveMaxTurns(maxTurns) {
+  return maxTurns && maxTurns > 0 ? maxTurns : void 0;
+}
+function hasToolCallBlock(message) {
+  const content = message.content;
+  return Array.isArray(content) && content.some((block) => block?.type === "toolCall");
+}
+function createFinishTurnHandler(effectiveMaxTurns, onTruncated) {
+  let turnCount = 0;
+  return (turn) => {
+    if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
+    turnCount++;
+    if (turnCount < effectiveMaxTurns) return void 0;
+    if (hasToolCallBlock(turn.message)) onTruncated();
+    return { action: "end" };
+  };
+}
+function buildWorkerLoopConfig(args, onTruncated) {
+  const reasoning = args.model.reasoning;
+  const thinkingLevel = args.thinkingLevel ?? "low";
+  const effectiveMaxTurns = positiveMaxTurns(args.maxTurns);
+  return {
+    model: args.model,
+    apiKey: args.apiKey,
+    headers: args.headers,
+    env: args.env,
+    maxTokens: boundedMaxTokens(args.model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
+    convertToLlm: (msgs) => msgs,
+    toolExecution: "sequential",
+    ...reasoning && thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {},
+    ...effectiveMaxTurns !== void 0 ? { finishTurn: createFinishTurnHandler(effectiveMaxTurns, onTruncated) } : {}
+  };
+}
+function extractStreamFailure(event) {
+  const message = event.message;
+  if (message?.role !== "assistant") return void 0;
+  if (message.stopReason !== "error" && message.stopReason !== "aborted") return void 0;
+  return { stopReason: message.stopReason, errorMessage: message.errorMessage };
+}
+async function runWorkerLoop(options) {
+  const { agentName, systemPrompt, userText, tool, args } = options;
+  const prompts = [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }];
+  const context = {
+    messages: [{ role: "system", content: systemPrompt, timestamp: Date.now() }],
+    tools: [tool]
+  };
+  let truncatedByTurnLimit = false;
+  const config = buildWorkerLoopConfig(args, () => {
+    truncatedByTurnLimit = true;
+  });
+  const loop = args.agentLoop ?? agentLoop;
+  const stream = loop(
+    prompts,
+    context,
+    config,
+    args.signal,
+    resolveWorkerStreamSimple(args.model, args.modelRegistry, args.streamSimple)
+  );
+  let streamError;
+  for await (const event of stream) {
+    logAgentStreamError(agentName, event);
+    const failure = extractStreamFailure(event);
+    if (failure) streamError = failure;
+  }
+  await stream.result();
+  return { streamError, truncatedByTurnLimit };
 }
 
 // src/agents/observer/prompts.ts
@@ -2002,8 +2141,7 @@ var RecordObservationsSchema = Type.Object({
     { description: "Batch of new observations. May be empty only if the tool is not called at all." }
   )
 });
-var ObserverStreamError = class extends Error {
-  stopReason;
+var ObserverStreamError = class extends WorkerStreamError {
   /**
    * Set when the run recorded some observations before it failed or ran out of
    * turns. `coversUpToId` is the last source entry (in chunk order) that a
@@ -2013,174 +2151,135 @@ var ObserverStreamError = class extends Error {
    */
   partial;
   constructor(stopReason, errorMessage, partial) {
-    super(`observer stream ended with stopReason "${stopReason}"${errorMessage ? `: ${errorMessage}` : ""}`);
+    super("observer", stopReason, errorMessage);
     this.name = "ObserverStreamError";
-    this.stopReason = stopReason;
     this.partial = partial;
   }
 };
-function joinOrEmpty(items) {
-  return items.length ? items.join("\n") : "(none yet)";
+var normalizeSourceEntryIds = normalizeAllowedIds;
+function formatObserverAck(counts) {
+  const { added, duplicates, rejected, total } = counts;
+  const duplicatesPart = duplicates > 0 ? `(${duplicates} ${pluralize(duplicates, "duplicate")} skipped).` : ".";
+  const rejectedPart = rejected > 0 ? ` ${rejected} ${pluralize(rejected, "observation")} rejected for missing or invalid sourceEntryIds.` : "";
+  return `Recorded ${added} new ${pluralize(added, "observation")} ` + duplicatesPart + rejectedPart + ` Total so far this run: ${total}. Continue if the chunk still has uncovered content; otherwise stop calling the tool and emit a short plain-text confirmation.`;
 }
-function normalizeSourceEntryIds(sourceEntryIds, allowedSourceEntryIds) {
-  if (!sourceEntryIds || sourceEntryIds.length === 0) return void 0;
-  const allowedOrder = /* @__PURE__ */ new Map();
-  for (let i = 0; i < allowedSourceEntryIds.length; i++) allowedOrder.set(allowedSourceEntryIds[i], i);
-  const seen = /* @__PURE__ */ new Set();
-  for (const id of sourceEntryIds) {
-    if (!allowedOrder.has(id)) return void 0;
-    seen.add(id);
+function recordObserverBatch(params, allowedSourceEntryIds, accumulated) {
+  let added = 0;
+  let duplicates = 0;
+  let rejected = 0;
+  for (const obs of params.observations) {
+    const sourceEntryIds = normalizeSourceEntryIds(obs.sourceEntryIds, allowedSourceEntryIds);
+    if (!sourceEntryIds) {
+      rejected++;
+      continue;
+    }
+    const content = truncateRecordContent(obs.content);
+    const id = hashId2(content);
+    if (accumulated.has(id)) {
+      duplicates++;
+      continue;
+    }
+    accumulated.set(id, {
+      id,
+      content,
+      timestamp: obs.timestamp,
+      relevance: obs.relevance,
+      sourceEntryIds,
+      tokenCount: observationLineTokenCount({ id, timestamp: obs.timestamp, relevance: obs.relevance, content })
+    });
+    added++;
   }
-  if (seen.size === 0) return void 0;
-  return Array.from(seen).sort((a, b) => (allowedOrder.get(a) ?? 0) - (allowedOrder.get(b) ?? 0));
+  return { added, duplicates, rejected };
 }
-async function runObserver(args) {
-  const { model, apiKey, headers, env, priorReflections, priorObservations, chunk, allowedSourceEntryIds, signal } = args;
-  const conversation = chunk.trim();
-  if (!conversation) return void 0;
-  const accumulated = /* @__PURE__ */ new Map();
-  const recordObservations = {
+function buildRecordObservationsTool(allowedSourceEntryIds, accumulated) {
+  return {
     name: "record_observations",
     label: "Record observations",
     description: "Record a batch of new observations distilled from the conversation chunk. Call this multiple times as you work through the chunk. Stop calling when coverage is complete, then emit a short plain-text confirmation to end the run.",
     parameters: RecordObservationsSchema,
     execute: async (_id, params) => {
-      let added = 0;
-      let duplicates = 0;
-      let rejected = 0;
-      for (const obs of params.observations) {
-        const sourceEntryIds = normalizeSourceEntryIds(obs.sourceEntryIds, allowedSourceEntryIds);
-        if (!sourceEntryIds) {
-          rejected++;
-          continue;
-        }
-        const content = truncateRecordContent(obs.content);
-        const id = hashId2(content);
-        if (accumulated.has(id)) {
-          duplicates++;
-          continue;
-        }
-        accumulated.set(id, {
-          id,
-          content,
-          timestamp: obs.timestamp,
-          relevance: obs.relevance,
-          sourceEntryIds,
-          tokenCount: observationLineTokenCount({
-            id,
-            timestamp: obs.timestamp,
-            relevance: obs.relevance,
-            content
-          })
-        });
-        added++;
-      }
-      const rejectedPart = rejected > 0 ? ` ${rejected} observation${rejected === 1 ? "" : "s"} rejected for missing or invalid sourceEntryIds.` : "";
-      const ack = `Recorded ${added} new observation${added === 1 ? "" : "s"} ` + (duplicates > 0 ? `(${duplicates} duplicate${duplicates === 1 ? "" : "s"} skipped).` : ".") + rejectedPart + ` Total so far this run: ${accumulated.size}. Continue if the chunk still has uncovered content; otherwise stop calling the tool and emit a short plain-text confirmation.`;
+      const counts = recordObserverBatch(params, allowedSourceEntryIds, accumulated);
+      const total = accumulated.size;
       return {
-        content: [{ type: "text", text: ack }],
-        details: { added, duplicates, rejected, total: accumulated.size }
+        content: [{ type: "text", text: formatObserverAck({ ...counts, total }) }],
+        details: { ...counts, total }
       };
     }
   };
-  const now = nowTimestamp();
-  const userText = `CURRENT REFLECTIONS:
-${joinOrEmpty(priorReflections)}
+}
+function buildObserverUserPrompt(options) {
+  return `CURRENT REFLECTIONS:
+${joinOrEmpty(options.priorReflections)}
 
 CURRENT OBSERVATIONS:
-${joinOrEmpty(priorObservations)}
+${joinOrEmpty(options.priorObservations)}
 
-Current local time: ${now}
+Current local time: ${options.now}
 
 Compress the following new conversation chunk into observations by calling record_observations one or more times. Do not restate facts already present in current reflections or current observations. Prefer inline conversation timestamps when assigning times; fall back to the current local time above only if no message timestamp applies. Stop calling the tool and reply with a short plain-text confirmation once the chunk is fully covered.
 
 NEW CONVERSATION CHUNK:
-${conversation}`;
-  const prompts = [
-    {
-      role: "user",
-      content: [{ type: "text", text: userText }],
-      timestamp: Date.now()
-    }
-  ];
-  const context = {
-    messages: [{ role: "system", content: OBSERVER_SYSTEM, timestamp: Date.now() }],
-    tools: [recordObservations]
-  };
-  const reasoning = model.reasoning;
-  const thinkingLevel = args.thinkingLevel ?? "low";
-  const effectiveMaxTurns = args.maxTurns && args.maxTurns > 0 ? args.maxTurns : void 0;
-  let turnCount = 0;
-  let truncatedByTurnLimit = false;
-  const config = {
-    model,
-    apiKey,
-    headers,
-    env,
-    maxTokens: boundedMaxTokens(model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
-    convertToLlm: (msgs) => msgs,
-    toolExecution: "sequential",
-    ...reasoning && thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {},
-    ...effectiveMaxTurns !== void 0 ? {
-      finishTurn: (turn) => {
-        if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
-        turnCount++;
-        if (turnCount < effectiveMaxTurns) return void 0;
-        const content = turn.message.content;
-        if (Array.isArray(content) && content.some((block) => block?.type === "toolCall")) {
-          truncatedByTurnLimit = true;
-        }
-        return { action: "end" };
+${options.conversation}`;
+}
+function findPartialCoverageId(observations, allowedSourceEntryIds) {
+  const order = new Map(allowedSourceEntryIds.map((id, index) => [id, index]));
+  let coversUpToId;
+  let coversIndex = -1;
+  for (const observation of observations) {
+    for (const id of observation.sourceEntryIds) {
+      const index = order.get(id);
+      if (index !== void 0 && index > coversIndex) {
+        coversIndex = index;
+        coversUpToId = id;
       }
-    } : {}
-  };
-  const loop = args.agentLoop ?? agentLoop;
-  const stream = loop(
-    prompts,
-    context,
-    config,
-    signal,
-    resolveWorkerStreamSimple(model, args.modelRegistry, args.streamSimple)
-  );
-  let streamError;
-  for await (const event of stream) {
-    logAgentStreamError("observer", event);
-    const message = event.message;
-    if (message?.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
-      streamError = { stopReason: message.stopReason, errorMessage: message.errorMessage };
     }
   }
-  await stream.result();
+  return coversUpToId;
+}
+function buildIncompleteObserverError(options) {
+  const { observations, allowedSourceEntryIds, streamError, truncatedByTurnLimit } = options;
+  const coversUpToId = findPartialCoverageId(observations, allowedSourceEntryIds);
+  const partial = coversUpToId ? { observations, coversUpToId } : void 0;
+  const fallbackMessage = truncatedByTurnLimit ? "observer hit the turn limit before covering the chunk" : void 0;
+  return new ObserverStreamError(
+    streamError?.stopReason ?? "max_turns",
+    streamError?.errorMessage ?? fallbackMessage,
+    partial
+  );
+}
+async function runObserver(args) {
+  const conversation = args.chunk.trim();
+  if (!conversation) return void 0;
+  const accumulated = /* @__PURE__ */ new Map();
+  const { streamError, truncatedByTurnLimit } = await runWorkerLoop({
+    agentName: "observer",
+    systemPrompt: OBSERVER_SYSTEM,
+    userText: buildObserverUserPrompt({
+      priorReflections: args.priorReflections,
+      priorObservations: args.priorObservations,
+      conversation,
+      now: nowTimestamp()
+    }),
+    tool: buildRecordObservationsTool(args.allowedSourceEntryIds, accumulated),
+    args
+  });
   if (accumulated.size === 0) {
     if (streamError) throw new ObserverStreamError(streamError.stopReason, streamError.errorMessage);
     return void 0;
   }
   const observations = Array.from(accumulated.values());
   if (streamError || truncatedByTurnLimit) {
-    const order = new Map(allowedSourceEntryIds.map((id, index) => [id, index]));
-    let coversUpToId;
-    let coversIndex = -1;
-    for (const observation of observations) {
-      for (const id of observation.sourceEntryIds) {
-        const index = order.get(id);
-        if (index !== void 0 && index > coversIndex) {
-          coversIndex = index;
-          coversUpToId = id;
-        }
-      }
-    }
-    const partial = coversUpToId ? { observations, coversUpToId } : void 0;
-    throw new ObserverStreamError(
-      streamError?.stopReason ?? "max_turns",
-      streamError?.errorMessage ?? (truncatedByTurnLimit ? "observer hit the turn limit before covering the chunk" : void 0),
-      partial
-    );
+    throw buildIncompleteObserverError({
+      observations,
+      allowedSourceEntryIds: args.allowedSourceEntryIds,
+      streamError,
+      truncatedByTurnLimit
+    });
   }
   return observations;
 }
 
 // src/agents/dropper/agent.ts
-import { agentLoop as agentLoop2 } from "@earendil-works/pi-agent-core";
 import { Type as Type2 } from "typebox";
 
 // src/agents/dropper/coverage.ts
@@ -2322,12 +2421,10 @@ What you cannot do:
 Do not force drops you do not believe in. If no observations are safe to drop, do not call the tool and reply briefly. Hitting the budget or maximum count is less important than preserving load-bearing memory.`;
 
 // src/agents/dropper/agent.ts
-var DropperStreamError = class extends Error {
-  stopReason;
+var DropperStreamError = class extends WorkerStreamError {
   constructor(stopReason, errorMessage) {
-    super(`dropper stream ended with stopReason "${stopReason}"${errorMessage ? `: ${errorMessage}` : ""}`);
+    super("dropper", stopReason, errorMessage);
     this.name = "DropperStreamError";
-    this.stopReason = stopReason;
   }
 };
 var RELEVANCE_DROP_RANK = {
@@ -2340,9 +2437,6 @@ var DropObservationsSchema = Type2.Object({
   ids: Type2.Array(Type2.String({ minLength: 1 }), { minItems: 1 }),
   reason: Type2.Optional(Type2.String())
 });
-function joinOrEmpty2(items) {
-  return items.length ? items.join("\n") : "(none yet)";
-}
 function relevanceCounts(observations) {
   return observations.reduce(
     (counts, observation) => {
@@ -2374,13 +2468,115 @@ function selectDropCandidates(ids, observations, maxDrops, reflections = []) {
     return coverageDelta || relevanceDelta || ageDelta || a.index - b.index;
   }).slice(0, maxDrops).map((candidate) => candidate.id);
 }
+function recordDropperBatch(options) {
+  const { ids, allowed, proposed, proposedDropIds } = options;
+  const seenInRequest = /* @__PURE__ */ new Set();
+  const counts = {
+    added: 0,
+    missingIdsCount: 0,
+    criticalCandidateIdsCount: 0,
+    duplicateInRequestCount: 0,
+    duplicateInRunCount: 0
+  };
+  for (const id of ids) {
+    const observation = allowed.get(id);
+    if (!observation) {
+      counts.missingIdsCount++;
+      continue;
+    }
+    if (seenInRequest.has(id)) {
+      counts.duplicateInRequestCount++;
+      continue;
+    }
+    seenInRequest.add(id);
+    if (proposed.has(id)) {
+      counts.duplicateInRunCount++;
+      continue;
+    }
+    proposed.add(id);
+    proposedDropIds.push(id);
+    if (observation.relevance === "critical") counts.criticalCandidateIdsCount++;
+    counts.added++;
+  }
+  return counts;
+}
+function buildDropObservationsTool(options) {
+  const { allowed, proposed, proposedDropIds, maxDropsAllowed, stats } = options;
+  return {
+    name: "drop_observations",
+    label: "Drop observations",
+    description: "Propose active observation ids that are safe to remove from compacted memory.",
+    parameters: DropObservationsSchema,
+    execute: async (_id, params) => {
+      stats.toolCallCount++;
+      stats.rawRequestedIdsCount += params.ids.length;
+      const batch = recordDropperBatch({ ids: params.ids, allowed, proposed, proposedDropIds });
+      stats.missingIdsCount += batch.missingIdsCount;
+      stats.criticalCandidateIdsCount += batch.criticalCandidateIdsCount;
+      stats.duplicateInRequestCount += batch.duplicateInRequestCount;
+      stats.duplicateInRunCount += batch.duplicateInRunCount;
+      agentLog("dropper.tool_call", {
+        toolCallCount: stats.toolCallCount,
+        rawRequestedIdsCount: params.ids.length,
+        acceptedIdsCount: batch.added,
+        missingIdsCount: batch.missingIdsCount,
+        criticalCandidateIdsCount: batch.criticalCandidateIdsCount,
+        duplicateInRequestCount: batch.duplicateInRequestCount,
+        duplicateInRunCount: batch.duplicateInRunCount,
+        totalCandidates: proposedDropIds.length,
+        maxDropsAllowed
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Queued ${batch.added} drop ${pluralize(batch.added, "candidate")}. Candidates this run: ${proposedDropIds.length}. Maximum drops allowed: ${maxDropsAllowed}.`
+          }
+        ],
+        details: { added: batch.added, totalCandidates: proposedDropIds.length, maxDropsAllowed }
+      };
+    }
+  };
+}
+function buildDropperUserPrompt(options) {
+  const {
+    reflections,
+    observations,
+    coverageById,
+    observationTokens,
+    targetTokens,
+    fullness,
+    tokensOverTarget,
+    maxDropsAllowed
+  } = options;
+  const fullnessPercent = Math.round(fullness * 100);
+  const reflectionLines = joinOrEmpty(reflections.map(reflectionToSummaryLine));
+  const observationLines = joinOrEmpty(
+    observations.map(
+      (observation) => observationToDropperLine(observation, coverageTierForObservation(observation, coverageById))
+    )
+  );
+  return `CURRENT REFLECTIONS:
+${reflectionLines}
+
+CURRENT OBSERVATIONS:
+${observationLines}
+
+Active observation pool: ~${observationTokens.toLocaleString()} tokens; target: ~${targetTokens.toLocaleString()} tokens; fullness against target: ~${fullnessPercent.toLocaleString()}%; over target by ~${tokensOverTarget.toLocaleString()} tokens.
+Maximum drops allowed this run: ${maxDropsAllowed.toLocaleString()} ${pluralize(maxDropsAllowed, "observation")}. This maximum is sized to move the active pool toward the target if every proposed drop is clearly safe.
+This maximum is a hard upper bound, not a target. Drop fewer or none if fewer observations are clearly safe.`;
+}
+function classifyDropperReason(droppedCount, toolCallCount, candidateCount) {
+  if (droppedCount > 0) return "selected_nonempty";
+  if (toolCallCount === 0) return "no_tool_call";
+  return candidateCount === 0 ? "all_filtered" : "selected_empty";
+}
 async function runDropper(args) {
-  const { model, apiKey, headers, env, reflections, observations, targetTokens, signal } = args;
+  const { reflections, observations, targetTokens } = args;
   if (observations.length === 0) return void 0;
   const metrics = observationPoolMetrics(observations, targetTokens);
   const { observationTokens, fullness, tokensOverTarget, maxDropsAllowed } = metrics;
   const coverageById = reflectionCoverageMap(observations, reflections);
-  const coverageSummaryByRelevance = summarizeCoverageByRelevance(observations, coverageById);
   agentLog("dropper.agent_start", {
     activeObservationCount: observations.length,
     reflectionCount: reflections.length,
@@ -2390,7 +2586,7 @@ async function runDropper(args) {
     fullness,
     maxDropsAllowed,
     relevanceCounts: relevanceCounts(observations),
-    coverageSummaryByRelevance
+    coverageSummaryByRelevance: summarizeCoverageByRelevance(observations, coverageById)
   });
   if (maxDropsAllowed <= 0) {
     agentLog("dropper.result", {
@@ -2408,139 +2604,39 @@ async function runDropper(args) {
   const proposedDropIds = [];
   const proposed = /* @__PURE__ */ new Set();
   const allowed = new Map(observations.map((observation) => [observation.id, observation]));
-  let toolCallCount = 0;
-  let rawRequestedIdsCount = 0;
-  let missingIdsCount = 0;
-  let criticalCandidateIdsCount = 0;
-  let duplicateInRequestCount = 0;
-  let duplicateInRunCount = 0;
-  const dropObservations = {
-    name: "drop_observations",
-    label: "Drop observations",
-    description: "Propose active observation ids that are safe to remove from compacted memory.",
-    parameters: DropObservationsSchema,
-    execute: async (_id, params) => {
-      toolCallCount++;
-      rawRequestedIdsCount += params.ids.length;
-      const seenInRequest = /* @__PURE__ */ new Set();
-      let added = 0;
-      let requestMissingIds = 0;
-      let requestCriticalCandidateIds = 0;
-      let requestDuplicateIds = 0;
-      let requestDuplicateInRunIds = 0;
-      for (const id of params.ids) {
-        const observation = allowed.get(id);
-        if (!observation) {
-          missingIdsCount++;
-          requestMissingIds++;
-          continue;
-        }
-        if (seenInRequest.has(id)) {
-          duplicateInRequestCount++;
-          requestDuplicateIds++;
-          continue;
-        }
-        seenInRequest.add(id);
-        if (proposed.has(id)) {
-          duplicateInRunCount++;
-          requestDuplicateInRunIds++;
-          continue;
-        }
-        proposed.add(id);
-        proposedDropIds.push(id);
-        if (observation.relevance === "critical") {
-          criticalCandidateIdsCount++;
-          requestCriticalCandidateIds++;
-        }
-        added++;
-      }
-      agentLog("dropper.tool_call", {
-        toolCallCount,
-        rawRequestedIdsCount: params.ids.length,
-        acceptedIdsCount: added,
-        missingIdsCount: requestMissingIds,
-        criticalCandidateIdsCount: requestCriticalCandidateIds,
-        duplicateInRequestCount: requestDuplicateIds,
-        duplicateInRunCount: requestDuplicateInRunIds,
-        totalCandidates: proposedDropIds.length,
-        maxDropsAllowed
-      });
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Queued ${added} drop candidate${added === 1 ? "" : "s"}. Candidates this run: ${proposedDropIds.length}. Maximum drops allowed: ${maxDropsAllowed}.`
-          }
-        ],
-        details: { added, totalCandidates: proposedDropIds.length, maxDropsAllowed }
-      };
-    }
+  const stats = {
+    toolCallCount: 0,
+    rawRequestedIdsCount: 0,
+    missingIdsCount: 0,
+    criticalCandidateIdsCount: 0,
+    duplicateInRequestCount: 0,
+    duplicateInRunCount: 0
   };
-  const fullnessPercent = Math.round(fullness * 100);
-  const userText = `CURRENT REFLECTIONS:
-${joinOrEmpty2(reflections.map(reflectionToSummaryLine))}
-
-CURRENT OBSERVATIONS:
-${joinOrEmpty2(observations.map((observation) => observationToDropperLine(observation, coverageTierForObservation(observation, coverageById))))}
-
-Active observation pool: ~${observationTokens.toLocaleString()} tokens; target: ~${targetTokens.toLocaleString()} tokens; fullness against target: ~${fullnessPercent.toLocaleString()}%; over target by ~${tokensOverTarget.toLocaleString()} tokens.
-Maximum drops allowed this run: ${maxDropsAllowed.toLocaleString()} observation${maxDropsAllowed === 1 ? "" : "s"}. This maximum is sized to move the active pool toward the target if every proposed drop is clearly safe.
-This maximum is a hard upper bound, not a target. Drop fewer or none if fewer observations are clearly safe.`;
-  const prompts = [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }];
-  const context = {
-    messages: [{ role: "system", content: DROPPER_SYSTEM, timestamp: Date.now() }],
-    tools: [dropObservations]
-  };
-  const reasoning = model.reasoning;
-  const thinkingLevel = args.thinkingLevel ?? "low";
-  const effectiveMaxTurns = args.maxTurns && args.maxTurns > 0 ? args.maxTurns : void 0;
-  let turnCount = 0;
-  const config = {
-    model,
-    apiKey,
-    headers,
-    env,
-    maxTokens: boundedMaxTokens(model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
-    convertToLlm: (msgs) => msgs,
-    toolExecution: "sequential",
-    ...reasoning && thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {},
-    ...effectiveMaxTurns !== void 0 ? {
-      finishTurn: (turn) => {
-        if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
-        return ++turnCount >= effectiveMaxTurns ? { action: "end" } : void 0;
-      }
-    } : {}
-  };
-  const loop = args.agentLoop ?? agentLoop2;
-  const stream = loop(
-    prompts,
-    context,
-    config,
-    signal,
-    resolveWorkerStreamSimple(model, args.modelRegistry, args.streamSimple)
-  );
-  let streamError;
-  for await (const event of stream) {
-    logAgentStreamError("dropper", event);
-    const message = event.message;
-    if (message?.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
-      streamError = { stopReason: message.stopReason, errorMessage: message.errorMessage };
-    }
-  }
-  await stream.result();
+  const tool = buildDropObservationsTool({ allowed, proposed, proposedDropIds, maxDropsAllowed, stats });
+  const { streamError } = await runWorkerLoop({
+    agentName: "dropper",
+    systemPrompt: DROPPER_SYSTEM,
+    userText: buildDropperUserPrompt({
+      reflections,
+      observations,
+      coverageById,
+      observationTokens,
+      targetTokens,
+      fullness,
+      tokensOverTarget,
+      maxDropsAllowed
+    }),
+    tool,
+    args
+  });
   const droppedIds = selectDropCandidates(proposedDropIds, observations, maxDropsAllowed, reflections);
-  if (droppedIds.length === 0 && streamError)
+  if (droppedIds.length === 0 && streamError) {
     throw new DropperStreamError(streamError.stopReason, streamError.errorMessage);
-  const reason = droppedIds.length > 0 ? "selected_nonempty" : toolCallCount === 0 ? "no_tool_call" : proposedDropIds.length === 0 ? "all_filtered" : "selected_empty";
+  }
   const selectedDropTokens = droppedIds.reduce((sum, id) => sum + (allowed.get(id)?.tokenCount ?? 0), 0);
   agentLog("dropper.result", {
-    reason,
-    toolCallCount,
-    rawRequestedIdsCount,
-    missingIdsCount,
-    criticalCandidateIdsCount,
-    duplicateInRequestCount,
-    duplicateInRunCount,
+    reason: classifyDropperReason(droppedIds.length, stats.toolCallCount, proposedDropIds.length),
+    ...stats,
     acceptedCandidateCount: proposedDropIds.length,
     selectedDropsCount: droppedIds.length,
     selectedDropTokens,
@@ -2551,7 +2647,6 @@ This maximum is a hard upper bound, not a target. Drop fewer or none if fewer ob
 }
 
 // src/agents/reflector/agent.ts
-import { agentLoop as agentLoop3 } from "@earendil-works/pi-agent-core";
 import { Type as Type3 } from "typebox";
 
 // src/agents/reflector/prompts.ts
@@ -2638,12 +2733,10 @@ Examples:
 - ZERO REFLECTIONS: The only new observations are routine command outputs, transient debugging attempts, or partial work with no durable conclusion yet.`;
 
 // src/agents/reflector/agent.ts
-var ReflectorStreamError = class extends Error {
-  stopReason;
+var ReflectorStreamError = class extends WorkerStreamError {
   constructor(stopReason, errorMessage) {
-    super(`reflector stream ended with stopReason "${stopReason}"${errorMessage ? `: ${errorMessage}` : ""}`);
+    super("reflector", stopReason, errorMessage);
     this.name = "ReflectorStreamError";
-    this.stopReason = stopReason;
   }
 };
 var RecordReflectionsSchema = Type3.Object({
@@ -2655,9 +2748,6 @@ var RecordReflectionsSchema = Type3.Object({
     { minItems: 1 }
   )
 });
-function joinOrEmpty3(items) {
-  return items.length ? items.join("\n") : "(none yet)";
-}
 function observationToReflectorLine(observation, coverage) {
   return `[${observation.id}] ${observation.timestamp} [${observation.relevance}] [coverage: ${coverage}] ${observation.content}`;
 }
@@ -2685,27 +2775,89 @@ function summarizeSupportIdCounts(reflections) {
     histogram
   };
 }
-function normalizeSupportingObservationIds(supportingObservationIds, allowedObservationIds) {
-  if (!supportingObservationIds || supportingObservationIds.length === 0) return void 0;
-  const allowedOrder = /* @__PURE__ */ new Map();
-  for (let i = 0; i < allowedObservationIds.length; i++) {
-    if (!allowedOrder.has(allowedObservationIds[i])) allowedOrder.set(allowedObservationIds[i], i);
-  }
-  const seen = /* @__PURE__ */ new Set();
-  for (const id of supportingObservationIds) {
-    if (!allowedOrder.has(id)) return void 0;
-    seen.add(id);
-  }
-  if (seen.size === 0) return void 0;
-  return Array.from(seen).sort((a, b) => (allowedOrder.get(a) ?? 0) - (allowedOrder.get(b) ?? 0));
-}
+var normalizeSupportingObservationIds = normalizeAllowedIds;
 function normalizeReflectionContent(content) {
   const normalized = truncateRecordContent(content.trim());
   if (!normalized || /\r|\n/.test(normalized)) return void 0;
   return normalized;
 }
+function recordReflectionBatch(options) {
+  const { proposals, allowedObservationIds, existingReflectionIds, accumulated } = options;
+  let added = 0;
+  let duplicates = 0;
+  let rejected = 0;
+  for (const proposal of proposals) {
+    const content = normalizeReflectionContent(proposal.content);
+    const supportingObservationIds = normalizeSupportingObservationIds(
+      proposal.supportingObservationIds,
+      allowedObservationIds
+    );
+    if (!content || !supportingObservationIds) {
+      rejected++;
+      continue;
+    }
+    const id = hashId2(content);
+    if (existingReflectionIds.has(id) || accumulated.has(id)) {
+      duplicates++;
+      continue;
+    }
+    accumulated.set(id, { id, content, supportingObservationIds, tokenCount: estimateStringTokens(content) });
+    added++;
+  }
+  return { added, duplicates, rejected };
+}
+function buildRecordReflectionsTool(options) {
+  const { allowedObservationIds, existingReflectionIds, accumulated, stats } = options;
+  return {
+    name: "record_reflections",
+    label: "Record reflections",
+    description: "Record new durable reflections with supporting observation ids.",
+    parameters: RecordReflectionsSchema,
+    execute: async (_id, params) => {
+      stats.toolCallCount++;
+      stats.rawProposedReflectionCount += params.reflections.length;
+      const { added, duplicates, rejected } = recordReflectionBatch({
+        proposals: params.reflections,
+        allowedObservationIds,
+        existingReflectionIds,
+        accumulated
+      });
+      stats.acceptedReflectionCount += added;
+      stats.duplicateReflectionCount += duplicates;
+      stats.rejectedReflectionCount += rejected;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Recorded ${added} ${pluralize(added, "reflection")}; ${duplicates} ${pluralize(duplicates, "duplicate")}; ${rejected} rejected. Total this run: ${accumulated.size}.`
+          }
+        ],
+        details: { added, duplicates, rejected, total: accumulated.size }
+      };
+    }
+  };
+}
+function buildReflectorUserPrompt(reflections, observations, coverageById) {
+  const reflectionLines = joinOrEmpty(reflections.map(reflectionToSummaryLine));
+  const observationLines = joinOrEmpty(
+    observations.map(
+      (observation) => observationToReflectorLine(observation, coverageTierForObservation(observation, coverageById))
+    )
+  );
+  return `CURRENT REFLECTIONS:
+${reflectionLines}
+
+CURRENT OBSERVATIONS:
+${observationLines}
+
+Crystallize any missing durable facts or patterns into new reflections. If nothing is stable enough, do not call the tool.`;
+}
+function classifyReflectorReason(acceptedCount, toolCallCount) {
+  if (acceptedCount > 0) return "accepted_nonempty";
+  return toolCallCount === 0 ? "no_tool_call" : "all_filtered";
+}
 async function runReflector(args) {
-  const { model, apiKey, headers, env, reflections, observations, signal } = args;
+  const { reflections, observations } = args;
   if (observations.length === 0) return void 0;
   const coverageById = reflectionCoverageMap(observations, reflections);
   agentLog("reflector.agent_start", {
@@ -2713,122 +2865,35 @@ async function runReflector(args) {
     reflectionCount: reflections.length,
     coverageSummaryByRelevance: summarizeCoverageByRelevance(observations, coverageById)
   });
-  const allowedObservationIds = observations.map((observation) => observation.id);
-  const existingReflectionIds = new Set(reflections.map((reflection) => reflection.id));
   const accumulated = /* @__PURE__ */ new Map();
-  let toolCallCount = 0;
-  let rawProposedReflectionCount = 0;
-  let acceptedReflectionCount = 0;
-  let duplicateReflectionCount = 0;
-  let rejectedReflectionCount = 0;
-  const recordReflections = {
-    name: "record_reflections",
-    label: "Record reflections",
-    description: "Record new durable reflections with supporting observation ids.",
-    parameters: RecordReflectionsSchema,
-    execute: async (_id, params) => {
-      toolCallCount++;
-      rawProposedReflectionCount += params.reflections.length;
-      let added = 0;
-      let duplicates = 0;
-      let rejected = 0;
-      for (const proposal of params.reflections) {
-        const content = normalizeReflectionContent(proposal.content);
-        const supportingObservationIds = normalizeSupportingObservationIds(
-          proposal.supportingObservationIds,
-          allowedObservationIds
-        );
-        if (!content || !supportingObservationIds) {
-          rejected++;
-          continue;
-        }
-        const id = hashId2(content);
-        if (existingReflectionIds.has(id) || accumulated.has(id)) {
-          duplicates++;
-          continue;
-        }
-        accumulated.set(id, {
-          id,
-          content,
-          supportingObservationIds,
-          tokenCount: estimateStringTokens(content)
-        });
-        added++;
-      }
-      acceptedReflectionCount += added;
-      duplicateReflectionCount += duplicates;
-      rejectedReflectionCount += rejected;
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Recorded ${added} reflection${added === 1 ? "" : "s"}; ${duplicates} duplicate${duplicates === 1 ? "" : "s"}; ${rejected} rejected. Total this run: ${accumulated.size}.`
-          }
-        ],
-        details: { added, duplicates, rejected, total: accumulated.size }
-      };
-    }
+  const stats = {
+    toolCallCount: 0,
+    rawProposedReflectionCount: 0,
+    acceptedReflectionCount: 0,
+    duplicateReflectionCount: 0,
+    rejectedReflectionCount: 0
   };
-  const userText = `CURRENT REFLECTIONS:
-${joinOrEmpty3(reflections.map(reflectionToSummaryLine))}
-
-CURRENT OBSERVATIONS:
-${joinOrEmpty3(observations.map((observation) => observationToReflectorLine(observation, coverageTierForObservation(observation, coverageById))))}
-
-Crystallize any missing durable facts or patterns into new reflections. If nothing is stable enough, do not call the tool.`;
-  const prompts = [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }];
-  const context = {
-    messages: [{ role: "system", content: REFLECTOR_SYSTEM, timestamp: Date.now() }],
-    tools: [recordReflections]
-  };
-  const reasoning = model.reasoning;
-  const thinkingLevel = args.thinkingLevel ?? "low";
-  const effectiveMaxTurns = args.maxTurns && args.maxTurns > 0 ? args.maxTurns : void 0;
-  let turnCount = 0;
-  const config = {
-    model,
-    apiKey,
-    headers,
-    env,
-    maxTokens: boundedMaxTokens(model, args.maxOutputTokens ?? AGENT_LOOP_MAX_TOKENS),
-    convertToLlm: (msgs) => msgs,
-    toolExecution: "sequential",
-    ...reasoning && thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {},
-    ...effectiveMaxTurns !== void 0 ? {
-      finishTurn: (turn) => {
-        if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") return;
-        return ++turnCount >= effectiveMaxTurns ? { action: "end" } : void 0;
-      }
-    } : {}
-  };
-  const loop = args.agentLoop ?? agentLoop3;
-  const stream = loop(
-    prompts,
-    context,
-    config,
-    signal,
-    resolveWorkerStreamSimple(model, args.modelRegistry, args.streamSimple)
-  );
-  let streamError;
-  for await (const event of stream) {
-    logAgentStreamError("reflector", event);
-    const message = event.message;
-    if (message?.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
-      streamError = { stopReason: message.stopReason, errorMessage: message.errorMessage };
-    }
-  }
-  await stream.result();
+  const tool = buildRecordReflectionsTool({
+    allowedObservationIds: observations.map((observation) => observation.id),
+    existingReflectionIds: new Set(reflections.map((reflection) => reflection.id)),
+    accumulated,
+    stats
+  });
+  const { streamError } = await runWorkerLoop({
+    agentName: "reflector",
+    systemPrompt: REFLECTOR_SYSTEM,
+    userText: buildReflectorUserPrompt(reflections, observations, coverageById),
+    tool,
+    args
+  });
   const acceptedReflections = Array.from(accumulated.values());
-  if (acceptedReflections.length === 0 && streamError)
+  if (acceptedReflections.length === 0 && streamError) {
     throw new ReflectorStreamError(streamError.stopReason, streamError.errorMessage);
+  }
   const afterCoverageById = reflectionCoverageMap(observations, [...reflections, ...acceptedReflections]);
   agentLog("reflector.result", {
-    reason: acceptedReflections.length > 0 ? "accepted_nonempty" : toolCallCount === 0 ? "no_tool_call" : "all_filtered",
-    toolCallCount,
-    rawProposedReflectionCount,
-    acceptedReflectionCount,
-    duplicateReflectionCount,
-    rejectedReflectionCount,
+    reason: classifyReflectorReason(acceptedReflections.length, stats.toolCallCount),
+    ...stats,
     acceptedSupportIdCounts: summarizeSupportIdCounts(acceptedReflections),
     coverageTransitionsByRelevance: summarizeCoverageTransitionsByRelevance(
       observations,
@@ -2916,17 +2981,56 @@ function workerThinkingLevel(runtime, resolved) {
   }
   return runtime.config.model?.thinking ?? "low";
 }
+function notifyWorker(runtime, ctx, message) {
+  if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(message, "info");
+}
+function positiveContextWindow(model) {
+  const window = model?.contextWindow;
+  return typeof window === "number" && window > 0 ? window : void 0;
+}
 function observerChunkContextWindow(runtime, ctx, resolved) {
   const primary = resolved.model?.contextWindow;
   const fallback = runtime.config.fallbackModel;
   if (!fallback) return primary;
   const fallbackModel = ctx.modelRegistry.find?.(fallback.provider, fallback.id);
-  const usablePrimary = typeof primary === "number" && primary > 0 ? primary : void 0;
-  const fallbackWindow = fallbackModel?.contextWindow;
-  const usableFallback = typeof fallbackWindow === "number" && fallbackWindow > 0 ? fallbackWindow : void 0;
+  const usablePrimary = positiveContextWindow(resolved.model);
+  const usableFallback = positiveContextWindow(fallbackModel);
   if (usablePrimary === void 0) return usableFallback;
   if (usableFallback === void 0) return usablePrimary;
   return Math.min(usablePrimary, usableFallback);
+}
+function toResolveCtx(ctx) {
+  return {
+    model: ctx.model,
+    modelRegistry: ctx.modelRegistry,
+    hasUI: ctx.hasUI,
+    ui: ctx.ui
+  };
+}
+function notifyModelUnavailable(runtime, ctx, stage, reason) {
+  debugLog(`${stage}.model_unavailable`, { reason });
+  if (!runtime.resolveFailureNotified && ctx.hasUI && ctx.ui) {
+    ctx.ui.notify(`Observational memory: ${stage} skipped \u2014 ${reason}`, "warning");
+    runtime.resolveFailureNotified = true;
+  }
+}
+async function resolveFallbackCandidate(runtime, ctx, stage) {
+  const resolveFallbackModel = runtime.resolveFallbackModel;
+  if (typeof resolveFallbackModel !== "function") {
+    debugLog(`${stage}.fallback_unavailable`, { reason: "runtime exposes no resolveFallbackModel" });
+    return void 0;
+  }
+  const result = await resolveFallbackModel.call(runtime, toResolveCtx(ctx));
+  if (!result.ok) {
+    debugLog(`${stage}.fallback_unavailable`, { reason: result.reason });
+    return void 0;
+  }
+  const resolved = workerHeadersFor(ctx, { ...result, fallbackUsed: true });
+  debugLog(`${stage}.fallback_active`, {
+    provider: resolved.model?.provider,
+    id: resolved.model?.id
+  });
+  return resolved;
 }
 function makeModelResolver(runtime, ctx) {
   let cached;
@@ -2936,104 +3040,77 @@ function makeModelResolver(runtime, ctx) {
       runtime.resolveFailureNotified = false;
       return fallbackActive;
     }
-    cached ??= await runtime.resolveModel({
-      model: ctx.model,
-      modelRegistry: ctx.modelRegistry,
-      hasUI: ctx.hasUI,
-      ui: ctx.ui
-    });
+    cached ??= await runtime.resolveModel(toResolveCtx(ctx));
     if (cached.ok) {
       runtime.resolveFailureNotified = false;
       return workerHeadersFor(ctx, cached);
     }
-    debugLog(`${stage}.model_unavailable`, { reason: cached.reason });
-    if (!runtime.resolveFailureNotified && ctx.hasUI && ctx.ui) {
-      ctx.ui.notify(`Observational memory: ${stage} skipped \u2014 ${cached.reason}`, "warning");
-      runtime.resolveFailureNotified = true;
-    }
+    notifyModelUnavailable(runtime, ctx, stage, cached.reason);
     return void 0;
   };
   const resolveFallback = async (stage) => {
     if (fallbackActive) return fallbackActive;
-    const resolveFallbackModel = runtime.resolveFallbackModel;
-    if (typeof resolveFallbackModel !== "function") {
-      debugLog(`${stage}.fallback_unavailable`, { reason: "runtime exposes no resolveFallbackModel" });
-      return void 0;
-    }
-    const resolvedCtx = {
-      model: ctx.model,
-      modelRegistry: ctx.modelRegistry,
-      hasUI: ctx.hasUI,
-      ui: ctx.ui
-    };
-    const result = await resolveFallbackModel.call(runtime, resolvedCtx);
-    if (!result.ok) {
-      debugLog(`${stage}.fallback_unavailable`, { reason: result.reason });
-      return void 0;
-    }
-    const resolved = workerHeadersFor(ctx, { ...result, fallbackUsed: true });
-    fallbackActive = resolved;
-    debugLog(`${stage}.fallback_active`, {
-      provider: resolved.model?.provider,
-      id: resolved.model?.id
-    });
-    return resolved;
+    fallbackActive = await resolveFallbackCandidate(runtime, ctx, stage);
+    return fallbackActive;
   };
   return { resolve, resolveFallback };
+}
+function notifyFallbackRetry(ctx, stage, fallback, primaryError) {
+  const message = primaryError instanceof Error ? primaryError.message : String(primaryError);
+  debugLog(`${stage}.fallback_retry`, {
+    primaryError: message,
+    provider: fallback.model?.provider,
+    id: fallback.model?.id
+  });
+  if (ctx.hasUI && ctx.ui) {
+    ctx.ui.notify(`Observational memory: ${stage} failed (${message}); retrying with fallback model`, "warning");
+  }
 }
 async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal) {
   try {
     return await work(resolved);
   } catch (primaryError) {
-    if (signal?.aborted) throw primaryError;
-    if (resolved.fallbackUsed === true) throw primaryError;
+    if (signal?.aborted || resolved.fallbackUsed === true) throw primaryError;
     const fallback = await resolver.resolveFallback(stage);
     if (!fallback) throw primaryError;
-    const message = primaryError instanceof Error ? primaryError.message : String(primaryError);
-    debugLog(`${stage}.fallback_retry`, {
-      primaryError: message,
-      provider: fallback.model?.provider,
-      id: fallback.model?.id
-    });
-    if (ctx.hasUI && ctx.ui) {
-      ctx.ui.notify(`Observational memory: ${stage} failed (${message}); retrying with fallback model`, "warning");
-    }
+    notifyFallbackRetry(ctx, stage, fallback, primaryError);
     return await work(fallback);
   }
 }
-function registerConsolidationTrigger(pi, runtime, hooks = {}) {
-  const idleMode = (ctx) => {
-    runtime.ensureConfig(ctx.cwd);
-    return runtime.config.consolidateWhenIdle === true;
-  };
-  pi.on("agent_start", (_event, ctx) => {
-    if (!idleMode(ctx)) {
-      maybeLaunchConsolidation(pi, runtime, ctx);
-      return;
-    }
-    if (runtime.abortConsolidation?.()) {
-      debugLog("consolidation.aborted", { reason: "agent_start" });
-      if (shouldNotifyWorker(runtime, ctx))
-        ctx.ui?.notify(
-          "Observational memory: memory workers paused while the agent runs (consolidateWhenIdle)",
-          "info"
-        );
-    }
-  });
-  pi.on("turn_end", (_event, ctx) => {
-    if (idleMode(ctx)) return;
+function isIdleMode(runtime, ctx) {
+  runtime.ensureConfig(ctx.cwd);
+  return runtime.config.consolidateWhenIdle === true;
+}
+function handleAgentStart(pi, runtime, ctx) {
+  if (!isIdleMode(runtime, ctx)) {
     maybeLaunchConsolidation(pi, runtime, ctx);
+    return;
+  }
+  if (runtime.abortConsolidation?.()) {
+    debugLog("consolidation.aborted", { reason: "agent_start" });
+    notifyWorker(
+      runtime,
+      ctx,
+      "Observational memory: memory workers paused while the agent runs (consolidateWhenIdle)"
+    );
+  }
+}
+function handleAgentSettled(pi, runtime, ctx, hooks) {
+  if (!isIdleMode(runtime, ctx)) return;
+  const launched = maybeLaunchConsolidation(pi, runtime, ctx);
+  if (!hooks.afterIdleConsolidation) return;
+  if (!launched) {
+    hooks.afterIdleConsolidation(ctx);
+    return;
+  }
+  void launched.finally(() => hooks.afterIdleConsolidation?.(ctx));
+}
+function registerConsolidationTrigger(pi, runtime, hooks = {}) {
+  pi.on("agent_start", (_event, ctx) => handleAgentStart(pi, runtime, ctx));
+  pi.on("turn_end", (_event, ctx) => {
+    if (!isIdleMode(runtime, ctx)) maybeLaunchConsolidation(pi, runtime, ctx);
   });
-  pi.on("agent_settled", (_event, ctx) => {
-    if (!idleMode(ctx)) return;
-    const launched = maybeLaunchConsolidation(pi, runtime, ctx);
-    if (!hooks.afterIdleConsolidation) return;
-    if (!launched) {
-      hooks.afterIdleConsolidation(ctx);
-      return;
-    }
-    void launched.finally(() => hooks.afterIdleConsolidation?.(ctx));
-  });
+  pi.on("agent_settled", (_event, ctx) => handleAgentSettled(pi, runtime, ctx, hooks));
 }
 function debugSessionMetadata(ctx) {
   try {
@@ -3083,77 +3160,65 @@ function consolidationSignal(runtime) {
 function wasAborted(runtime) {
   return consolidationSignal(runtime)?.aborted === true;
 }
+async function runGuardedStage(runtime, ctx, phase, work) {
+  runtime.consolidationPhase = phase;
+  try {
+    const value = await work();
+    return wasAborted(runtime) ? { ok: false } : { ok: true, value };
+  } catch (error) {
+    if (wasAborted(runtime)) return { ok: false };
+    debugLog(`${phase}.error`, { errorMessage: runtime.recordConsolidationStageError(ctx, phase, error) });
+    return { ok: false };
+  }
+}
 async function runConsolidationPipeline(pi, runtime, ctx) {
   const resolver = makeModelResolver(runtime, ctx);
-  runtime.consolidationPhase = "observer";
-  try {
-    const observerOutcome = await runObserverStage(pi, runtime, ctx, resolver);
-    if (observerOutcome === "abort") return;
-  } catch (error) {
-    if (wasAborted(runtime)) return;
-    debugLog("observer.error", { errorMessage: runtime.recordConsolidationStageError(ctx, "observer", error) });
-    return;
-  }
-  if (wasAborted(runtime)) return;
-  runtime.consolidationPhase = "reflector";
-  let reflectorResult;
-  try {
-    reflectorResult = await runReflectorStage(pi, runtime, ctx, resolver);
-    if (reflectorResult.outcome === "abort") return;
-  } catch (error) {
-    if (wasAborted(runtime)) return;
-    debugLog("reflector.error", { errorMessage: runtime.recordConsolidationStageError(ctx, "reflector", error) });
-    return;
-  }
-  if (wasAborted(runtime)) return;
-  runtime.consolidationPhase = "dropper";
-  try {
-    await runDropperStage(
+  const observer = await runGuardedStage(runtime, ctx, "observer", () => runObserverStage(pi, runtime, ctx, resolver));
+  if (!observer.ok || observer.value === "abort") return;
+  const reflector = await runGuardedStage(
+    runtime,
+    ctx,
+    "reflector",
+    () => runReflectorStage(pi, runtime, ctx, resolver)
+  );
+  if (!reflector.ok || reflector.value.outcome === "abort") return;
+  await runGuardedStage(
+    runtime,
+    ctx,
+    "dropper",
+    () => runDropperStage(
       pi,
       runtime,
       ctx,
       resolver,
-      reflectorResult.sameRunReflections,
-      reflectorResult.effectiveReflectionCoverageId
-    );
-  } catch (error) {
-    if (wasAborted(runtime)) return;
-    debugLog("dropper.error", { errorMessage: runtime.recordConsolidationStageError(ctx, "dropper", error) });
-  }
-}
-async function runObserverStage(pi, runtime, ctx, resolver) {
-  const entries = ctx.sessionManager.getBranch();
-  const tokens = stageTokens(
-    entries,
-    OM_OBSERVATIONS_RECORDED,
-    realContextTokens(ctx),
-    rawTokensSinceObservationCoverage
+      reflector.value.sameRunReflections,
+      reflector.value.effectiveReflectionCoverageId
+    )
   );
-  if (tokens < runtime.config.observeAfterTokens) return "continue";
-  const sessionMetadata = debugSessionMetadata(ctx);
-  const sessionIdentity = sessionMetadata.sessionId ?? sessionMetadata.sessionFile;
-  const coverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
-  const backoff = runtime.observerEmptyBackoff;
-  if (backoff) {
-    if (sessionIdentity !== backoff.sessionIdentity || coverageId !== backoff.coverageId || tokens >= backoff.tokensAtEmpty + runtime.config.observeAfterTokens) {
-      runtime.observerEmptyBackoff = void 0;
-    } else {
-      debugLog("observer.empty_backoff", {
-        tokens,
-        resumeAtTokens: backoff.tokensAtEmpty + runtime.config.observeAfterTokens
-      });
-      return "continue";
-    }
-  }
-  const resolved = await resolver.resolve("observer");
-  if (!resolved) return "abort";
+}
+async function resolveStageModel(runtime, resolver, stage) {
+  const resolved = await resolver.resolve(stage);
+  if (!resolved) return void 0;
   if (wasAborted(runtime)) {
-    debugLog("observer.aborted", {});
-    return "abort";
+    debugLog(`${stage}.aborted`, {});
+    return void 0;
   }
+  return resolved;
+}
+function shouldBackoffObserverEmpty(runtime, sessionIdentity, coverageId, tokens) {
+  const backoff = runtime.observerEmptyBackoff;
+  if (!backoff) return false;
+  const resumeAtTokens = backoff.tokensAtEmpty + runtime.config.observeAfterTokens;
+  if (sessionIdentity !== backoff.sessionIdentity || coverageId !== backoff.coverageId || tokens >= resumeAtTokens) {
+    runtime.observerEmptyBackoff = void 0;
+    return false;
+  }
+  debugLog("observer.empty_backoff", { tokens, resumeAtTokens });
+  return true;
+}
+function prepareObserverChunk(runtime, entries, contextWindow, tokens) {
   const lastCoverageIdx = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
   const backlogEntries = sourceEntriesAfter(entries, lastCoverageIdx);
-  const contextWindow = observerChunkContextWindow(runtime, ctx, resolved);
   const maxChunkTokens = resolveObserverChunkMaxTokens(runtime.config, contextWindow);
   const {
     text: chunk,
@@ -3161,9 +3226,8 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
     estimatedTokens: chunkTokens,
     truncatedSourceEntryIds
   } = serializeSourceAddressedBranchEntries(backlogEntries, { maxTokens: maxChunkTokens });
-  if (!chunk.trim() || sourceEntryIds.length === 0) return "continue";
   const coversUpToId = sourceEntryIds.at(-1);
-  if (!coversUpToId) return "continue";
+  if (!chunk.trim() || !coversUpToId) return void 0;
   if (sourceEntryIds.length < backlogEntries.length || truncatedSourceEntryIds.length > 0) {
     debugLog("observer.chunk_capped", {
       maxChunkTokens,
@@ -3180,10 +3244,99 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
     fullMemory.observations,
     resolveWorkerMemoryMaxTokens(runtime.config, contextWindow)
   );
-  const priorReflections = memory.reflections.map(reflectionToSummaryLine);
-  const priorObservations = memory.observations.map(observationToSummaryLine);
-  if (shouldNotifyWorker(runtime, ctx))
-    ctx.ui?.notify(`Observational memory: observer running on ~${chunkTokens.toLocaleString()}-token chunk`, "info");
+  return {
+    chunk,
+    sourceEntryIds,
+    chunkTokens,
+    coversUpToId,
+    priorReflections: memory.reflections.map(reflectionToSummaryLine),
+    priorObservations: memory.observations.map(observationToSummaryLine),
+    omittedReflections: memory.omittedReflections,
+    omittedObservations: memory.omittedObservations
+  };
+}
+function persistPartialObserverBatch(pi, runtime, error, chunkCoversUpToId) {
+  if (!error.partial) return;
+  const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
+  if (!partialData) return;
+  debugLog("observer.partial", {
+    count: error.partial.observations.length,
+    coversUpToId: error.partial.coversUpToId,
+    chunkCoversUpToId
+  });
+  appendEntry(pi, OM_OBSERVATIONS_RECORDED, partialData);
+  runtime.observerEmptyBackoff = void 0;
+}
+function handleObserverError(options) {
+  const { pi, runtime, ctx, error, coversUpToId } = options;
+  if (wasAborted(runtime)) {
+    debugLog("observer.aborted", { coversUpToId });
+    return "abort";
+  }
+  if (error instanceof ObserverStreamError) {
+    persistPartialObserverBatch(pi, runtime, error, coversUpToId);
+    runtime.recordConsolidationStageError(ctx, "observer", error);
+    return "abort";
+  }
+  throw error;
+}
+function recordObserverOutcome(options) {
+  const { pi, runtime, ctx, observations, coversUpToId, sessionIdentity, coverageId, tokens } = options;
+  if (!observations || observations.length === 0) {
+    debugLog("observer.empty", { coversUpToId });
+    runtime.observerEmptyBackoff = { sessionIdentity, coverageId, tokensAtEmpty: tokens };
+    notifyWorker(
+      runtime,
+      ctx,
+      "Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)"
+    );
+    return "continue";
+  }
+  runtime.observerEmptyBackoff = void 0;
+  const data = buildObservationsRecordedData(observations, coversUpToId);
+  if (!data) return "continue";
+  debugLog("observer.records", {
+    count: observations.length,
+    observationTokens: observations.reduce((sum, observation) => sum + observation.tokenCount, 0),
+    coversUpToId
+  });
+  appendEntry(pi, OM_OBSERVATIONS_RECORDED, data);
+  debugLog("observer.appended", { count: observations.length, coversUpToId });
+  notifyWorker(
+    runtime,
+    ctx,
+    `Observational memory: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`
+  );
+  return "continue";
+}
+async function runObserverStage(pi, runtime, ctx, resolver) {
+  const entries = ctx.sessionManager.getBranch();
+  const tokens = stageTokens(
+    entries,
+    OM_OBSERVATIONS_RECORDED,
+    realContextTokens(ctx),
+    rawTokensSinceObservationCoverage
+  );
+  if (tokens < runtime.config.observeAfterTokens) return "continue";
+  const sessionMetadata = debugSessionMetadata(ctx);
+  const sessionIdentity = sessionMetadata.sessionId ?? sessionMetadata.sessionFile;
+  const coverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+  if (shouldBackoffObserverEmpty(runtime, sessionIdentity, coverageId, tokens)) return "continue";
+  const resolved = await resolveStageModel(runtime, resolver, "observer");
+  if (!resolved) return "abort";
+  const prepared = prepareObserverChunk(runtime, entries, observerChunkContextWindow(runtime, ctx, resolved), tokens);
+  if (!prepared) return "continue";
+  const {
+    chunk,
+    sourceEntryIds,
+    chunkTokens,
+    coversUpToId,
+    priorReflections,
+    priorObservations,
+    omittedReflections,
+    omittedObservations
+  } = prepared;
+  notifyWorker(runtime, ctx, `Observational memory: observer running on ~${chunkTokens.toLocaleString()}-token chunk`);
   debugLog("observer.start", {
     tokens,
     chunkTokens,
@@ -3192,8 +3345,8 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
     sourceEntryCount: sourceEntryIds.length,
     priorReflections: priorReflections.length,
     priorObservations: priorObservations.length,
-    omittedReflections: memory.omittedReflections,
-    omittedObservations: memory.omittedObservations
+    omittedReflections,
+    omittedObservations
   });
   let observations;
   try {
@@ -3220,80 +3373,25 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
       consolidationSignal(runtime)
     );
   } catch (error) {
-    if (wasAborted(runtime)) {
-      debugLog("observer.aborted", { coversUpToId });
-      return "abort";
-    }
-    if (error instanceof ObserverStreamError) {
-      if (error.partial) {
-        const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
-        if (partialData) {
-          debugLog("observer.partial", {
-            count: error.partial.observations.length,
-            coversUpToId: error.partial.coversUpToId,
-            chunkCoversUpToId: coversUpToId
-          });
-          appendEntry(pi, OM_OBSERVATIONS_RECORDED, partialData);
-          runtime.observerEmptyBackoff = void 0;
-        }
-      }
-      runtime.recordConsolidationStageError(ctx, "observer", error);
-      return "abort";
-    }
-    throw error;
+    return handleObserverError({ pi, runtime, ctx, error, coversUpToId });
   }
   if (wasAborted(runtime)) {
     debugLog("observer.aborted", { coversUpToId });
     return "abort";
   }
-  if (!observations || observations.length === 0) {
-    debugLog("observer.empty", { coversUpToId });
-    runtime.observerEmptyBackoff = { sessionIdentity, coverageId, tokensAtEmpty: tokens };
-    if (shouldNotifyWorker(runtime, ctx))
-      ctx.ui?.notify(
-        "Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
-        "info"
-      );
-    return "continue";
-  }
-  runtime.observerEmptyBackoff = void 0;
-  const data = buildObservationsRecordedData(observations, coversUpToId);
-  if (!data) return "continue";
-  debugLog("observer.records", {
-    count: observations.length,
-    observationTokens: observations.reduce((sum, observation) => sum + observation.tokenCount, 0),
-    coversUpToId
+  return recordObserverOutcome({
+    pi,
+    runtime,
+    ctx,
+    observations,
+    coversUpToId,
+    sessionIdentity,
+    coverageId,
+    tokens
   });
-  appendEntry(pi, OM_OBSERVATIONS_RECORDED, data);
-  debugLog("observer.appended", { count: observations.length, coversUpToId });
-  if (shouldNotifyWorker(runtime, ctx))
-    ctx.ui?.notify(
-      `Observational memory: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`,
-      "info"
-    );
-  return "continue";
 }
-async function runReflectorStage(pi, runtime, ctx, resolver) {
-  const entries = ctx.sessionManager.getBranch();
-  const reflectionTokens = stageTokens(
-    entries,
-    OM_REFLECTIONS_RECORDED,
-    realContextTokens(ctx),
-    observedTokensSinceReflectionCoverage
-  );
-  if (reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
-  const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
-  if (!observationCoverageId) return { outcome: "continue", sameRunReflections: [] };
-  if (shouldNotifyWorker(runtime, ctx))
-    ctx.ui?.notify(`Observational memory: reflector running (~${reflectionTokens.toLocaleString()} tokens)`, "info");
-  const resolved = await resolver.resolve("reflector");
-  if (!resolved) return { outcome: "abort", sameRunReflections: [] };
-  if (wasAborted(runtime)) {
-    debugLog("reflector.aborted", {});
-    return { outcome: "abort", sameRunReflections: [] };
-  }
-  const folded = foldLedger(entries);
-  const reflections = await runStageWithFallback(
+function invokeReflectorWorker(runtime, ctx, resolved, resolver, folded) {
+  return runStageWithFallback(
     ctx,
     "reflector",
     resolved,
@@ -3320,28 +3418,43 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
     },
     consolidationSignal(runtime)
   );
+}
+async function runReflectorStage(pi, runtime, ctx, resolver) {
+  const entries = ctx.sessionManager.getBranch();
+  const reflectionTokens = stageTokens(
+    entries,
+    OM_REFLECTIONS_RECORDED,
+    realContextTokens(ctx),
+    observedTokensSinceReflectionCoverage
+  );
+  if (reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
+  const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+  if (!observationCoverageId) return { outcome: "continue", sameRunReflections: [] };
+  notifyWorker(runtime, ctx, `Observational memory: reflector running (~${reflectionTokens.toLocaleString()} tokens)`);
+  const resolved = await resolveStageModel(runtime, resolver, "reflector");
+  if (!resolved) return { outcome: "abort", sameRunReflections: [] };
+  const reflections = await invokeReflectorWorker(runtime, ctx, resolved, resolver, foldLedger(entries));
   if (wasAborted(runtime)) {
     debugLog("reflector.aborted", {});
     return { outcome: "abort", sameRunReflections: [] };
   }
-  if (!reflections) return { outcome: "continue", sameRunReflections: [] };
-  const data = buildReflectionsRecordedData(reflections, observationCoverageId);
+  const data = reflections ? buildReflectionsRecordedData(reflections, observationCoverageId) : void 0;
   if (!data) return { outcome: "continue", sameRunReflections: [] };
   appendEntry(pi, OM_REFLECTIONS_RECORDED, data);
   return {
     outcome: "continue",
-    sameRunReflections: reflections,
+    sameRunReflections: data.reflections,
     effectiveReflectionCoverageId: data.coversUpToId
   };
 }
-async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, sameRunReflectionCoverageId) {
+function prepareDropperRun(runtime, ctx, sameRunReflections, sameRunReflectionCoverageId) {
   if (!sameRunReflectionCoverageId || sameRunReflections.length === 0) {
     debugLog("dropper.waiting_for_reflection", { sameRunReflections: sameRunReflections.length });
-    return "continue";
+    return void 0;
   }
   const entries = ctx.sessionManager.getBranch();
   const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
-  if (!observationCoverageId) return "continue";
+  if (!observationCoverageId) return void 0;
   const folded = foldLedger(entries);
   const metrics = observationPoolMetrics(folded.activeObservations, runtime.config.observationsPoolTargetTokens);
   if (!metrics.ready) {
@@ -3354,7 +3467,7 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
       droppableCount: metrics.droppableCount,
       maxDropsAllowed: metrics.maxDropsAllowed
     });
-    return "continue";
+    return void 0;
   }
   debugLog("dropper.stage_start", {
     observationCoverageId,
@@ -3367,19 +3480,11 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
     fullness: metrics.fullness,
     maxDropsAllowed: metrics.maxDropsAllowed
   });
-  if (shouldNotifyWorker(runtime, ctx))
-    ctx.ui?.notify(
-      `Observational memory: dropper running after reflection \u2014 active observation pool ~${metrics.observationTokens.toLocaleString()} / ${metrics.targetTokens.toLocaleString()} target tokens (${Math.round(metrics.fullness * 100).toLocaleString()}%)`,
-      "info"
-    );
-  const resolved = await resolver.resolve("dropper");
-  if (!resolved) return "abort";
-  if (wasAborted(runtime)) {
-    debugLog("dropper.aborted", {});
-    return "abort";
-  }
+  return { entries, observationCoverageId, sameRunReflectionCoverageId, folded, metrics };
+}
+function invokeDropperWorker(runtime, ctx, resolved, resolver, folded, sameRunReflections) {
   const reflectionsForDropper = mergeReflections(folded.reflections, sameRunReflections);
-  const droppedIds = await runStageWithFallback(
+  return runStageWithFallback(
     ctx,
     "dropper",
     resolved,
@@ -3408,10 +3513,8 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
     },
     consolidationSignal(runtime)
   );
-  if (wasAborted(runtime)) {
-    debugLog("dropper.aborted", {});
-    return "abort";
-  }
+}
+function appendDropperOutcome(pi, entries, observationCoverageId, sameRunReflectionCoverageId, droppedIds) {
   const coversUpToId = earlierCoverageMarkerId(entries, observationCoverageId, sameRunReflectionCoverageId);
   const data = coversUpToId && droppedIds ? buildObservationsDroppedData(droppedIds, coversUpToId) : void 0;
   debugLog("dropper.append", {
@@ -3421,15 +3524,30 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
     appended: data !== void 0
   });
   if (data) appendEntry(pi, OM_OBSERVATIONS_DROPPED, data);
+}
+async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, sameRunReflectionCoverageId) {
+  const prepared = prepareDropperRun(runtime, ctx, sameRunReflections, sameRunReflectionCoverageId);
+  if (!prepared) return "continue";
+  const { entries, observationCoverageId, folded, metrics } = prepared;
+  notifyWorker(
+    runtime,
+    ctx,
+    `Observational memory: dropper running after reflection \u2014 active observation pool ~${metrics.observationTokens.toLocaleString()} / ${metrics.targetTokens.toLocaleString()} target tokens (${Math.round(metrics.fullness * 100).toLocaleString()}%)`
+  );
+  const resolved = await resolveStageModel(runtime, resolver, "dropper");
+  if (!resolved) return "abort";
+  const droppedIds = await invokeDropperWorker(runtime, ctx, resolved, resolver, folded, sameRunReflections);
+  if (wasAborted(runtime)) {
+    debugLog("dropper.aborted", {});
+    return "abort";
+  }
+  appendDropperOutcome(pi, entries, observationCoverageId, prepared.sameRunReflectionCoverageId, droppedIds);
   return "continue";
 }
 
 // src/hooks/compaction-catch-up.ts
-async function catchUpObserver(args) {
-  const { pi, runtime, ctx, entries, gap, maxChunks, signal } = args;
-  const result = { chunksRecorded: 0 };
-  if (maxChunks <= 0) return result;
-  const workerCtx = {
+function toConsolidationCtx(ctx) {
+  return {
     cwd: ctx.cwd,
     hasUI: ctx.hasUI,
     ui: ctx.ui,
@@ -3438,101 +3556,147 @@ async function catchUpObserver(args) {
     getContextUsage: ctx.getContextUsage,
     sessionManager: ctx.sessionManager
   };
+}
+function notifyCatchUpChunk(options) {
+  const { runtime, ctx, count, estimatedTokens } = options;
+  if (!runtime.config.showWorkerNotifications || !ctx.hasUI) return;
+  ctx.ui.notify(
+    `Observational memory: observing ${count} unobserved source entr${count === 1 ? "y" : "ies"} (~${estimatedTokens.toLocaleString()} tokens) before compacting`,
+    "info"
+  );
+}
+function persistPartialCatchUp(pi, error, chunkIndex) {
+  if (!(error instanceof ObserverStreamError) || !error.partial) return false;
+  const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
+  if (!partialData) return false;
+  pi.appendEntry(OM_OBSERVATIONS_RECORDED, partialData);
+  debugLog("compaction.catch_up.partial", {
+    chunkIndex,
+    count: error.partial.observations.length,
+    coversUpToId: error.partial.coversUpToId
+  });
+  return true;
+}
+function handleCatchUpError(options) {
+  const { pi, ctx, error, chunkIndex, signal } = options;
+  if (signal?.aborted) return { kind: "aborted" };
+  const recordedPartial = persistPartialCatchUp(pi, error, chunkIndex);
+  const errorMessage = error instanceof Error ? error.message : String(error);
+  debugLog("compaction.catch_up.error", { chunkIndex, errorMessage });
+  if (ctx.hasUI) ctx.ui.notify(`Observational memory: catch-up observer failed: ${errorMessage}`, "warning");
+  return { kind: "error", recordedPartial };
+}
+async function runCatchUpChunk(options) {
+  const { loop, prepared, branch, chunkIndex } = options;
+  const { pi, runtime, ctx, workerCtx, resolved, resolver, contextWindow, signal } = loop;
+  const { chunk, sourceEntryIds, coversUpToId, estimatedTokens } = prepared;
+  const fullMemory = fullProjection(branch);
+  const memory = boundWorkerMemory(
+    fullMemory.reflections,
+    fullMemory.observations,
+    resolveWorkerMemoryMaxTokens(runtime.config, contextWindow)
+  );
+  notifyCatchUpChunk({ runtime, ctx, count: sourceEntryIds.length, estimatedTokens });
+  debugLog("compaction.catch_up.chunk", {
+    chunkIndex,
+    sourceEntryCount: sourceEntryIds.length,
+    estimatedTokens,
+    coversUpToId
+  });
+  let observations;
+  try {
+    observations = await runStageWithFallback(
+      workerCtx,
+      "observer",
+      resolved,
+      resolver,
+      (worker) => runObserver({
+        model: worker.model,
+        apiKey: worker.apiKey,
+        headers: worker.headers,
+        env: worker.env,
+        priorReflections: memory.reflections.map(reflectionToSummaryLine),
+        priorObservations: memory.observations.map(observationToSummaryLine),
+        chunk,
+        allowedSourceEntryIds: sourceEntryIds,
+        signal,
+        maxTurns: runtime.config.agentMaxTurns,
+        maxOutputTokens: runtime.config.agentMaxTokens,
+        thinkingLevel: workerThinkingLevel(runtime, worker),
+        modelRegistry: ctx.modelRegistry
+      }),
+      signal
+    ) ?? [];
+  } catch (error) {
+    return handleCatchUpError({ pi, ctx, error, chunkIndex, signal });
+  }
+  const data = buildObservationsRecordedData(observations, coversUpToId);
+  if (!data) {
+    debugLog("compaction.catch_up.empty", { chunkIndex, coversUpToId });
+    return { kind: "empty" };
+  }
+  pi.appendEntry(OM_OBSERVATIONS_RECORDED, data);
+  debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations.length, coversUpToId });
+  return { kind: "recorded", coversUpToId };
+}
+function nextCatchUpChunk(remaining, maxChunkTokens) {
+  const {
+    text: chunk,
+    sourceEntryIds,
+    estimatedTokens
+  } = serializeSourceAddressedBranchEntries(remaining, {
+    maxTokens: maxChunkTokens
+  });
+  const coversUpToId = sourceEntryIds.at(-1);
+  if (!chunk.trim() || !coversUpToId) return void 0;
+  return { chunk, sourceEntryIds, coversUpToId, estimatedTokens };
+}
+function remainingAfterCoverage(entries, remaining, coversUpToId) {
+  const coveredIndex = entries.findIndex((entry) => entry.id === coversUpToId);
+  return remaining.filter((entry) => entries.indexOf(entry) > coveredIndex);
+}
+function finishNonRecordedOutcome(result, outcome) {
+  const chunksRecorded = outcome.kind === "error" && outcome.recordedPartial ? result.chunksRecorded + 1 : result.chunksRecorded;
+  return { chunksRecorded, stoppedBecause: outcome.kind };
+}
+function refreshBranch(ctx, fallback) {
+  return ctx.sessionManager?.getBranch?.() ?? fallback;
+}
+async function runCatchUpChunks(loop, initialRemaining) {
+  const result = { chunksRecorded: 0 };
+  let remaining = initialRemaining;
+  let branch = loop.entries;
+  for (let chunkIndex = 0; chunkIndex < loop.maxChunks && remaining.length > 0; chunkIndex++) {
+    if (loop.signal?.aborted) return { ...result, stoppedBecause: "aborted" };
+    const prepared = nextCatchUpChunk(remaining, loop.maxChunkTokens);
+    if (!prepared) break;
+    const outcome = await runCatchUpChunk({ loop, prepared, branch, chunkIndex });
+    if (outcome.kind !== "recorded") return finishNonRecordedOutcome(result, outcome);
+    result.chunksRecorded++;
+    remaining = remainingAfterCoverage(loop.entries, remaining, outcome.coversUpToId);
+    branch = refreshBranch(loop.ctx, branch);
+  }
+  if (remaining.length > 0) result.stoppedBecause = "max_chunks";
+  return result;
+}
+async function catchUpObserver(args) {
+  const { pi, runtime, ctx, entries, gap, maxChunks, signal } = args;
+  if (maxChunks <= 0) return { chunksRecorded: 0 };
+  const workerCtx = toConsolidationCtx(ctx);
   const resolver = makeModelResolver(runtime, workerCtx);
   const resolved = await resolver.resolve("observer");
   if (!resolved) {
     debugLog("compaction.catch_up.model_unavailable", {});
-    return { ...result, stoppedBecause: "model_unavailable" };
+    return { chunksRecorded: 0, stoppedBecause: "model_unavailable" };
   }
   const contextWindow = observerChunkContextWindow(runtime, workerCtx, resolved);
   const maxChunkTokens = resolveObserverChunkMaxTokens(runtime.config, contextWindow);
   const frontierIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
-  let remaining = entries.slice(frontierIndex + 1, gap.lastIndex + 1).filter(isSourceEntry);
-  let branch = entries;
-  for (let chunkIndex = 0; chunkIndex < maxChunks && remaining.length > 0; chunkIndex++) {
-    if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
-    const {
-      text: chunk,
-      sourceEntryIds,
-      estimatedTokens
-    } = serializeSourceAddressedBranchEntries(remaining, { maxTokens: maxChunkTokens });
-    const coversUpToId = sourceEntryIds.at(-1);
-    if (!chunk.trim() || !coversUpToId) break;
-    const fullMemory = fullProjection(branch);
-    const memory = boundWorkerMemory(
-      fullMemory.reflections,
-      fullMemory.observations,
-      resolveWorkerMemoryMaxTokens(runtime.config, contextWindow)
-    );
-    if (runtime.config.showWorkerNotifications && ctx.hasUI) {
-      ctx.ui.notify(
-        `Observational memory: observing ${sourceEntryIds.length} unobserved source entr${sourceEntryIds.length === 1 ? "y" : "ies"} (~${estimatedTokens.toLocaleString()} tokens) before compacting`,
-        "info"
-      );
-    }
-    debugLog("compaction.catch_up.chunk", {
-      chunkIndex,
-      sourceEntryCount: sourceEntryIds.length,
-      estimatedTokens,
-      coversUpToId
-    });
-    let observations;
-    try {
-      observations = await runStageWithFallback(
-        workerCtx,
-        "observer",
-        resolved,
-        resolver,
-        (worker) => runObserver({
-          model: worker.model,
-          apiKey: worker.apiKey,
-          headers: worker.headers,
-          env: worker.env,
-          priorReflections: memory.reflections.map(reflectionToSummaryLine),
-          priorObservations: memory.observations.map(observationToSummaryLine),
-          chunk,
-          allowedSourceEntryIds: sourceEntryIds,
-          signal,
-          maxTurns: runtime.config.agentMaxTurns,
-          maxOutputTokens: runtime.config.agentMaxTokens,
-          thinkingLevel: workerThinkingLevel(runtime, worker),
-          modelRegistry: ctx.modelRegistry
-        }),
-        signal
-      );
-    } catch (error) {
-      if (signal?.aborted) return { ...result, stoppedBecause: "aborted" };
-      if (error instanceof ObserverStreamError && error.partial) {
-        const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
-        if (partialData) {
-          pi.appendEntry(OM_OBSERVATIONS_RECORDED, partialData);
-          result.chunksRecorded++;
-          debugLog("compaction.catch_up.partial", {
-            chunkIndex,
-            count: error.partial.observations.length,
-            coversUpToId: error.partial.coversUpToId
-          });
-        }
-      }
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      debugLog("compaction.catch_up.error", { chunkIndex, errorMessage });
-      if (ctx.hasUI) ctx.ui.notify(`Observational memory: catch-up observer failed: ${errorMessage}`, "warning");
-      return { ...result, stoppedBecause: "error" };
-    }
-    const data = observations && observations.length > 0 ? buildObservationsRecordedData(observations, coversUpToId) : void 0;
-    if (!data) {
-      debugLog("compaction.catch_up.empty", { chunkIndex, coversUpToId });
-      return { ...result, stoppedBecause: "empty" };
-    }
-    pi.appendEntry(OM_OBSERVATIONS_RECORDED, data);
-    result.chunksRecorded++;
-    debugLog("compaction.catch_up.recorded", { chunkIndex, count: observations.length, coversUpToId });
-    const coveredIndex = entries.findIndex((entry) => entry.id === coversUpToId);
-    remaining = remaining.filter((entry) => entries.indexOf(entry) > coveredIndex);
-    branch = ctx.sessionManager?.getBranch?.() ?? branch;
-  }
-  if (remaining.length > 0 && !result.stoppedBecause) result.stoppedBecause = "max_chunks";
-  return result;
+  const initialRemaining = entries.slice(frontierIndex + 1, gap.lastIndex + 1).filter(isSourceEntry);
+  return runCatchUpChunks(
+    { pi, runtime, ctx, workerCtx, resolved, resolver, entries, contextWindow, maxChunkTokens, maxChunks, signal },
+    initialRemaining
+  );
 }
 
 // src/hooks/compaction-hook.ts
@@ -3558,27 +3722,27 @@ function findCutPointAtOrBefore(entries, index, startIndex) {
   }
   return -1;
 }
-function resolveCompactionCut(entries, firstKeptEntryId, options) {
-  const cutIndex = entryIndexForId(entries, firstKeptEntryId);
-  if (cutIndex === -1) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
-  const gap = unobservedSourceSpanBefore(entries, cutIndex);
-  if (!gap) {
-    if (latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) > cutIndex) {
-      const coverageMarkerId2 = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
-      if (coverageMarkerId2) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: coverageMarkerId2 } };
-    }
-    return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
+function resolveCoveredCut(entries, firstKeptEntryId, cutIndex) {
+  if (latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) > cutIndex) {
+    const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+    if (coverageMarkerId) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: coverageMarkerId } };
   }
+  return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
+}
+function findCompactableCutIndex(entries, gap) {
+  const rangeStart = compactionRangeStartIndex(entries);
+  if (latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) < rangeStart) return void 0;
+  const safeCutIndex = findCutPointAtOrBefore(entries, gap.firstIndex, rangeStart);
+  if (safeCutIndex <= rangeStart) return void 0;
+  const freedTokens = rawTokensAfterIndex(entries, rangeStart - 1) - rawTokensAfterIndex(entries, safeCutIndex - 1);
+  return freedTokens > 0 ? safeCutIndex : void 0;
+}
+function resolveRetainedCut(entries, gap, options) {
   if (options.reason === "overflow") return { kind: "delegate", reason: "overflow recovery", gap };
   const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
   if (!coverageMarkerId) return { kind: "delegate", reason: "no observation coverage", gap };
-  const rangeStart = compactionRangeStartIndex(entries);
-  const coverageIndex2 = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
-  if (coverageIndex2 < rangeStart) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
-  const safeCutIndex = findCutPointAtOrBefore(entries, gap.firstIndex, rangeStart);
-  if (safeCutIndex <= rangeStart) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
-  const freedTokens = rawTokensAfterIndex(entries, rangeStart - 1) - rawTokensAfterIndex(entries, safeCutIndex - 1);
-  if (freedTokens <= 0) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
+  const safeCutIndex = findCompactableCutIndex(entries, gap);
+  if (safeCutIndex === void 0) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
   const retainedTokens = rawTokensAfterIndex(entries, safeCutIndex - 1);
   if (retainedTokens > options.maxRetainedTokens) {
     return {
@@ -3593,6 +3757,13 @@ function resolveCompactionCut(entries, firstKeptEntryId, options) {
     gap,
     retainedTokens
   };
+}
+function resolveCompactionCut(entries, firstKeptEntryId, options) {
+  const cutIndex = entryIndexForId(entries, firstKeptEntryId);
+  if (cutIndex === -1) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
+  const gap = unobservedSourceSpanBefore(entries, cutIndex);
+  if (!gap) return resolveCoveredCut(entries, firstKeptEntryId, cutIndex);
+  return resolveRetainedCut(entries, gap, options);
 }
 function gapLabel(gap) {
   return `${gap.entryCount} source entr${gap.entryCount === 1 ? "y" : "ies"} (~${gap.tokens.toLocaleString()} tokens)`;
@@ -3614,103 +3785,148 @@ function debugContext(runtime, ctx) {
     runId: `compaction-${Date.now().toString(36)}`
   };
 }
+function notifyCompaction(ctx, message, level) {
+  if (ctx.hasUI) ctx.ui.notify(message, level);
+}
+function canRunCompactionCatchUp(runtime, entries) {
+  return runtime.config.compactionCatchUpMaxChunks > 0 && !runtime.consolidationInFlight && latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED) !== void 0;
+}
+async function maybeCatchUpBeforeCompaction(options) {
+  const { pi, event, ctx, runtime, entries, resolution, firstKeptEntryId, maxRetainedTokens, reason } = options;
+  if (!resolution.gap || !canRunCompactionCatchUp(runtime, entries)) {
+    return { entries, resolution };
+  }
+  const catchUp = await catchUpObserver({
+    pi,
+    runtime,
+    ctx,
+    entries,
+    gap: resolution.gap,
+    maxChunks: runtime.config.compactionCatchUpMaxChunks,
+    signal: event.signal
+  });
+  debugLog("compaction.catch_up", {
+    ...catchUp,
+    gapEntries: resolution.gap.entryCount,
+    gapTokens: resolution.gap.tokens
+  });
+  if (catchUp.chunksRecorded <= 0) return { entries, resolution };
+  const updatedEntries = ctx.sessionManager?.getBranch?.() ?? entries;
+  return {
+    entries: updatedEntries,
+    resolution: resolveCompactionCut(updatedEntries, firstKeptEntryId, { maxRetainedTokens, reason })
+  };
+}
+function checkRetainedPlusSummaryBudget(resolution, summary, maxRetainedTokens) {
+  if (!resolution.gap || resolution.retainedTokens === void 0) return resolution;
+  const summaryTokens = estimateStringTokens(summary);
+  if (resolution.retainedTokens + summaryTokens <= maxRetainedTokens) return resolution;
+  return {
+    kind: "delegate",
+    gap: resolution.gap,
+    reason: `retaining ~${resolution.retainedTokens.toLocaleString()} tokens plus a ~${summaryTokens.toLocaleString()}-token memory summary exceeds the ~${maxRetainedTokens.toLocaleString()}-token budget`
+  };
+}
+function renderCutMemory(options) {
+  const { entries, resolution, runtime, ctx, summaryMaxTokens, maxRetainedTokens, files } = options;
+  const projection = buildCompactionProjection(entries, resolution.cut.foldThroughEntryId, {
+    observationsPoolMaxTokens: observationsPoolMaxTokens(runtime)
+  });
+  const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, {
+    maxTokens: summaryMaxTokens,
+    files
+  });
+  let summary = rendered.text;
+  const hadRecords = projection.reflections.length + projection.observations.length > 0;
+  if (hadRecords && rendered.reflections.length + rendered.observations.length === 0) {
+    debugLog("compaction.summary_budget_empty", {
+      summaryMaxTokens,
+      reflections: projection.reflections.length,
+      observations: projection.observations.length
+    });
+    notifyCompaction(
+      ctx,
+      `Observational memory: no memory record fits the ~${summaryMaxTokens.toLocaleString()}-token summary budget; delegating to Pi's native summarizer`,
+      "warning"
+    );
+    summary = "";
+  }
+  return {
+    projection,
+    summary,
+    resolution: checkRetainedPlusSummaryBudget(resolution, summary, maxRetainedTokens)
+  };
+}
+function logObserverBehind(firstKeptEntryId, resolution, summary, maxRetainedTokens) {
+  if (!resolution.gap) return;
+  debugLog("compaction.observer_behind", {
+    proposedFirstKeptEntryId: firstKeptEntryId,
+    unobservedEntries: resolution.gap.entryCount,
+    unobservedTokens: resolution.gap.tokens,
+    outcome: resolution.kind,
+    ...resolution.kind === "cut" ? {
+      firstKeptEntryId: resolution.cut.firstKeptEntryId,
+      foldThroughEntryId: resolution.cut.foldThroughEntryId,
+      retainedTokens: resolution.retainedTokens,
+      summaryTokens: estimateStringTokens(summary),
+      maxRetainedTokens
+    } : { reason: resolution.reason }
+  });
+}
 async function handleCompaction(pi, event, ctx, runtime) {
-  const { preparation, branchEntries } = event;
+  const { preparation, branchEntries: branchEntries2 } = event;
   const { firstKeptEntryId, tokensBefore } = preparation;
-  let entries = branchEntries;
   const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : void 0;
   const maxRetainedTokens = resolveCompactionMaxRetainedTokens(runtime.config, contextWindow);
   const summaryMaxTokens = resolveCompactionSummaryMaxTokens(runtime.config, contextWindow);
   const reason = event.reason;
-  let resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
-  if (resolution.gap && runtime.config.compactionCatchUpMaxChunks > 0 && !runtime.consolidationInFlight && latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED) !== void 0) {
-    const catchUp = await catchUpObserver({
-      pi,
-      runtime,
-      ctx,
-      entries,
-      gap: resolution.gap,
-      maxChunks: runtime.config.compactionCatchUpMaxChunks,
-      signal: event.signal
-    });
-    debugLog("compaction.catch_up", {
-      ...catchUp,
-      gapEntries: resolution.gap.entryCount,
-      gapTokens: resolution.gap.tokens
-    });
-    if (catchUp.chunksRecorded > 0) {
-      entries = ctx.sessionManager?.getBranch?.() ?? entries;
-      resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
-    }
-  }
+  const initialEntries = branchEntries2;
+  const initialResolution = resolveCompactionCut(initialEntries, firstKeptEntryId, { maxRetainedTokens, reason });
+  const caughtUp = await maybeCatchUpBeforeCompaction({
+    pi,
+    event,
+    ctx,
+    runtime,
+    entries: initialEntries,
+    resolution: initialResolution,
+    firstKeptEntryId,
+    maxRetainedTokens,
+    reason
+  });
+  const entries = caughtUp.entries;
+  let resolution = caughtUp.resolution;
+  const files = mergeFileLists(preparation.fileOps, previousFileLists(entries));
   let projection;
   let summary = "";
-  const files = mergeFileLists(preparation.fileOps, previousFileLists(entries));
   if (resolution.kind === "cut") {
-    projection = buildCompactionProjection(entries, resolution.cut.foldThroughEntryId, {
-      observationsPoolMaxTokens: observationsPoolMaxTokens(runtime)
-    });
-    const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, {
-      maxTokens: summaryMaxTokens,
+    const rendered = renderCutMemory({
+      entries,
+      resolution,
+      runtime,
+      ctx,
+      summaryMaxTokens,
+      maxRetainedTokens,
       files
     });
-    summary = rendered.text;
-    const hadRecords = projection.reflections.length + projection.observations.length > 0;
-    if (hadRecords && rendered.reflections.length + rendered.observations.length === 0) {
-      debugLog("compaction.summary_budget_empty", {
-        summaryMaxTokens,
-        reflections: projection.reflections.length,
-        observations: projection.observations.length
-      });
-      if (ctx.hasUI) {
-        ctx.ui.notify(
-          `Observational memory: no memory record fits the ~${summaryMaxTokens.toLocaleString()}-token summary budget; delegating to Pi's native summarizer`,
-          "warning"
-        );
-      }
-      summary = "";
-    }
-    if (resolution.gap && resolution.retainedTokens !== void 0) {
-      const summaryTokens = estimateStringTokens(summary);
-      const afterTokens = resolution.retainedTokens + summaryTokens;
-      if (afterTokens > maxRetainedTokens) {
-        resolution = {
-          kind: "delegate",
-          gap: resolution.gap,
-          reason: `retaining ~${resolution.retainedTokens.toLocaleString()} tokens plus a ~${summaryTokens.toLocaleString()}-token memory summary exceeds the ~${maxRetainedTokens.toLocaleString()}-token budget`
-        };
-      }
-    }
+    projection = rendered.projection;
+    summary = rendered.summary;
+    resolution = rendered.resolution;
   }
-  if (resolution.gap) {
-    debugLog("compaction.observer_behind", {
-      proposedFirstKeptEntryId: firstKeptEntryId,
-      unobservedEntries: resolution.gap.entryCount,
-      unobservedTokens: resolution.gap.tokens,
-      outcome: resolution.kind,
-      ...resolution.kind === "cut" ? {
-        firstKeptEntryId: resolution.cut.firstKeptEntryId,
-        foldThroughEntryId: resolution.cut.foldThroughEntryId,
-        retainedTokens: resolution.retainedTokens,
-        summaryTokens: estimateStringTokens(summary),
-        maxRetainedTokens
-      } : { reason: resolution.reason }
-    });
-  }
+  logObserverBehind(firstKeptEntryId, resolution, summary, maxRetainedTokens);
   if (resolution.kind === "delegate") {
-    if (ctx.hasUI) {
-      ctx.ui.notify(
-        `Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut and they cannot be retained (${resolution.reason}); delegating to Pi's native summarizer`,
-        "warning"
-      );
-    }
+    notifyCompaction(
+      ctx,
+      `Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut and they cannot be retained (${resolution.reason}); delegating to Pi's native summarizer`,
+      "warning"
+    );
     return void 0;
   }
   if (!projection || summary.length === 0) {
     return void 0;
   }
-  if (resolution.gap && ctx.hasUI) {
-    ctx.ui.notify(
+  if (resolution.gap) {
+    notifyCompaction(
+      ctx,
       `Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut; keeping them in context until they are observed`,
       "info"
     );
@@ -3809,40 +4025,62 @@ function textOf(content) {
   if (!Array.isArray(content)) return typeof content === "string" ? content : "";
   return content.map((block) => typeof block?.text === "string" ? block.text : "").join("\n");
 }
-function planEvictions(entries, options) {
-  const start = compactionRangeStartIndex(entries);
-  const edits = latestEdits(entries);
+function sumInContextSourceTokens(entries, start, edits) {
   let total = 0;
   for (let i = start; i < entries.length; i++) {
     if (isSourceEntry(entries[i])) total += editedEntryTokens(entries[i], edits);
   }
-  const beforeTokens = total;
-  if (total <= options.aboveTokens) return { drafts: [], beforeTokens, afterTokens: total, reason: "under-watermark" };
-  const limit = Math.min(latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) + 1, protectedFrom(entries, options.protectTurns));
-  const bySource = observationsBySource(entries);
+  return total;
+}
+function collectQuotedObservationIds(edits) {
   const quoted = /* @__PURE__ */ new Set();
   for (const replacement of edits.values()) {
-    if (replacement) for (const id of quotedObservationIds(textOf(replacement.content))) quoted.add(id);
+    if (!replacement) continue;
+    for (const id of quotedObservationIds(textOf(replacement.content))) quoted.add(id);
   }
+  return quoted;
+}
+function buildEvictionDraft(entry, bySource, quoted, minTokens) {
+  if (entry.message?.role !== "toolResult") return void 0;
+  const output = toolOutputOf(entry);
+  if (!output) return void 0;
+  const tokens = estimateEntryTokens(entry);
+  if (tokens < minTokens) return void 0;
+  const marker2 = buildMarker(
+    { entryId: entry.id, toolName: output.toolName, lines: output.text.split("\n").length, chars: output.text.length },
+    bySource.get(entry.id) ?? [],
+    quoted
+  );
+  const saved = tokens - estimateStringTokens(marker2);
+  if (saved <= 0) return void 0;
+  for (const id of quotedObservationIds(marker2)) quoted.add(id);
+  return {
+    draft: { type: "context_edit", targetId: entry.id, replacement: { content: [{ type: "text", text: marker2 }] } },
+    saved
+  };
+}
+function planEvictions(entries, options) {
+  const start = compactionRangeStartIndex(entries);
+  const edits = latestEdits(entries);
+  const beforeTokens = sumInContextSourceTokens(entries, start, edits);
+  if (beforeTokens <= options.aboveTokens) {
+    return { drafts: [], beforeTokens, afterTokens: beforeTokens, reason: "under-watermark" };
+  }
+  const limit = Math.min(
+    latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) + 1,
+    protectedFrom(entries, options.protectTurns)
+  );
+  const bySource = observationsBySource(entries);
+  const quoted = collectQuotedObservationIds(edits);
   const drafts = [];
+  let total = beforeTokens;
   for (let i = start; i < limit && total > options.targetTokens; i++) {
     const entry = entries[i];
     if (edits.has(entry.id)) continue;
-    if (entry.message?.role !== "toolResult") continue;
-    const output = toolOutputOf(entry);
-    if (!output) continue;
-    const tokens = estimateEntryTokens(entry);
-    if (tokens < options.minTokens) continue;
-    const marker2 = buildMarker(
-      { entryId: entry.id, toolName: output.toolName, lines: output.text.split("\n").length, chars: output.text.length },
-      bySource.get(entry.id) ?? [],
-      quoted
-    );
-    const saved = tokens - estimateStringTokens(marker2);
-    if (saved <= 0) continue;
-    for (const id of quotedObservationIds(marker2)) quoted.add(id);
-    drafts.push({ type: "context_edit", targetId: entry.id, replacement: { content: [{ type: "text", text: marker2 }] } });
-    total -= saved;
+    const planned = buildEvictionDraft(entry, bySource, quoted, options.minTokens);
+    if (!planned) continue;
+    drafts.push(planned.draft);
+    total -= planned.saved;
   }
   return drafts.length > 0 ? { drafts, beforeTokens, afterTokens: total } : { drafts, beforeTokens, afterTokens: total, reason: "nothing-evictable" };
 }
@@ -5021,6 +5259,20 @@ function hasConfiguredProviderCredential(registry, model) {
     return false;
   }
 }
+function fallbackField(primary, fallback) {
+  return typeof primary === "string" && primary.length > 0 ? primary : fallback ?? "unknown";
+}
+function classifyCandidateAuth(auth, isOAuth) {
+  const usable = hasUsableAuth(auth);
+  const resolvedEmptyApiKey = typeof auth.apiKey === "string" && auth.apiKey.length === 0;
+  const ambientEligible = auth.ok === true && !isOAuth && !resolvedEmptyApiKey;
+  return { usable, resolvedEmptyApiKey, ambientEligible };
+}
+function inspectCandidateModel(ctx, model) {
+  const provider = model.provider ?? "unknown";
+  const isOAuth = ctx.modelRegistry.isUsingOAuth?.(model) === true;
+  return { provider, isOAuth };
+}
 var Runtime = class {
   config = { ...DEFAULTS };
   configLoaded = false;
@@ -5044,6 +5296,19 @@ var Runtime = class {
     this.config = loadConfig(cwd);
     this.configLoaded = true;
   }
+  notifyFallbackUsed(ctx, fallbackModel, primaryFailure) {
+    const target = this.config.fallbackModel;
+    const candidate = fallbackModel;
+    const provider = fallbackField(candidate.provider, target?.provider);
+    const id = fallbackField(candidate.id, target?.id);
+    if (ctx.hasUI && ctx.ui) {
+      ctx.ui.notify(
+        `Observational memory: primary model unavailable (${primaryFailure}); using fallback ${provider}/${id}`,
+        "warning"
+      );
+    }
+    debugLog("resolve.fallback_used", { provider, id, primaryFailure });
+  }
   /**
    * Resolve the model memory workers should use.
    *
@@ -5059,16 +5324,7 @@ var Runtime = class {
     if (!fallback.ok) {
       return this.config.fallbackModel ? { ok: false, reason: `${primary.reason}; ${fallback.reason}` } : primary;
     }
-    const target = this.config.fallbackModel;
-    const provider = fallback.model.provider ?? target?.provider ?? "unknown";
-    const id = fallback.model.id ?? target?.id ?? "unknown";
-    if (ctx.hasUI && ctx.ui) {
-      ctx.ui.notify(
-        `Observational memory: primary model unavailable (${primary.reason}); using fallback ${provider}/${id}`,
-        "warning"
-      );
-    }
-    debugLog("resolve.fallback_used", { provider, id, primaryFailure: primary.reason });
+    this.notifyFallbackUsed(ctx, fallback.model, primary.reason);
     return { ...fallback, fallbackUsed: true, primaryFailure: primary.reason };
   }
   /** `config.model` when it resolves in Pi's registry, otherwise the session model. */
@@ -5085,7 +5341,8 @@ var Runtime = class {
         );
       }
     }
-    if (!model) return { ok: false, reason: "no model available (session has no model and no pi-amnesia model configured)" };
+    if (!model)
+      return { ok: false, reason: "no model available (session has no model and no pi-amnesia model configured)" };
     return this.resolveCandidate(ctx, model);
   }
   /**
@@ -5101,43 +5358,33 @@ var Runtime = class {
     const configuredResolved = configured ? ctx.modelRegistry.find(configured.provider, configured.id) : void 0;
     const effectivePrimary = configuredResolved ?? ctx.model;
     if (effectivePrimary && effectivePrimary.provider === target.provider && effectivePrimary.id === target.id) {
-      return { ok: false, reason: `fallback model ${target.provider}/${target.id} is identical to the effective primary model` };
+      return {
+        ok: false,
+        reason: `fallback model ${target.provider}/${target.id} is identical to the effective primary model`
+      };
     }
     const model = ctx.modelRegistry.find(target.provider, target.id);
     if (!model) return { ok: false, reason: `fallback model ${target.provider}/${target.id} not found` };
     return this.resolveCandidate(ctx, model);
   }
-  /** Apply Pi's request-auth acceptance rule to one already-selected model. */
-  async resolveCandidate(ctx, model) {
-    const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-    const provider = model.provider ?? "unknown";
-    const isOAuth = ctx.modelRegistry.isUsingOAuth?.(model) === true;
-    const usable = hasUsableAuth(auth);
-    const resolvedEmptyApiKey = typeof auth.apiKey === "string" && auth.apiKey.length === 0;
-    let providerCredentialConfigured = hasConfiguredProviderCredential(ctx.modelRegistry, model);
-    if (auth.ok === true && !usable && !isOAuth && !resolvedEmptyApiKey && !providerCredentialConfigured) {
-      providerCredentialConfigured = await this.recheckProviderCredential(ctx.modelRegistry, model, provider);
-    }
-    const signsAtRequestTime = auth.ok === true && !isOAuth && !resolvedEmptyApiKey && providerCredentialConfigured;
-    if (!auth.ok || !usable && !signsAtRequestTime) {
-      const reason = isOAuth ? `authentication failed for provider "${provider}" \u2014 OAuth credentials may have expired; run '/login ${provider}' to re-authenticate` : `no API key or auth headers for provider "${provider}"`;
-      debugLog("resolve.rejected", {
-        provider,
-        reason,
-        authOk: auth.ok === true,
-        hasApiKey: typeof auth.apiKey === "string" && auth.apiKey.length > 0,
-        resolvedEmptyApiKey,
-        headerCount: countHeaders(auth.headers),
-        usableHeaderCount: countUsableHeaders(auth.headers),
-        isOAuth,
-        providerCredentialConfigured,
-        signsAtRequestTime
-      });
-      return { ok: false, reason };
-    }
-    if (!usable) {
-      debugLog("resolve.request_time_signing", { provider, providerCredentialConfigured });
-    }
+  rejectCandidate(options) {
+    const { provider, isOAuth, auth, resolvedEmptyApiKey, providerCredentialConfigured, signsAtRequestTime } = options;
+    const reason = isOAuth ? `authentication failed for provider "${provider}" \u2014 OAuth credentials may have expired; run '/login ${provider}' to re-authenticate` : `no API key or auth headers for provider "${provider}"`;
+    debugLog("resolve.rejected", {
+      provider,
+      reason,
+      authOk: auth.ok === true,
+      hasApiKey: typeof auth.apiKey === "string" && auth.apiKey.length > 0,
+      resolvedEmptyApiKey,
+      headerCount: countHeaders(auth.headers),
+      usableHeaderCount: countUsableHeaders(auth.headers),
+      isOAuth,
+      providerCredentialConfigured,
+      signsAtRequestTime
+    });
+    return { ok: false, reason };
+  }
+  buildAcceptedCandidate(model, auth) {
     const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
     return {
       ok: true,
@@ -5147,6 +5394,38 @@ var Runtime = class {
       env: auth.env,
       baseUrl: auth.baseUrl
     };
+  }
+  async resolveProviderCredentialConfigured(options) {
+    const configured = hasConfiguredProviderCredential(options.registry, options.model);
+    if (configured || !options.canRecheck) return configured;
+    return this.recheckProviderCredential(options.registry, options.model, options.provider);
+  }
+  /** Apply Pi's request-auth acceptance rule to one already-selected model. */
+  async resolveCandidate(ctx, model) {
+    const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+    const { provider, isOAuth } = inspectCandidateModel(ctx, model);
+    const { usable, resolvedEmptyApiKey, ambientEligible } = classifyCandidateAuth(auth, isOAuth);
+    const providerCredentialConfigured = await this.resolveProviderCredentialConfigured({
+      registry: ctx.modelRegistry,
+      model,
+      provider,
+      canRecheck: ambientEligible && !usable
+    });
+    const signsAtRequestTime = ambientEligible && providerCredentialConfigured;
+    if (!auth.ok || !usable && !signsAtRequestTime) {
+      return this.rejectCandidate({
+        provider,
+        isOAuth,
+        auth,
+        resolvedEmptyApiKey,
+        providerCredentialConfigured,
+        signsAtRequestTime
+      });
+    }
+    if (!usable) {
+      debugLog("resolve.request_time_signing", { provider, providerCredentialConfigured });
+    }
+    return this.buildAcceptedCandidate(model, auth);
   }
   /**
    * Re-check one provider's credential live, then re-read pi's snapshot.
@@ -5855,15 +6134,15 @@ function createRecallTool(store) {
     },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const memoryId = normalizeId(params.id);
-      const branchEntries = ctx.sessionManager.getBranch();
+      const branchEntries2 = ctx.sessionManager.getBranch();
       if (!MEMORY_ID_PATTERN2.test(memoryId)) {
-        const text = recallText({ ...params, id: memoryId }, branchEntries, store);
+        const text = recallText({ ...params, id: memoryId }, branchEntries2, store);
         return {
           content: [{ type: "text", text }],
           details: void 0
         };
       }
-      const result = recallMemorySources(branchEntries, memoryId);
+      const result = recallMemorySources(branchEntries2, memoryId);
       if (result.status === "not_found") {
         const message = `No observation or reflection with id ${memoryId} was found on the current branch.`;
         return textResult(message, emptyDetails("not_found", memoryId, message));

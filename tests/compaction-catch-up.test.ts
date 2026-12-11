@@ -7,8 +7,12 @@ vi.mock("../src/agents/observer/agent.js", async (importOriginal) => ({
 	runObserver: mockAgents.runObserver,
 }));
 
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { ObserverStreamError } from "../src/agents/observer/agent.js";
+import { type CatchUpArgs, catchUpObserver } from "../src/hooks/compaction-catch-up.js";
 import { registerCompactionHook } from "../src/hooks/compaction-hook.js";
-import { OM_OBSERVATIONS_RECORDED } from "../src/session-ledger/index.js";
+import type { Runtime } from "../src/runtime.js";
+import { type Entry, OM_OBSERVATIONS_RECORDED } from "../src/session-ledger/index.js";
 import {
 	compactionEntry,
 	observation,
@@ -111,14 +115,14 @@ function setup(args: {
 		modelRegistry: {},
 		sessionManager: { getBranch: vi.fn(() => entries) },
 	};
-	const run = (firstKeptEntryId: string) =>
+	const run = (firstKeptEntryId: string, signal?: AbortSignal) =>
 		handler!(
 			{
 				preparation: { firstKeptEntryId, tokensBefore: 123 },
 				branchEntries: args.entries,
 				reason: "threshold",
 				willRetry: false,
-				signal: new AbortController().signal,
+				signal: signal ?? new AbortController().signal,
 			},
 			ctx,
 		);
@@ -327,5 +331,145 @@ describe("catch-up coverage truthfulness (PR #81 review, issue 2)", () => {
 		const allowed = mockAgents.runObserver.mock.calls[0][0].allowedSourceEntryIds;
 		expect(allowed[0]).toBe("u1");
 		expect(allowed).toEqual(["u1", "a1", "u2", "a2", "u3", "a3"]);
+	});
+});
+
+type CompactionHookOutcome = { compaction: { firstKeptEntryId: string } };
+
+describe("catch-up abort, partial recovery, and empty-gap branches", () => {
+	it("stops without calling the observer when the signal is already aborted", async () => {
+		const controller = new AbortController();
+		controller.abort();
+		const { run, pi, ctx } = setup({ entries: laggingBranch() });
+
+		const result = (await run("u2", controller.signal)) as CompactionHookOutcome;
+
+		expect(mockAgents.runObserver).not.toHaveBeenCalled();
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("catch-up observer failed"), "warning");
+		expect(result.compaction.firstKeptEntryId).toBe("a1");
+	});
+
+	it("silently stops when the observer fails after the signal is aborted", async () => {
+		const controller = new AbortController();
+		mockAgents.runObserver.mockImplementationOnce(async () => {
+			controller.abort();
+			throw new Error("aborted");
+		});
+		const { run, pi, ctx } = setup({ entries: laggingBranch() });
+
+		const result = (await run("u2", controller.signal)) as CompactionHookOutcome;
+
+		expect(mockAgents.runObserver).toHaveBeenCalledTimes(1);
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("catch-up observer failed"), "warning");
+		expect(result.compaction.firstKeptEntryId).toBe("a1");
+	});
+
+	it("persists partial observations from an ObserverStreamError and advances coverage up to them", async () => {
+		const partialObs = observation("cccccccccccc", { sourceEntryIds: ["t1"], tokenCount: 12 });
+		mockAgents.runObserver.mockRejectedValueOnce(
+			new ObserverStreamError("error", "stream reset", { observations: [partialObs], coversUpToId: "t1" }),
+		);
+		const { run, pi, ctx } = setup({ entries: laggingBranch() });
+
+		const result = (await run("u2")) as CompactionHookOutcome;
+
+		expect(pi.appendEntry).toHaveBeenCalledWith(OM_OBSERVATIONS_RECORDED, {
+			observations: [partialObs],
+			coversUpToId: "t1",
+		});
+		expect(ctx.ui.notify).toHaveBeenCalledWith(
+			expect.stringContaining('catch-up observer failed: observer stream ended with stopReason "error": stream reset'),
+			"warning",
+		);
+		// Partial coverage reached t1, leaving only a2 unobserved before u2.
+		expect(result.compaction.firstKeptEntryId).toBe("a2");
+	});
+
+	it("breaks cleanly when the unobserved gap contains only non-renderable entries", async () => {
+		const entries = [
+			userMessage("u0"),
+			assistantMessage("a0"),
+			coverage("om-a0", "a0", "aaaaaaaaaaaa"),
+			rawMessage("empty-a1", "", { message: { role: "assistant", content: [], stopReason: "aborted" } }),
+			userMessage("u2"),
+		];
+		const { run, pi } = setup({ entries });
+
+		const result = (await run("u2")) as CompactionHookOutcome;
+
+		expect(mockAgents.runObserver).not.toHaveBeenCalled();
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(result.compaction.firstKeptEntryId).toBe("empty-a1");
+	});
+});
+
+describe("catchUpObserver direct CatchUpResult contract", () => {
+	function directArgs(
+		overrides: {
+			entries?: TestEntry[];
+			maxChunks?: number;
+			resolveOk?: boolean;
+			observerChunkMaxTokens?: number;
+			signal?: AbortSignal;
+		} = {},
+	): CatchUpArgs {
+		const entries = overrides.entries ?? laggingBranch();
+		const { pi, runtime, ctx } = setup({
+			entries,
+			maxChunks: overrides.maxChunks ?? 2,
+			resolveOk: overrides.resolveOk,
+			observerChunkMaxTokens: overrides.observerChunkMaxTokens,
+		});
+		return {
+			pi: pi as unknown as ExtensionAPI,
+			runtime: runtime as unknown as Runtime,
+			ctx: ctx as unknown as ExtensionContext,
+			entries: entries as Entry[],
+			gap: { firstIndex: 4, lastIndex: 5, entryCount: 2, tokens: 37 },
+			maxChunks: overrides.maxChunks ?? 2,
+			signal: overrides.signal,
+		};
+	}
+
+	it("returns exact chunksRecorded and stoppedBecause across early-exit, full-cover, cap, and error paths", async () => {
+		// maxChunks <= 0
+		await expect(catchUpObserver(directArgs({ maxChunks: 0 }))).resolves.toEqual({ chunksRecorded: 0 });
+		// model_unavailable
+		await expect(catchUpObserver(directArgs({ resolveOk: false }))).resolves.toEqual({
+			chunksRecorded: 0,
+			stoppedBecause: "model_unavailable",
+		});
+		// fully covered gap -> stoppedBecause omitted
+		const gapObs = observation("cccccccccccc", { sourceEntryIds: ["t1", "a2"], tokenCount: 12 });
+		mockAgents.runObserver.mockResolvedValueOnce([gapObs]);
+		await expect(catchUpObserver(directArgs())).resolves.toEqual({ chunksRecorded: 1 });
+		// chunk cap reached with remaining entries -> stoppedBecause: "max_chunks"
+		const firstObs = observation("dddddddddddd", { sourceEntryIds: ["t1"], tokenCount: 12 });
+		mockAgents.runObserver.mockResolvedValueOnce([firstObs]);
+		await expect(
+			catchUpObserver(
+				directArgs({ entries: laggingBranch("x".repeat(4000)), maxChunks: 1, observerChunkMaxTokens: 256 }),
+			),
+		).resolves.toEqual({ chunksRecorded: 1, stoppedBecause: "max_chunks" });
+		// plain error -> chunksRecorded stays 0
+		mockAgents.runObserver.mockRejectedValueOnce(new Error("boom"));
+		await expect(catchUpObserver(directArgs())).resolves.toEqual({ chunksRecorded: 0, stoppedBecause: "error" });
+		// partial stream error -> chunksRecorded increments to 1
+		mockAgents.runObserver.mockRejectedValueOnce(
+			new ObserverStreamError("error", "reset", { observations: [firstObs], coversUpToId: "t1" }),
+		);
+		await expect(catchUpObserver(directArgs())).resolves.toEqual({ chunksRecorded: 1, stoppedBecause: "error" });
+		// empty observer result -> stoppedBecause: "empty"
+		mockAgents.runObserver.mockResolvedValueOnce([]);
+		await expect(catchUpObserver(directArgs())).resolves.toEqual({ chunksRecorded: 0, stoppedBecause: "empty" });
+		// pre-aborted signal -> stoppedBecause: "aborted"
+		const aborted = new AbortController();
+		aborted.abort();
+		await expect(catchUpObserver(directArgs({ signal: aborted.signal }))).resolves.toEqual({
+			chunksRecorded: 0,
+			stoppedBecause: "aborted",
+		});
 	});
 });

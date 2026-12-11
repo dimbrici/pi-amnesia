@@ -1,12 +1,13 @@
+import { entryIndexById } from "./progress.js";
 import {
-	OM_FOLDED,
+	type Entry,
 	isMemoryDetails,
 	isObservationsDroppedEntry,
 	isObservationsRecordedEntry,
 	isReflectionsRecordedEntry,
-	type Entry,
 	type MemoryDetails,
 	type Observation,
+	OM_FOLDED,
 	type Reflection,
 } from "./types.js";
 
@@ -30,22 +31,13 @@ export type CompactionProjection = Projection & {
 	details: MemoryDetails;
 };
 
-type ProjectionBoundary =
-	| { kind: "entry"; entryId: string }
-	| { kind: "tip" }
-	| { kind: "none" };
+type ProjectionBoundary = { kind: "entry"; entryId: string } | { kind: "tip" } | { kind: "none" };
 
 type ProjectionFoldOptions = {
 	observationsBoundary: ProjectionBoundary;
 	reflectionsBoundary: ProjectionBoundary;
 	dropsBoundary: ProjectionBoundary;
 };
-
-function entryIndexById(entries: Entry[]): Map<string, number> {
-	const indexes = new Map<string, number>();
-	for (let i = 0; i < entries.length; i++) indexes.set(entries[i].id, i);
-	return indexes;
-}
 
 function entryBoundary(entryId: string): ProjectionBoundary {
 	return { kind: "entry", entryId };
@@ -81,44 +73,69 @@ function isCoveredAtOrBefore(
 	return isAtOrBefore(coverageIndex(entry, indexes), boundaryIndex);
 }
 
+function appendUniqueById<T extends { id: string }>(target: T[], seen: Set<string>, items: T[]): void {
+	for (const item of items) {
+		if (seen.has(item.id)) continue;
+		seen.add(item.id);
+		target.push(item);
+	}
+}
+
+type ProjectionFoldState = {
+	observations: Observation[];
+	reflections: Reflection[];
+	observationsById: Set<string>;
+	reflectionsById: Set<string>;
+	droppedObservationIds: Set<string>;
+};
+
+type ResolvedBoundaries = {
+	observations: number;
+	reflections: number;
+	drops: number;
+};
+
+function applyProjectionEntry(
+	entry: Entry,
+	state: ProjectionFoldState,
+	boundaries: ResolvedBoundaries,
+	indexes: Map<string, number>,
+): void {
+	if (isObservationsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.observations)) {
+		appendUniqueById(state.observations, state.observationsById, entry.data.observations);
+		return;
+	}
+	if (isReflectionsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.reflections)) {
+		appendUniqueById(state.reflections, state.reflectionsById, entry.data.reflections);
+		return;
+	}
+	if (isObservationsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.drops)) {
+		for (const observationId of entry.data.observationIds) state.droppedObservationIds.add(observationId);
+	}
+}
+
 function foldProjection(entries: Entry[], options: ProjectionFoldOptions): Projection {
 	const indexes = entryIndexById(entries);
-	const observationsBoundary = boundaryIndex(entries, indexes, options.observationsBoundary);
-	const reflectionsBoundary = boundaryIndex(entries, indexes, options.reflectionsBoundary);
-	const dropsBoundary = boundaryIndex(entries, indexes, options.dropsBoundary);
-	const observations: Observation[] = [];
-	const reflections: Reflection[] = [];
-	const observationsById = new Set<string>();
-	const reflectionsById = new Set<string>();
-	const droppedObservationIds = new Set<string>();
+	const boundaries: ResolvedBoundaries = {
+		observations: boundaryIndex(entries, indexes, options.observationsBoundary),
+		reflections: boundaryIndex(entries, indexes, options.reflectionsBoundary),
+		drops: boundaryIndex(entries, indexes, options.dropsBoundary),
+	};
+	const state: ProjectionFoldState = {
+		observations: [],
+		reflections: [],
+		observationsById: new Set<string>(),
+		reflectionsById: new Set<string>(),
+		droppedObservationIds: new Set<string>(),
+	};
 
 	for (const entry of entries) {
-		if (isObservationsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, observationsBoundary)) {
-			for (const observation of entry.data.observations) {
-				if (observationsById.has(observation.id)) continue;
-				observationsById.add(observation.id);
-				observations.push(observation);
-			}
-			continue;
-		}
-
-		if (isReflectionsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, reflectionsBoundary)) {
-			for (const reflection of entry.data.reflections) {
-				if (reflectionsById.has(reflection.id)) continue;
-				reflectionsById.add(reflection.id);
-				reflections.push(reflection);
-			}
-			continue;
-		}
-
-		if (isObservationsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, dropsBoundary)) {
-			for (const observationId of entry.data.observationIds) droppedObservationIds.add(observationId);
-		}
+		applyProjectionEntry(entry, state, boundaries, indexes);
 	}
 
 	return {
-		observations: observations.filter((observation) => !droppedObservationIds.has(observation.id)),
-		reflections,
+		observations: state.observations.filter((observation) => !state.droppedObservationIds.has(observation.id)),
+		reflections: state.reflections,
 	};
 }
 
@@ -192,9 +209,7 @@ export function buildCompactionProjection(
 		0,
 	);
 	const fullFold = observationTokens >= config.observationsPoolMaxTokens;
-	const projection = fullFold
-		? fullProjection(entries, firstKeptEntryId)
-		: normalProjection;
+	const projection = fullFold ? fullProjection(entries, firstKeptEntryId) : normalProjection;
 
 	const details: MemoryDetails = {
 		type: OM_FOLDED,

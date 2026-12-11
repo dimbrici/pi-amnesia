@@ -17,11 +17,29 @@ export type WorkerStreamSimple = (
  */
 export type StreamableModelRegistry = {
 	streamSimple?: WorkerStreamSimple;
-	getRegisteredProviderConfig?: (providerId: string) => {
-		api?: string;
-		streamSimple?: WorkerStreamSimple;
-	} | undefined;
+	getRegisteredProviderConfig?: (providerId: string) =>
+		| {
+				api?: string;
+				streamSimple?: WorkerStreamSimple;
+		  }
+		| undefined;
 };
+
+function resolveRegisteredProviderStream(
+	model: Model<any>,
+	modelRegistry?: StreamableModelRegistry | null,
+): WorkerStreamSimple | undefined {
+	if (!modelRegistry?.getRegisteredProviderConfig) return undefined;
+	try {
+		const config = modelRegistry.getRegisteredProviderConfig(model.provider);
+		if (config && config.api === model.api && typeof config.streamSimple === "function") {
+			return config.streamSimple;
+		}
+	} catch {
+		// Incomplete host/test doubles still use the built-in compat dispatcher.
+	}
+	return undefined;
+}
 
 /**
  * Resolve the stream function background workers must pass to `agentLoop`.
@@ -43,15 +61,5 @@ export function resolveWorkerStreamSimple(
 		return (nextModel, context, options) => registryStream.call(modelRegistry, nextModel, context, options);
 	}
 
-	try {
-		const config = modelRegistry?.getRegisteredProviderConfig?.(model.provider);
-		const composed = config?.streamSimple;
-		if (config?.api === model.api && typeof composed === "function") {
-			return composed;
-		}
-	} catch {
-		// Incomplete host/test doubles still use the built-in compat dispatcher.
-	}
-
-	return compatStreamSimple;
+	return resolveRegisteredProviderStream(model, modelRegistry) ?? compatStreamSimple;
 }
