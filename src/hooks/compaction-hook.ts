@@ -26,6 +26,7 @@ import {
 } from "../session-ledger/index.js";
 import { estimateStringTokens } from "../tokens.js";
 import { catchUpObserver } from "./compaction-catch-up.js";
+import { runCompactionCorrectionGate } from "./compaction-correction-gate.js";
 
 const DEFAULT_OBSERVATIONS_POOL_MAX_TOKENS = 20_000;
 
@@ -352,8 +353,12 @@ async function handleCompaction(
 		maxRetainedTokens,
 		reason,
 	});
-	const entries = caughtUp.entries;
+	let entries = caughtUp.entries;
 	let resolution = caughtUp.resolution;
+	if (resolution.kind === "cut") {
+		const gate = await runCompactionCorrectionGate({ pi, runtime, ctx, entries, signal: event.signal });
+		entries = gate.entries;
+	}
 
 	// Files read/modified: Pi's own lists for the range being compacted plus the
 	// previous compaction's (Pi ignores details written by a hook).

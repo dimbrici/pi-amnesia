@@ -16,6 +16,7 @@ import {
 	rawMessage,
 	reflection,
 	reflectionsRecordedEntry,
+	reflectionsSupersededEntry,
 	type TestEntry,
 	textCustomMessage,
 } from "./fixtures/session.js";
@@ -313,5 +314,56 @@ describe("V3 recall tool", () => {
 		]);
 		expect(formatRecallRenderedResultForTui(result, false)).toContain("[custom]");
 		expect(formatRecallRenderedResultForTui(result, false)).toContain("[summary]");
+	});
+
+	it("renders superseded reflections with replaced-by id and reason in text and TUI", async () => {
+		const obs = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
+		const refOld = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"], { content: "Database is SQLite." });
+		const entries = [
+			rawMessage("raw-1", "We use SQLite."),
+			observationsRecordedEntry("obs-1", { observations: [obs], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("ref-1", { reflections: [refOld], coversUpToId: "raw-1" }),
+			reflectionsSupersededEntry("sup-1", {
+				supersessions: [
+					{ supersededId: "eeeeeeeeeeee", replacedById: "ffffffffffff", reason: "switched to Postgres 16" },
+				],
+				coversUpToId: "raw-1",
+			}),
+		];
+
+		const { result, text } = await execute("eeeeeeeeeeee", entries);
+
+		expect(text).toContain(
+			"[eeeeeeeeeeee] Database is SQLite. [superseded; replaced by ffffffffffff] (switched to Postgres 16)",
+		);
+		expect(result.details.reflections[0]).toMatchObject({
+			id: "eeeeeeeeeeee",
+			status: "superseded",
+			replacedById: "ffffffffffff",
+			supersessionReason: "switched to Postgres 16",
+		});
+		const tui = formatRecallRenderedResultForTui(result, false);
+		expect(tui).toContain("[superseded]");
+		expect(tui).toContain("replaced by ffffffffffff");
+	});
+
+	it("renders retracted reflections without replacement id in text and TUI", async () => {
+		const obs = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
+		const refOld = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"], { content: "Staging server is down." });
+		const entries = [
+			rawMessage("raw-1", "Staging is down."),
+			observationsRecordedEntry("obs-1", { observations: [obs], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("ref-1", { reflections: [refOld], coversUpToId: "raw-1" }),
+			reflectionsSupersededEntry("sup-1", {
+				supersessions: [{ supersededId: "eeeeeeeeeeee" }],
+				coversUpToId: "raw-1",
+			}),
+		];
+
+		const { result, text } = await execute("eeeeeeeeeeee", entries);
+
+		expect(text).toContain("[eeeeeeeeeeee] Staging server is down. [superseded; retracted]");
+		expect(result.details.reflections[0]).toMatchObject({ id: "eeeeeeeeeeee", status: "superseded" });
+		expect(formatRecallRenderedResultForTui(result, false)).toContain("retracted");
 	});
 });

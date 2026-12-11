@@ -15,6 +15,7 @@ export function observationToSummaryLine(observation: Observation): string {
 }
 
 export function reflectionToSummaryLine(reflection: Reflection): string {
+	if (reflection.timestamp) return `[${reflection.id}] ${reflection.timestamp} ${reflection.content}`;
 	return `[${reflection.id}] ${reflection.content}`;
 }
 

@@ -2,7 +2,13 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { type Static, Type } from "typebox";
 import { hashId } from "../../ids.js";
 import { truncateRecordContent } from "../../serialize.js";
-import { type Observation, type Reflection, reflectionToSummaryLine } from "../../session-ledger/index.js";
+import {
+	deriveReflectionTimestamp,
+	type Observation,
+	type Reflection,
+	type ReflectionSupersession,
+	reflectionToSummaryLine,
+} from "../../session-ledger/index.js";
 import { estimateStringTokens } from "../../tokens.js";
 import {
 	coverageTierForObservation,
@@ -34,13 +40,43 @@ interface RunReflectorArgs extends WorkerRunBaseArgs {
 	observations: Observation[];
 }
 
+export type ReflectorResult = {
+	reflections: Reflection[];
+	supersessions: ReflectionSupersession[];
+};
+
 const RecordReflectionsSchema = Type.Object({
-	reflections: Type.Array(
-		Type.Object({
-			content: Type.String({ minLength: 1 }),
-			supportingObservationIds: Type.Array(Type.String({ minLength: 1 }), { minItems: 1 }),
-		}),
-		{ minItems: 1 },
+	reflections: Type.Optional(
+		Type.Array(
+			Type.Object({
+				content: Type.String({ minLength: 1 }),
+				supportingObservationIds: Type.Array(Type.String({ minLength: 1 }), { minItems: 1 }),
+				supersedes: Type.Optional(
+					Type.Array(Type.String({ minLength: 1 }), {
+						description:
+							"Existing reflection ids replaced or refined by this reflection. Use only ids from CURRENT REFLECTIONS.",
+					}),
+				),
+				supersessionReason: Type.Optional(
+					Type.String({
+						minLength: 1,
+						description: "Brief reason why the listed existing reflections are superseded.",
+					}),
+				),
+			}),
+		),
+	),
+	retractions: Type.Optional(
+		Type.Array(
+			Type.Object({
+				reflectionId: Type.String({ minLength: 1 }),
+				reason: Type.Optional(Type.String({ minLength: 1 })),
+			}),
+			{
+				description:
+					"Existing reflection ids from CURRENT REFLECTIONS that are no longer true or no longer relevant and need no replacement.",
+			},
+		),
 	),
 });
 
@@ -96,18 +132,81 @@ type ReflectorRunStats = {
 	acceptedReflectionCount: number;
 	duplicateReflectionCount: number;
 	rejectedReflectionCount: number;
+	acceptedSupersessionCount: number;
+	rejectedSupersessionCount: number;
 };
+
+function normalizeReason(reason: string | undefined): string | undefined {
+	if (!reason) return undefined;
+	const trimmed = truncateRecordContent(reason.trim());
+	return trimmed && !/\r|\n/.test(trimmed) ? trimmed : undefined;
+}
+
+function recordReplacementSupersessions(options: {
+	supersedeIds: readonly string[] | undefined;
+	replacedById: string;
+	reason: string | undefined;
+	existingReflectionIds: ReadonlySet<string>;
+	supersessionsById: Map<string, ReflectionSupersession>;
+}): { accepted: number; rejected: number } {
+	const { supersedeIds, replacedById, reason, existingReflectionIds, supersessionsById } = options;
+	if (!supersedeIds || supersedeIds.length === 0) return { accepted: 0, rejected: 0 };
+	let accepted = 0;
+	let rejected = 0;
+	for (const rawId of supersedeIds) {
+		const id = rawId.trim();
+		if (!existingReflectionIds.has(id) || id === replacedById) {
+			rejected++;
+			continue;
+		}
+		if (supersessionsById.has(id)) continue;
+		supersessionsById.set(id, { supersededId: id, replacedById, ...(reason ? { reason } : {}) });
+		accepted++;
+	}
+	return { accepted, rejected };
+}
+
+function recordRetractionBatch(options: {
+	retractions: RecordReflectionsArgs["retractions"];
+	existingReflectionIds: ReadonlySet<string>;
+	supersessionsById: Map<string, ReflectionSupersession>;
+}): { accepted: number; rejected: number } {
+	const { retractions, existingReflectionIds, supersessionsById } = options;
+	if (!retractions || retractions.length === 0) return { accepted: 0, rejected: 0 };
+	let accepted = 0;
+	let rejected = 0;
+	for (const item of retractions) {
+		const id = item.reflectionId.trim();
+		if (!existingReflectionIds.has(id)) {
+			rejected++;
+			continue;
+		}
+		if (supersessionsById.has(id)) continue;
+		const reason = normalizeReason(item.reason);
+		supersessionsById.set(id, { supersededId: id, ...(reason ? { reason } : {}) });
+		accepted++;
+	}
+	return { accepted, rejected };
+}
 
 function recordReflectionBatch(options: {
 	proposals: RecordReflectionsArgs["reflections"];
 	allowedObservationIds: readonly string[];
 	existingReflectionIds: ReadonlySet<string>;
 	accumulated: Map<string, Reflection>;
-}): { added: number; duplicates: number; rejected: number } {
-	const { proposals, allowedObservationIds, existingReflectionIds, accumulated } = options;
+	supersessionsById: Map<string, ReflectionSupersession>;
+	observationsById: ReadonlyMap<string, Pick<Observation, "timestamp">>;
+}): { added: number; duplicates: number; rejected: number; superseded: number; rejectedSupersessions: number } {
+	const { proposals, allowedObservationIds, existingReflectionIds, accumulated, supersessionsById, observationsById } =
+		options;
+	if (!proposals || proposals.length === 0) {
+		return { added: 0, duplicates: 0, rejected: 0, superseded: 0, rejectedSupersessions: 0 };
+	}
 	let added = 0;
 	let duplicates = 0;
 	let rejected = 0;
+	let superseded = 0;
+	let rejectedSupersessions = 0;
 	for (const proposal of proposals) {
 		const content = normalizeReflectionContent(proposal.content);
 		const supportingObservationIds = normalizeSupportingObservationIds(
@@ -123,44 +222,81 @@ function recordReflectionBatch(options: {
 			duplicates++;
 			continue;
 		}
-		accumulated.set(id, { id, content, supportingObservationIds, tokenCount: estimateStringTokens(content) });
+		const timestamp = deriveReflectionTimestamp(supportingObservationIds, observationsById);
+		accumulated.set(id, {
+			id,
+			content,
+			supportingObservationIds,
+			tokenCount: estimateStringTokens(content),
+			...(timestamp ? { timestamp } : {}),
+		});
 		added++;
+		const sup = recordReplacementSupersessions({
+			supersedeIds: proposal.supersedes,
+			replacedById: id,
+			reason: normalizeReason(proposal.supersessionReason),
+			existingReflectionIds,
+			supersessionsById,
+		});
+		superseded += sup.accepted;
+		rejectedSupersessions += sup.rejected;
 	}
-	return { added, duplicates, rejected };
+	return { added, duplicates, rejected, superseded, rejectedSupersessions };
 }
 
 function buildRecordReflectionsTool(options: {
 	allowedObservationIds: readonly string[];
 	existingReflectionIds: ReadonlySet<string>;
 	accumulated: Map<string, Reflection>;
+	supersessionsById: Map<string, ReflectionSupersession>;
+	observationsById: ReadonlyMap<string, Pick<Observation, "timestamp">>;
 	stats: ReflectorRunStats;
 }): AgentTool<typeof RecordReflectionsSchema> {
-	const { allowedObservationIds, existingReflectionIds, accumulated, stats } = options;
+	const { allowedObservationIds, existingReflectionIds, accumulated, supersessionsById, observationsById, stats } =
+		options;
 	return {
 		name: "record_reflections",
 		label: "Record reflections",
-		description: "Record new durable reflections with supporting observation ids.",
+		description:
+			"Record new durable reflections with supporting observation ids, and optionally supersede or retract stale existing reflections.",
 		parameters: RecordReflectionsSchema,
 		execute: async (_id, params: RecordReflectionsArgs) => {
 			stats.toolCallCount++;
-			stats.rawProposedReflectionCount += params.reflections.length;
-			const { added, duplicates, rejected } = recordReflectionBatch({
+			stats.rawProposedReflectionCount += params.reflections?.length ?? 0;
+			const batch = recordReflectionBatch({
 				proposals: params.reflections,
 				allowedObservationIds,
 				existingReflectionIds,
 				accumulated,
+				supersessionsById,
+				observationsById,
 			});
-			stats.acceptedReflectionCount += added;
-			stats.duplicateReflectionCount += duplicates;
-			stats.rejectedReflectionCount += rejected;
+			const retractions = recordRetractionBatch({
+				retractions: params.retractions,
+				existingReflectionIds,
+				supersessionsById,
+			});
+			stats.acceptedReflectionCount += batch.added;
+			stats.duplicateReflectionCount += batch.duplicates;
+			stats.rejectedReflectionCount += batch.rejected;
+			const totalSuperseded = batch.superseded + retractions.accepted;
+			const totalRejectedSup = batch.rejectedSupersessions + retractions.rejected;
+			stats.acceptedSupersessionCount += totalSuperseded;
+			stats.rejectedSupersessionCount += totalRejectedSup;
 			return {
 				content: [
 					{
 						type: "text",
-						text: `Recorded ${added} ${pluralize(added, "reflection")}; ${duplicates} ${pluralize(duplicates, "duplicate")}; ${rejected} rejected. Total this run: ${accumulated.size}.`,
+						text: `Recorded ${batch.added} ${pluralize(batch.added, "reflection")}; ${totalSuperseded} ${pluralize(totalSuperseded, "supersession")}; ${batch.duplicates} ${pluralize(batch.duplicates, "duplicate")}; ${batch.rejected + totalRejectedSup} rejected. Total this run: ${accumulated.size} reflections, ${supersessionsById.size} supersessions.`,
 					},
 				],
-				details: { added, duplicates, rejected, total: accumulated.size },
+				details: {
+					added: batch.added,
+					superseded: totalSuperseded,
+					duplicates: batch.duplicates,
+					rejected: batch.rejected + totalRejectedSup,
+					total: accumulated.size,
+				},
 			};
 		},
 	};
@@ -185,7 +321,7 @@ function classifyReflectorReason(acceptedCount: number, toolCallCount: number): 
 	return toolCallCount === 0 ? "no_tool_call" : "all_filtered";
 }
 
-export async function runReflector(args: RunReflectorArgs): Promise<Reflection[] | undefined> {
+export async function runReflector(args: RunReflectorArgs): Promise<ReflectorResult | undefined> {
 	const { reflections, observations } = args;
 	if (observations.length === 0) return undefined;
 
@@ -197,17 +333,23 @@ export async function runReflector(args: RunReflectorArgs): Promise<Reflection[]
 	});
 
 	const accumulated = new Map<string, Reflection>();
+	const supersessionsById = new Map<string, ReflectionSupersession>();
+	const observationsById = new Map(observations.map((observation) => [observation.id, observation]));
 	const stats: ReflectorRunStats = {
 		toolCallCount: 0,
 		rawProposedReflectionCount: 0,
 		acceptedReflectionCount: 0,
 		duplicateReflectionCount: 0,
 		rejectedReflectionCount: 0,
+		acceptedSupersessionCount: 0,
+		rejectedSupersessionCount: 0,
 	};
 	const tool = buildRecordReflectionsTool({
 		allowedObservationIds: observations.map((observation) => observation.id),
 		existingReflectionIds: new Set(reflections.map((reflection) => reflection.id)),
 		accumulated,
+		supersessionsById,
+		observationsById,
 		stats,
 	});
 
@@ -219,12 +361,15 @@ export async function runReflector(args: RunReflectorArgs): Promise<Reflection[]
 		args,
 	});
 	const acceptedReflections = Array.from(accumulated.values());
-	if (acceptedReflections.length === 0 && streamError) {
+	const acceptedSupersessions = Array.from(supersessionsById.values());
+	const totalAccepted = acceptedReflections.length + acceptedSupersessions.length;
+	if (totalAccepted === 0 && streamError) {
 		throw new ReflectorStreamError(streamError.stopReason, streamError.errorMessage);
 	}
-	const afterCoverageById = reflectionCoverageMap(observations, [...reflections, ...acceptedReflections]);
+	const survivingReflections = reflections.filter((reflection) => !supersessionsById.has(reflection.id));
+	const afterCoverageById = reflectionCoverageMap(observations, [...survivingReflections, ...acceptedReflections]);
 	agentLog("reflector.result", {
-		reason: classifyReflectorReason(acceptedReflections.length, stats.toolCallCount),
+		reason: classifyReflectorReason(totalAccepted, stats.toolCallCount),
 		...stats,
 		acceptedSupportIdCounts: summarizeSupportIdCounts(acceptedReflections),
 		coverageTransitionsByRelevance: summarizeCoverageTransitionsByRelevance(
@@ -233,5 +378,5 @@ export async function runReflector(args: RunReflectorArgs): Promise<Reflection[]
 			afterCoverageById,
 		),
 	});
-	return acceptedReflections.length > 0 ? acceptedReflections : undefined;
+	return totalAccepted > 0 ? { reflections: acceptedReflections, supersessions: acceptedSupersessions } : undefined;
 }

@@ -188,6 +188,34 @@ describe("runObserver", () => {
 		expect(observations?.[0].content).toBe("Same content");
 	});
 
+	it("records deduplicated correction tags and omits tags when absent", async () => {
+		const loop = fakeAgentLoop(async (_prompts, context) => {
+			await context.tools[0].execute("tool-1", {
+				observations: [
+					{
+						timestamp: "2026-05-02 10:30",
+						content: "User corrected the database choice to Postgres.",
+						relevance: "high",
+						sourceEntryIds: ["entry-a"],
+						tags: ["correction", "correction"],
+					},
+					{
+						timestamp: "2026-05-02 10:31",
+						content: "User asked about deployment targets.",
+						relevance: "medium",
+						sourceEntryIds: ["entry-a"],
+					},
+				],
+			});
+		});
+
+		const observations = await runObserver({ ...baseArgs, agentLoop: loop });
+
+		expect(observations).toHaveLength(2);
+		expect(observations?.[0]).toMatchObject({ tags: ["correction"] });
+		expect(observations?.[1]).not.toHaveProperty("tags");
+	});
+
 	it("returns undefined when no tool call records observations", async () => {
 		const loop = fakeAgentLoop(() => {});
 		await expect(runObserver({ ...baseArgs, agentLoop: loop })).resolves.toBeUndefined();

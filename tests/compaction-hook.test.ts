@@ -68,7 +68,7 @@ describe("V3 compaction hook", () => {
 		expect(runtime.compactHookInFlight).toBe(false);
 	});
 
-	it("first normal compaction writes covered observations without orphan reflections", async () => {
+	it("first compaction is a full fold writing covered observations and reflections", async () => {
 		const obs1 = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 10 });
 		const ref1 = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"]);
 		const entries = [
@@ -80,14 +80,14 @@ describe("V3 compaction hook", () => {
 
 		const result = (await run("raw-1")) as any;
 
-		expect(result.compaction.details.fullFold).toBe(false);
+		expect(result.compaction.details.fullFold).toBe(true);
 		expect(result.compaction.details.observations.map((obs: any) => obs.id)).toEqual(["aaaaaaaaaaaa"]);
-		expect(result.compaction.details.reflections).toEqual([]);
+		expect(result.compaction.details.reflections.map((ref: any) => ref.id)).toEqual(["eeeeeeeeeeee"]);
+		expect(result.compaction.summary).toContain("## Reflections");
 		expect(result.compaction.summary).toContain("## Observations");
-		expect(result.compaction.summary).not.toContain("## Reflections");
 	});
 
-	it("writes a normal V3 projection without applying new reflections or drops", async () => {
+	it("writes a full V3 projection applying new reflections and drops through the fold boundary", async () => {
 		const obs1 = observation("aaaaaaaaaaaa", { tokenCount: 5 });
 		const obs2 = observation("bbbbbbbbbbbb", { tokenCount: 5 });
 		const ref1 = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"]);
@@ -109,14 +109,14 @@ describe("V3 compaction hook", () => {
 
 		const result = (await run("raw-2")) as any;
 
-		expect(result.compaction.details).toMatchObject({ type: "amnesia.folded", version: 1, fullFold: false });
-		expect(result.compaction.details.observations.map((obs: any) => obs.id)).toEqual(["aaaaaaaaaaaa", "bbbbbbbbbbbb"]);
-		expect(result.compaction.details.reflections.map((ref: any) => ref.id)).toEqual(["eeeeeeeeeeee"]);
+		expect(result.compaction.details).toMatchObject({ type: "amnesia.folded", version: 1, fullFold: true });
+		expect(result.compaction.details.observations.map((obs: any) => obs.id)).toEqual(["bbbbbbbbbbbb"]);
+		expect(result.compaction.details.reflections.map((ref: any) => ref.id)).toEqual(["eeeeeeeeeeee", "ffffffffffff"]);
 		expect(result.compaction.summary).toContain("## Reflections\n[eeeeeeeeeeee]");
 		expect(result.compaction.summary).toContain("## Observations");
 	});
 
-	it("writes a full V3 projection when observation pool pressure reaches the threshold", async () => {
+	it("writes a full V3 projection regardless of observation pool pressure", async () => {
 		const obs1 = observation("aaaaaaaaaaaa", { tokenCount: 80 });
 		const obs2 = observation("bbbbbbbbbbbb", { tokenCount: 30 });
 		const ref1 = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"]);

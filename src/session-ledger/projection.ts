@@ -6,6 +6,7 @@ import {
 	isObservationsDroppedEntry,
 	isObservationsRecordedEntry,
 	isReflectionsRecordedEntry,
+	isReflectionsSupersededEntry,
 	type MemoryDetails,
 	type Observation,
 	type Reflection,
@@ -31,7 +32,7 @@ export type CompactionProjection = Projection & {
 	details: MemoryDetails;
 };
 
-type ProjectionBoundary = { kind: "entry"; entryId: string } | { kind: "tip" } | { kind: "none" };
+type ProjectionBoundary = { kind: "entry"; entryId: string } | { kind: "tip" };
 
 type ProjectionFoldOptions = {
 	observationsBoundary: ProjectionBoundary;
@@ -47,13 +48,8 @@ function tipBoundary(): ProjectionBoundary {
 	return { kind: "tip" };
 }
 
-function noneBoundary(): ProjectionBoundary {
-	return { kind: "none" };
-}
-
 function boundaryIndex(entries: Entry[], indexes: Map<string, number>, boundary: ProjectionBoundary): number {
 	if (boundary.kind === "tip") return entries.length - 1;
-	if (boundary.kind === "none") return -1;
 	return indexes.get(boundary.entryId) ?? -1;
 }
 
@@ -87,6 +83,7 @@ type ProjectionFoldState = {
 	observationsById: Set<string>;
 	reflectionsById: Set<string>;
 	droppedObservationIds: Set<string>;
+	supersededReflectionIds: Set<string>;
 };
 
 type ResolvedBoundaries = {
@@ -94,6 +91,38 @@ type ResolvedBoundaries = {
 	reflections: number;
 	drops: number;
 };
+
+function appendReflectionsForProjection(state: ProjectionFoldState, reflections: Reflection[]): void {
+	for (const reflection of reflections) {
+		if (state.supersededReflectionIds.delete(reflection.id)) {
+			const existingIndex = state.reflections.findIndex((item) => item.id === reflection.id);
+			if (existingIndex >= 0) state.reflections[existingIndex] = reflection;
+			else state.reflections.push(reflection);
+			state.reflectionsById.add(reflection.id);
+			continue;
+		}
+		if (state.reflectionsById.has(reflection.id)) continue;
+		state.reflectionsById.add(reflection.id);
+		state.reflections.push(reflection);
+	}
+}
+
+function applyProjectionMaintenanceEntry(
+	entry: Entry,
+	state: ProjectionFoldState,
+	boundaries: ResolvedBoundaries,
+	indexes: Map<string, number>,
+): void {
+	if (isReflectionsSupersededEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.reflections)) {
+		for (const supersession of entry.data.supersessions) {
+			state.supersededReflectionIds.add(supersession.supersededId);
+		}
+		return;
+	}
+	if (isObservationsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.drops)) {
+		for (const observationId of entry.data.observationIds) state.droppedObservationIds.add(observationId);
+	}
+}
 
 function applyProjectionEntry(
 	entry: Entry,
@@ -106,12 +135,10 @@ function applyProjectionEntry(
 		return;
 	}
 	if (isReflectionsRecordedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.reflections)) {
-		appendUniqueById(state.reflections, state.reflectionsById, entry.data.reflections);
+		appendReflectionsForProjection(state, entry.data.reflections);
 		return;
 	}
-	if (isObservationsDroppedEntry(entry) && isCoveredAtOrBefore(entry, indexes, boundaries.drops)) {
-		for (const observationId of entry.data.observationIds) state.droppedObservationIds.add(observationId);
-	}
+	applyProjectionMaintenanceEntry(entry, state, boundaries, indexes);
 }
 
 function foldProjection(entries: Entry[], options: ProjectionFoldOptions): Projection {
@@ -127,6 +154,7 @@ function foldProjection(entries: Entry[], options: ProjectionFoldOptions): Proje
 		observationsById: new Set<string>(),
 		reflectionsById: new Set<string>(),
 		droppedObservationIds: new Set<string>(),
+		supersededReflectionIds: new Set<string>(),
 	};
 
 	for (const entry of entries) {
@@ -135,7 +163,7 @@ function foldProjection(entries: Entry[], options: ProjectionFoldOptions): Proje
 
 	return {
 		observations: state.observations.filter((observation) => !state.droppedObservationIds.has(observation.id)),
-		reflections: state.reflections,
+		reflections: state.reflections.filter((reflection) => !state.supersededReflectionIds.has(reflection.id)),
 	};
 }
 
@@ -173,55 +201,48 @@ export function visibleProjection(entries: Entry[], upToEntryId?: string): Proje
 	return buildCompactionProjection(entries, upToEntryId, { observationsPoolMaxTokens: Number.POSITIVE_INFINITY });
 }
 
+function fullFoldBoundaryForEntry(entry: Entry, indexes: Map<string, number>): string | undefined {
+	if (entry.type !== "compaction" || !isMemoryDetails(entry.details) || !entry.details.fullFold) return undefined;
+	// Prefer the recorded fold boundary: when the hook retained unobserved
+	// source, the fold went through a different entry than the retention
+	// boundary, and drops/reflections were applied through the former.
+	const foldThroughId = entry.details.foldThroughEntryId;
+	if (foldThroughId && indexes.has(foldThroughId)) return foldThroughId;
+	return entry.firstKeptEntryId && indexes.has(entry.firstKeptEntryId) ? entry.firstKeptEntryId : undefined;
+}
+
 export function latestFullFoldBoundaryId(entries: Entry[]): string | undefined {
 	const indexes = entryIndexById(entries);
 	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (entry.type !== "compaction") continue;
-		if (!isMemoryDetails(entry.details)) continue;
-		if (!entry.details.fullFold) continue;
-		// Prefer the recorded fold boundary: when the hook retained unobserved
-		// source, the fold went through a different entry than the retention
-		// boundary, and drops/reflections were applied through the former.
-		const foldThroughId = entry.details.foldThroughEntryId;
-		if (foldThroughId && indexes.has(foldThroughId)) return foldThroughId;
-		if (!entry.firstKeptEntryId) continue;
-		if (!indexes.has(entry.firstKeptEntryId)) continue;
-		return entry.firstKeptEntryId;
+		const boundaryId = fullFoldBoundaryForEntry(entries[i], indexes);
+		if (boundaryId) return boundaryId;
 	}
 	return undefined;
 }
 
+/**
+ * Every compaction is a full fold (D-54): observations, reflections, and drops
+ * are always applied through the fold boundary, regardless of the observation
+ * pool budget. `config` is kept for call-site compatibility and is unused.
+ */
 export function buildCompactionProjection(
 	entries: Entry[],
 	firstKeptEntryId: string,
-	config: CompactionProjectionConfig,
+	_config: CompactionProjectionConfig,
 ): CompactionProjection {
-	const fullFoldBoundaryId = latestFullFoldBoundaryId(entries);
-	const maintenanceBoundary = fullFoldBoundaryId ? entryBoundary(fullFoldBoundaryId) : noneBoundary();
-	const normalProjection = foldProjection(entries, {
-		observationsBoundary: entryBoundary(firstKeptEntryId),
-		reflectionsBoundary: maintenanceBoundary,
-		dropsBoundary: maintenanceBoundary,
-	});
-	const observationTokens = normalProjection.observations.reduce(
-		(total, observation) => total + observation.tokenCount,
-		0,
-	);
-	const fullFold = observationTokens >= config.observationsPoolMaxTokens;
-	const projection = fullFold ? fullProjection(entries, firstKeptEntryId) : normalProjection;
+	const projection = fullProjection(entries, firstKeptEntryId);
 
 	const details: MemoryDetails = {
 		type: AMNESIA_FOLDED,
 		version: 1,
-		fullFold,
+		fullFold: true,
 		observations: projection.observations,
 		reflections: projection.reflections,
 		foldThroughEntryId: firstKeptEntryId,
 	};
 
 	return {
-		fullFold,
+		fullFold: true,
 		observations: projection.observations,
 		reflections: projection.reflections,
 		details,

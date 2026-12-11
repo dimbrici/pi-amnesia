@@ -1,5 +1,6 @@
 export * from "./file-ops.js";
 export * from "./fold.js";
+export * from "./lookup.js";
 export * from "./progress.js";
 export * from "./projection.js";
 export * from "./recall.js";

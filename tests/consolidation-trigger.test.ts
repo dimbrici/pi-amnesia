@@ -19,6 +19,7 @@ import {
 	AMNESIA_OBSERVATIONS_DROPPED,
 	AMNESIA_OBSERVATIONS_RECORDED,
 	AMNESIA_REFLECTIONS_RECORDED,
+	AMNESIA_REFLECTIONS_SUPERSEDED,
 } from "../src/session-ledger/index.js";
 import {
 	compactionEntry,
@@ -28,6 +29,7 @@ import {
 	rawMessage,
 	reflection,
 	reflectionsRecordedEntry,
+	reflectionsSupersededEntry,
 	type TestEntry,
 	textCustomMessage,
 } from "./fixtures/session.js";
@@ -480,7 +482,7 @@ describe("V3 consolidation trigger", () => {
 	it("shows routine worker notifications by default", async () => {
 		const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
 		mockAgents.runObserver.mockResolvedValueOnce([obsA]);
-		mockAgents.runReflector.mockResolvedValueOnce([newRef]);
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
 		mockAgents.runDropper.mockResolvedValueOnce(["aaaaaaaaaaaa"]);
 		const entries = [textCustomMessage("raw-1", "aaaaaaaa")];
 		const { fire, runLaunchedWork, ctx } = setup({ entries, observationsPoolTargetTokens: 5 });
@@ -499,7 +501,7 @@ describe("V3 consolidation trigger", () => {
 	it("suppresses routine worker notifications without hiding warnings", async () => {
 		const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
 		mockAgents.runObserver.mockResolvedValueOnce([obsA]);
-		mockAgents.runReflector.mockResolvedValueOnce([newRef]);
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
 		mockAgents.runDropper.mockResolvedValueOnce(["aaaaaaaaaaaa"]);
 		const entries = [textCustomMessage("raw-1", "aaaaaaaa")];
 		const quiet = setup({ entries, observationsPoolTargetTokens: 5, showWorkerNotifications: false });
@@ -639,7 +641,7 @@ describe("V3 consolidation trigger", () => {
 	it("re-reads branch so observer append can unblock reflector in the same consolidation run", async () => {
 		mockAgents.runObserver.mockResolvedValueOnce([obsA]);
 		const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
-		mockAgents.runReflector.mockResolvedValueOnce([newRef]);
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
 		const entries = [textCustomMessage("raw-1", "aaaaaaaa")];
 		const { fire, runLaunchedWork, pi } = setup({ entries });
 
@@ -663,7 +665,7 @@ describe("V3 consolidation trigger", () => {
 
 	it("runs reflector-only and appends non-empty reflections", async () => {
 		const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
-		mockAgents.runReflector.mockResolvedValueOnce([newRef]);
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
 		const entries = [
 			textCustomMessage("raw-1", "aaaaaaaa"),
 			observationsRecordedEntry("om-obs", { observations: [obsA], coversUpToId: "raw-1" }),
@@ -687,7 +689,7 @@ describe("V3 consolidation trigger", () => {
 
 	it("runs dropper after same-run non-empty reflector output and appends non-empty drops", async () => {
 		const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
-		mockAgents.runReflector.mockResolvedValueOnce([newRef]);
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
 		mockAgents.runDropper.mockResolvedValueOnce(["aaaaaaaaaaaa"]);
 		const entries = [
 			textCustomMessage("raw-1", "aaaaaaaa"),
@@ -775,7 +777,7 @@ describe("V3 consolidation trigger", () => {
 
 	it("uses same-run reflection coverage for drop coverage", async () => {
 		const newRef = reflection("ffffffffffff", ["bbbbbbbbbbbb"]);
-		mockAgents.runReflector.mockResolvedValueOnce([newRef]);
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
 		mockAgents.runDropper.mockResolvedValueOnce(["bbbbbbbbbbbb"]);
 		const entries = [
 			textCustomMessage("raw-1", "aaaaaaaa"),
@@ -816,7 +818,10 @@ describe("V3 consolidation trigger", () => {
 	});
 
 	it("does not append reflect/drop entries without observation coverage", async () => {
-		mockAgents.runReflector.mockResolvedValueOnce([reflection("ffffffffffff", ["aaaaaaaaaaaa"])]);
+		mockAgents.runReflector.mockResolvedValueOnce({
+			reflections: [reflection("ffffffffffff", ["aaaaaaaaaaaa"])],
+			supersessions: [],
+		});
 		mockAgents.runDropper.mockResolvedValueOnce(["aaaaaaaaaaaa"]);
 		const entries = [textCustomMessage("raw-1", "aaaaaaaa")];
 		const { fire, runLaunchedWork, pi } = setup({ entries, observeAfterTokens: 999 });
@@ -831,7 +836,7 @@ describe("V3 consolidation trigger", () => {
 
 	it("runs reflector before dropper and covers drops through same-run reflection coverage", async () => {
 		const newRef = reflection("ffffffffffff", ["bbbbbbbbbbbb"]);
-		mockAgents.runReflector.mockResolvedValueOnce([newRef]);
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
 		mockAgents.runDropper.mockResolvedValueOnce(["bbbbbbbbbbbb"]);
 		const entries = [
 			textCustomMessage("raw-1", "aaaaaaaa"),
@@ -857,7 +862,7 @@ describe("V3 consolidation trigger", () => {
 
 	it("does not use appended reflection entry id for drop coverage when appendEntry returns no id", async () => {
 		const newRef = reflection("ffffffffffff", ["bbbbbbbbbbbb"]);
-		mockAgents.runReflector.mockResolvedValueOnce([newRef]);
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
 		mockAgents.runDropper.mockResolvedValueOnce(["bbbbbbbbbbbb"]);
 		const entries = [
 			textCustomMessage("raw-1", "aaaaaaaa"),
@@ -924,7 +929,7 @@ describe("V3 consolidation trigger", () => {
 
 		mockAgents.runReflector.mockReset();
 		const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
-		mockAgents.runReflector.mockResolvedValueOnce([newRef]);
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
 		mockAgents.runDropper.mockReset();
 		mockAgents.runDropper.mockRejectedValueOnce(new Error("drop failed"));
 		const dropperFailure = setup({
@@ -1020,7 +1025,7 @@ describe("V3 consolidation trigger", () => {
 			mockAgents.runObserver
 				.mockRejectedValueOnce(new ObserverStreamError("error", "primary down"))
 				.mockResolvedValueOnce([obs]);
-			mockAgents.runReflector.mockResolvedValueOnce([ref]);
+			mockAgents.runReflector.mockResolvedValueOnce({ reflections: [ref], supersessions: [] });
 			const entries = [textCustomMessage("raw-1", "aaaaaaaa")];
 			const { fire, runLaunchedWork, runtime } = setup({ entries, reflectAfterTokens: 1 });
 			runtime.resolveFallbackModel.mockResolvedValueOnce({
@@ -1058,7 +1063,9 @@ describe("V3 consolidation trigger", () => {
 
 		it("retries the reflector once with the fallback model", async () => {
 			const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
-			mockAgents.runReflector.mockRejectedValueOnce(new Error("reflect failed")).mockResolvedValueOnce([newRef]);
+			mockAgents.runReflector
+				.mockRejectedValueOnce(new Error("reflect failed"))
+				.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
 			const entries = [
 				textCustomMessage("raw-1", "aaaaaaaa"),
 				observationsRecordedEntry("om-obs", { observations: [obsA], coversUpToId: "raw-1" }),
@@ -1082,7 +1089,7 @@ describe("V3 consolidation trigger", () => {
 
 		it("retries the dropper once with the fallback model after a primary error", async () => {
 			const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
-			mockAgents.runReflector.mockResolvedValueOnce([newRef]);
+			mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
 			mockAgents.runDropper.mockRejectedValueOnce(new Error("primary down")).mockResolvedValueOnce(["aaaaaaaaaaaa"]);
 			const entries = [
 				textCustomMessage("raw-1", "aaaaaaaa"),
@@ -1490,5 +1497,44 @@ describe("bounded worker memory in consolidation", () => {
 		const args = mockAgents.runObserver.mock.calls[0][0];
 		expect(args.priorObservations).toHaveLength(1);
 		expect(args.priorObservations[0]).toContain("[a3aaaaaaaaaa]");
+	});
+
+	it("persists amnesia.reflections.superseded and omits already-superseded reflections from reflector input", async () => {
+		const obsA = observation("aaaaaaaaaaaa", {
+			sourceEntryIds: ["raw-1"],
+			content: "Switched database to Postgres 16.",
+		});
+		const staleRef = reflection("111111111111", ["aaaaaaaaaaaa"], { content: "Database uses SQLite." });
+		const activeRef = reflection("222222222222", ["aaaaaaaaaaaa"], { content: "Database uses MySQL." });
+		const replacementRef = reflection("333333333333", ["aaaaaaaaaaaa"], { content: "Database uses Postgres 16." });
+		const entries = [
+			textCustomMessage("raw-1", "a".repeat(200)),
+			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("ref-1", { reflections: [staleRef, activeRef], coversUpToId: "raw-1" }),
+			reflectionsSupersededEntry("sup-1", {
+				supersessions: [{ supersededId: "111111111111", replacedById: "222222222222" }],
+				coversUpToId: "raw-1",
+			}),
+			textCustomMessage("raw-2", "b".repeat(200)),
+			observationsRecordedEntry("obs-2", { observations: [obsA], coversUpToId: "raw-2" }),
+		];
+		mockAgents.runReflector.mockResolvedValueOnce({
+			reflections: [replacementRef],
+			supersessions: [{ supersededId: "222222222222", replacedById: "333333333333", reason: "migrated" }],
+		});
+		const { fire, runLaunchedWork, pi } = setup({ entries, observeAfterTokens: 999, reflectAfterTokens: 10 });
+
+		fire();
+		await runLaunchedWork();
+
+		expect(mockAgents.runReflector).toHaveBeenCalledWith(expect.objectContaining({ reflections: [activeRef] }));
+		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_REFLECTIONS_RECORDED, {
+			reflections: [replacementRef],
+			coversUpToId: "raw-2",
+		});
+		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_REFLECTIONS_SUPERSEDED, {
+			supersessions: [{ supersededId: "222222222222", replacedById: "333333333333", reason: "migrated" }],
+			coversUpToId: "raw-2",
+		});
 	});
 });

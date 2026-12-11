@@ -3,11 +3,14 @@ import {
 	AMNESIA_OBSERVATIONS_DROPPED,
 	AMNESIA_OBSERVATIONS_RECORDED,
 	AMNESIA_REFLECTIONS_RECORDED,
+	AMNESIA_REFLECTIONS_SUPERSEDED,
 	type AmnesiaLedgerCustomType,
 	type Entry,
 	isObservationsDroppedData,
 	isObservationsRecordedData,
+	isObservationsRecordedEntry,
 	isReflectionsRecordedData,
+	isReflectionsSupersededData,
 } from "./types.js";
 
 const SOURCE_ENTRY_TYPES = new Set(["message", "custom_message", "branch_summary"]);
@@ -36,6 +39,7 @@ function isValidCoverageEntry(
 	// Same validators as the fold: a marker the fold ignores must not move the frontier.
 	if (customType === AMNESIA_OBSERVATIONS_RECORDED) return isObservationsRecordedData(entry.data);
 	if (customType === AMNESIA_REFLECTIONS_RECORDED) return isReflectionsRecordedData(entry.data);
+	if (customType === AMNESIA_REFLECTIONS_SUPERSEDED) return isReflectionsSupersededData(entry.data);
 	return isObservationsDroppedData(entry.data);
 }
 
@@ -103,8 +107,15 @@ export function rawTokensSinceObservationCoverage(entries: Entry[]): number {
 	return rawTokensSinceCoverage(entries, AMNESIA_OBSERVATIONS_RECORDED);
 }
 
+export function latestReflectionCoverageIndex(entries: Entry[]): number {
+	return Math.max(
+		latestCoverageIndex(entries, AMNESIA_REFLECTIONS_RECORDED),
+		latestCoverageIndex(entries, AMNESIA_REFLECTIONS_SUPERSEDED),
+	);
+}
+
 export function rawTokensSinceReflectionCoverage(entries: Entry[]): number {
-	return rawTokensSinceCoverage(entries, AMNESIA_REFLECTIONS_RECORDED);
+	return rawTokensAfterIndex(entries, latestReflectionCoverageIndex(entries));
 }
 
 /**
@@ -115,7 +126,7 @@ export function rawTokensSinceReflectionCoverage(entries: Entry[]): number {
  * due after every small observer chunk.
  */
 export function observedTokensSinceReflectionCoverage(entries: Entry[]): number {
-	const reflectionIndex = latestCoverageIndex(entries, AMNESIA_REFLECTIONS_RECORDED);
+	const reflectionIndex = latestReflectionCoverageIndex(entries);
 	const observationIndex = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
 	if (observationIndex <= reflectionIndex) return 0;
 
@@ -124,6 +135,23 @@ export function observedTokensSinceReflectionCoverage(entries: Entry[]): number 
 		if (isSourceEntry(entries[i])) total += estimateEntryTokens(entries[i]);
 	}
 	return total;
+}
+
+/**
+ * Compaction correction gate (D-24): true when any recorded observation
+ * covering source after the latest reflection frontier carries the
+ * `"correction"` tag (D-43).
+ */
+export function hasUnreflectedCorrection(entries: Entry[]): boolean {
+	const reflectionIndex = latestReflectionCoverageIndex(entries);
+	const indexes = entryIndexById(entries);
+	for (const entry of entries) {
+		if (!isObservationsRecordedEntry(entry)) continue;
+		const coveredIndex = indexes.get(entry.data.coversUpToId);
+		if (coveredIndex === undefined || coveredIndex <= reflectionIndex) continue;
+		if (entry.data.observations.some((observation) => observation.tags?.includes("correction"))) return true;
+	}
+	return false;
 }
 
 export function rawTokensSinceDropCoverage(entries: Entry[]): number {
@@ -223,12 +251,18 @@ export function realContextTokensAtCoverage(entries: Entry[], coverageIdx: numbe
  * that case; clamping a stale baseline to 0 would starve the stage forever,
  * and measuring from zero would over-fire it.
  */
+function anchorCoverageIndex(entries: Entry[], customType: AmnesiaLedgerCustomType | undefined): number {
+	if (!customType) return -1;
+	if (customType === AMNESIA_REFLECTIONS_RECORDED) return latestReflectionCoverageIndex(entries);
+	return latestCoverageIndex(entries, customType);
+}
+
 export function realTokensSinceAnchor(
 	entries: Entry[],
 	customType: AmnesiaLedgerCustomType | undefined,
 	currentContextTokens: number,
 ): number | undefined {
-	const coverageIdx = customType ? latestCoverageIndex(entries, customType) : -1;
+	const coverageIdx = anchorCoverageIndex(entries, customType);
 	const compactionIdx = findLastCompactionIndex(entries);
 	if (compactionIdx > coverageIdx) {
 		const baseline = realContextTokensAfterCompaction(entries, compactionIdx);

@@ -2,7 +2,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { type Static, Type } from "typebox";
 import { hashId } from "../../ids.js";
 import { nowTimestamp, truncateRecordContent } from "../../serialize.js";
-import type { Observation, Relevance } from "../../session-ledger/index.js";
+import { isObservationTag, type Observation, type ObservationTag, type Relevance } from "../../session-ledger/index.js";
 import { observationLineTokenCount } from "../../tokens.js";
 import {
 	joinOrEmpty,
@@ -49,6 +49,12 @@ const RecordObservationsSchema = Type.Object({
 					"Exact source entry ids from the chunk that directly support this observation. " +
 					"Use only ids shown in '[Source entry id: ...]' labels; never invent ids.",
 			}),
+			tags: Type.Optional(
+				Type.Array(Type.Literal("correction"), {
+					description:
+						'Optional tags. Set ["correction"] when the user or a tool result corrects, reverses, or supersedes an earlier fact, decision, or status.',
+				}),
+			),
 		}),
 		{ description: "Batch of new observations. May be empty only if the tool is not called at all." },
 	),
@@ -100,6 +106,12 @@ function formatObserverAck(counts: { added: number; duplicates: number; rejected
 	);
 }
 
+function dedupeObservationTags(tags: readonly string[] | undefined): ObservationTag[] {
+	if (!tags) return [];
+	const valid = tags.filter(isObservationTag);
+	return Array.from(new Set(valid));
+}
+
 function recordObserverBatch(
 	params: RecordObservationsArgs,
 	allowedSourceEntryIds: readonly string[],
@@ -120,6 +132,7 @@ function recordObserverBatch(
 			duplicates++;
 			continue;
 		}
+		const tags = dedupeObservationTags(obs.tags);
 		accumulated.set(id, {
 			id,
 			content,
@@ -127,6 +140,7 @@ function recordObserverBatch(
 			relevance: obs.relevance as Relevance,
 			sourceEntryIds,
 			tokenCount: observationLineTokenCount({ id, timestamp: obs.timestamp, relevance: obs.relevance, content }),
+			...(tags.length > 0 ? { tags } : {}),
 		});
 		added++;
 	}

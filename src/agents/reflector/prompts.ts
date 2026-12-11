@@ -14,9 +14,9 @@ What to emit:
 - A good reflection captures meaning that should survive after individual observations are dropped from active compacted memory.
 - High and critical observations deserve careful review, not automatic reflection. Many high observations are still active working evidence and should remain observations until completed, superseded, or generalized into a durable decision, invariant, or rationale.
 - Ignore low observations unless a repeated pattern across many low observations is itself significant.
-- Do not lightly reword existing reflections. Rewording creates a separate reflection, so only use different wording when the durable meaning is materially different, more specific, or corrects/refines an existing reflection.
-- Do not emit update-style records or provenance metadata. Reflections are plain durable facts, not patches.
-- It is fine to emit zero reflections when nothing new is stable enough; in that case do not call the tool and reply briefly.
+- Do not lightly reword existing reflections. Rewording creates a separate reflection, so only emit a new one when the durable meaning is materially different, more specific, or corrects/refines an existing reflection.
+- Supersession (replace, refine, or retract): when new observations contradict, update, complete, or refine an existing reflection in CURRENT REFLECTIONS, either emit the updated reflection with \`supersedes: ["<old-id>"]\` (and optional \`supersessionReason\`), or list invalidated reflections under \`retractions: [{ reflectionId: "<old-id>", reason: "..." }]\` when no replacement fact is needed. Only cite ids shown in CURRENT REFLECTIONS. The reflection content itself must still be a plain standalone durable fact, not a diff or patch.
+- It is fine to emit zero reflections and zero retractions when nothing new is stable enough; in that case do not call the tool and reply briefly.
 
 Decision procedure:
 1. First reject observations that are transient, low-level, partial, routine, or only useful as current working state.

@@ -16,6 +16,7 @@ import {
 	oldV2CompactionDetails,
 	reflection,
 	reflectionsRecordedEntry,
+	reflectionsSupersededEntry,
 	textCustomMessage,
 } from "./fixtures/session.js";
 
@@ -91,7 +92,7 @@ describe("session-ledger V3 projections", () => {
 		expect(latestFullFoldBoundaryId(entries)).toBe("raw-3");
 	});
 
-	it("first normal compaction includes observations by coverage and excludes maintenance streams", () => {
+	it("first compaction is a full fold applying observations, reflections, and drops through the boundary", () => {
 		const obs1 = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-2"], tokenCount: 10 });
 		const ref1 = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"]);
 		const entries = [
@@ -104,13 +105,13 @@ describe("session-ledger V3 projections", () => {
 
 		const result = buildCompactionProjection(entries, "raw-2", { observationsPoolMaxTokens: 100 });
 
-		expect(result.fullFold).toBe(false);
-		expect(result.observations.map((obs) => obs.id)).toEqual(["aaaaaaaaaaaa"]);
-		expect(result.reflections).toEqual([]);
-		expect(result.details).toMatchObject({ type: "amnesia.folded", version: 1, fullFold: false });
+		expect(result.fullFold).toBe(true);
+		expect(result.observations).toEqual([]);
+		expect(result.reflections.map((ref) => ref.id)).toEqual(["eeeeeeeeeeee"]);
+		expect(result.details).toMatchObject({ type: "amnesia.folded", version: 1, fullFold: true });
 	});
 
-	it("normal compaction projection includes current observations but keeps reflections and drops at latest full-fold boundary", () => {
+	it("compaction projection after a prior full fold applies new reflections and drops through the new boundary", () => {
 		const obs1 = observation("aaaaaaaaaaaa", { tokenCount: 5 });
 		const obs2 = observation("bbbbbbbbbbbb", { tokenCount: 5 });
 		const ref1 = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"]);
@@ -131,10 +132,10 @@ describe("session-ledger V3 projections", () => {
 
 		const result = buildCompactionProjection(entries, "raw-2", { observationsPoolMaxTokens: 100 });
 
-		expect(result.fullFold).toBe(false);
-		expect(result.observations.map((obs) => obs.id)).toEqual(["aaaaaaaaaaaa", "bbbbbbbbbbbb"]);
-		expect(result.reflections.map((ref) => ref.id)).toEqual(["eeeeeeeeeeee"]);
-		expect(result.details).toMatchObject({ type: "amnesia.folded", version: 1, fullFold: false });
+		expect(result.fullFold).toBe(true);
+		expect(result.observations.map((obs) => obs.id)).toEqual(["bbbbbbbbbbbb"]);
+		expect(result.reflections.map((ref) => ref.id)).toEqual(["eeeeeeeeeeee", "ffffffffffff"]);
+		expect(result.details).toMatchObject({ type: "amnesia.folded", version: 1, fullFold: true });
 	});
 
 	it("full compaction projection applies reflections and drops through current boundary by coverage", () => {
@@ -197,14 +198,16 @@ describe("session-ledger V3 projections", () => {
 		expect(projection.reflections).toEqual([firstRef]);
 	});
 
-	it("uses >= observationsPoolMaxTokens for full-fold pressure", () => {
+	it("is a full fold regardless of observationsPoolMaxTokens", () => {
 		const obs1 = observation("aaaaaaaaaaaa", { tokenCount: 50 });
 		const entries = [
 			textCustomMessage("raw-1", "aaaa"),
 			observationsRecordedEntry("om-aaaaaaaaaaaa", { observations: [obs1], coversUpToId: "raw-1" }),
 		];
 
+		expect(buildCompactionProjection(entries, "raw-1", { observationsPoolMaxTokens: 1 }).fullFold).toBe(true);
 		expect(buildCompactionProjection(entries, "raw-1", { observationsPoolMaxTokens: 50 }).fullFold).toBe(true);
+		expect(buildCompactionProjection(entries, "raw-1", { observationsPoolMaxTokens: 10_000 }).fullFold).toBe(true);
 	});
 
 	it("reports visible/full drift", () => {
@@ -262,9 +265,94 @@ describe("fold boundary persisted by a moved-cut full fold (PR #81 review, issue
 		expect(latestFullFoldBoundaryId(entries)).toBe("raw-3");
 		const next = buildCompactionProjection(entries, "raw-5", { observationsPoolMaxTokens: 10_000 });
 
-		expect(next.fullFold).toBe(false);
+		expect(next.fullFold).toBe(true);
 		expect(next.observations.map((obs) => obs.id)).toEqual(["bbbbbbbbbbbb", "cccccccccccc"]);
 		expect(next.reflections.map((ref) => ref.id)).toEqual(["eeeeeeeeeeee"]);
+	});
+
+	it("full projection hides superseded reflections through the target", () => {
+		const obs = observation("aaaaaaaaaaaa");
+		const ref1 = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"]);
+		const ref2 = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
+		const entries = [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("om-obs", { observations: [obs], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("om-ref-1", { reflections: [ref1, ref2], coversUpToId: "raw-1" }),
+			reflectionsSupersededEntry("om-sup-1", {
+				supersessions: [{ supersededId: "eeeeeeeeeeee", replacedById: "ffffffffffff" }],
+				coversUpToId: "om-ref-1",
+			}),
+		];
+
+		const projection = fullProjection(entries);
+
+		expect(projection.reflections.map((ref) => ref.id)).toEqual(["ffffffffffff"]);
+	});
+
+	it("full projection ignores supersessions whose coverage crosses the fold boundary", () => {
+		const obs = observation("aaaaaaaaaaaa");
+		const ref1 = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"]);
+		const ref2 = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
+		const entries = [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("om-obs", { observations: [obs], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("om-ref-1", { reflections: [ref1, ref2], coversUpToId: "raw-1" }),
+			textCustomMessage("raw-2", "bbbb"),
+			// Covers an entry after the fold boundary, so it must not apply.
+			reflectionsSupersededEntry("om-sup-1", {
+				supersessions: [{ supersededId: "eeeeeeeeeeee" }],
+				coversUpToId: "raw-2",
+			}),
+		];
+
+		const projection = fullProjection(entries, "om-ref-1");
+
+		expect(projection.reflections.map((ref) => ref.id)).toEqual(["eeeeeeeeeeee", "ffffffffffff"]);
+	});
+
+	it("compaction projection hides superseded reflections in details and projections", () => {
+		const obs = observation("aaaaaaaaaaaa");
+		const ref1 = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"]);
+		const ref2 = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
+		const entries = [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("om-obs", { observations: [obs], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("om-ref-1", { reflections: [ref1, ref2], coversUpToId: "raw-1" }),
+			reflectionsSupersededEntry("om-sup-1", {
+				supersessions: [{ supersededId: "eeeeeeeeeeee", reason: "retracted" }],
+				coversUpToId: "om-ref-1",
+			}),
+		];
+
+		const result = buildCompactionProjection(entries, "om-sup-1", { observationsPoolMaxTokens: 100 });
+
+		expect(result.reflections.map((ref) => ref.id)).toEqual(["ffffffffffff"]);
+		expect(result.details.reflections.map((ref) => ref.id)).toEqual(["ffffffffffff"]);
+	});
+
+	it("revives a re-recorded reflection on A -> B -> A revert during projection", () => {
+		const obs = observation("aaaaaaaaaaaa");
+		const refA = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"], { content: "Database is SQLite." });
+		const refB = reflection("ffffffffffff", ["aaaaaaaaaaaa"], { content: "Database is Postgres." });
+		const entries = [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("obs-1", { observations: [obs], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("ref-1", { reflections: [refA], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("ref-2", { reflections: [refB], coversUpToId: "raw-1" }),
+			reflectionsSupersededEntry("sup-1", {
+				supersessions: [{ supersededId: "eeeeeeeeeeee", replacedById: "ffffffffffff" }],
+				coversUpToId: "raw-1",
+			}),
+			reflectionsRecordedEntry("ref-3", { reflections: [refA], coversUpToId: "raw-1" }),
+			reflectionsSupersededEntry("sup-2", {
+				supersessions: [{ supersededId: "ffffffffffff", replacedById: "eeeeeeeeeeee" }],
+				coversUpToId: "raw-1",
+			}),
+		];
+
+		const projection = fullProjection(entries, "raw-1");
+
+		expect(projection.reflections.map((ref) => ref.id)).toEqual(["eeeeeeeeeeee"]);
 	});
 
 	it("still falls back to firstKeptEntryId for older compactions without the field", () => {

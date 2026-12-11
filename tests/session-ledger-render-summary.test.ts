@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { renderSummary, renderSummaryWithBudget } from "../src/session-ledger/index.js";
+import { reflectionToSummaryLine, renderSummary, renderSummaryWithBudget } from "../src/session-ledger/index.js";
 import { observation, reflection } from "./fixtures/session.js";
 
 describe("session-ledger V3 summary rendering", () => {
@@ -23,6 +23,23 @@ describe("session-ledger V3 summary rendering", () => {
 		const summary = renderSummary([ref], []);
 
 		expect(summary).toContain("## Reflections\n[eeeeeeeeeeee] User prefers source-backed memory.");
+	});
+
+	it("renders reflection lines with and without a timestamp", () => {
+		const base = {
+			id: "eeeeeeeeeeee",
+			content: "User prefers source-backed memory.",
+			supportingObservationIds: ["aaaaaaaaaaaa"],
+			tokenCount: 8,
+		};
+
+		expect(reflectionToSummaryLine(base)).toBe("[eeeeeeeeeeee] User prefers source-backed memory.");
+		expect(reflectionToSummaryLine({ ...base, timestamp: "2026-05-02 10:30" })).toBe(
+			"[eeeeeeeeeeee] 2026-05-02 10:30 User prefers source-backed memory.",
+		);
+
+		const summary = renderSummary([{ ...base, timestamp: "2026-05-02 10:30" }], []);
+		expect(summary).toContain("## Reflections\n[eeeeeeeeeeee] 2026-05-02 10:30 User prefers source-backed memory.");
 	});
 
 	it("renders V3 observations with ids, timestamps, relevance, and content", () => {
@@ -55,8 +72,12 @@ describe("session-ledger V3 summary rendering", () => {
 });
 
 describe("budgeted summary rendering", () => {
-	const reflections = ["e1", "e2", "e3"].map((id, i) => reflection(id.padEnd(12, "e"), ["aaaaaaaaaaaa"], { content: `Reflection ${i + 1} ${"r".repeat(120)}` }));
-	const observations = ["a1", "a2", "a3", "a4"].map((id, i) => observation(id.padEnd(12, "a"), { content: `Observation ${i + 1} ${"o".repeat(120)}` }));
+	const reflections = ["e1", "e2", "e3"].map((id, i) =>
+		reflection(id.padEnd(12, "e"), ["aaaaaaaaaaaa"], { content: `Reflection ${i + 1} ${"r".repeat(120)}` }),
+	);
+	const observations = ["a1", "a2", "a3", "a4"].map((id, i) =>
+		observation(id.padEnd(12, "a"), { content: `Observation ${i + 1} ${"o".repeat(120)}` }),
+	);
 
 	it("renders everything when no budget is given", () => {
 		const rendered = renderSummaryWithBudget(reflections, observations);
@@ -83,7 +104,9 @@ describe("budgeted summary rendering", () => {
 	});
 
 	it("guarantees observations at least half the budget when reflections are verbose", () => {
-		const verbose = ["e1", "e2", "e3", "e4", "e5", "e6"].map((id, i) => reflection(id.padEnd(12, "e"), ["aaaaaaaaaaaa"], { content: `Reflection ${i + 1} ${"r".repeat(400)}` }));
+		const verbose = ["e1", "e2", "e3", "e4", "e5", "e6"].map((id, i) =>
+			reflection(id.padEnd(12, "e"), ["aaaaaaaaaaaa"], { content: `Reflection ${i + 1} ${"r".repeat(400)}` }),
+		);
 		// ~225 tokens of lines: observations get >= 112 (2 lines), reflections the rest (1 line of ~105).
 		const rendered = renderSummaryWithBudget(verbose, observations, { maxTokens: 500 });
 

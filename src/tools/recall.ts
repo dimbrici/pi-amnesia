@@ -10,6 +10,7 @@ import type { Observation, Reflection } from "../session-ledger/index.js";
 import {
 	type Entry,
 	type RecalledObservation,
+	type RecalledReflection,
 	type RecallResult,
 	recallMemorySources,
 } from "../session-ledger/recall.js";
@@ -25,7 +26,12 @@ type RecallToolStatus = "ok" | "partial" | "invalid_id" | "not_found" | "no_sour
 type ObservationDetails = Pick<Observation, "id" | "content" | "timestamp" | "relevance"> & {
 	status?: "active" | "dropped";
 };
-type ReflectionDetails = Pick<Reflection, "id" | "content" | "supportingObservationIds"> & { reflectionIndex: number };
+type ReflectionDetails = Pick<Reflection, "id" | "content" | "supportingObservationIds"> & {
+	reflectionIndex: number;
+	status?: "active" | "superseded";
+	replacedById?: string;
+	supersessionReason?: string;
+};
 
 export type RecallSourceEntryDetails = {
 	id: string;
@@ -148,12 +154,19 @@ function observationDetails(observation: Observation, status?: "active" | "dropp
 	};
 }
 
-function reflectionDetails(reflection: Reflection, reflectionIndex: number): ReflectionDetails {
+function reflectionDetails(
+	reflection: Reflection,
+	reflectionIndex: number,
+	match?: RecalledReflection,
+): ReflectionDetails {
 	return {
 		id: reflection.id,
 		content: reflection.content,
 		supportingObservationIds: reflection.supportingObservationIds,
 		reflectionIndex,
+		...(match?.status ? { status: match.status } : {}),
+		...(match?.replacedById ? { replacedById: match.replacedById } : {}),
+		...(match?.supersessionReason ? { supersessionReason: match.supersessionReason } : {}),
 	};
 }
 
@@ -228,7 +241,16 @@ function friendlySourceUnavailableMessage(match: RecallMatchDetails): string {
 	return `Observation ${match.observation.id} has source entries associated, but some are unavailable on the current branch or are not source-renderable.${missing}${nonSource}`;
 }
 
+function supersessionStatusText(reflection: ReflectionDetails): string {
+	const replaced = reflection.replacedById ? `replaced by ${reflection.replacedById}` : "retracted";
+	const reason = reflection.supersessionReason ? ` (${reflection.supersessionReason})` : "";
+	return `[superseded; ${replaced}]${reason}`;
+}
+
 function reflectionLineText(reflection: ReflectionDetails): string {
+	if (reflection.status === "superseded") {
+		return `[${reflection.id}] ${reflection.content} ${supersessionStatusText(reflection)}`;
+	}
 	return `[${reflection.id}] ${reflection.content}`;
 }
 
@@ -288,7 +310,7 @@ function memoryEvidenceSections(result: Extract<RecallResult, { status: "found" 
 	}
 	if (result.reflections.length > 0) {
 		const lines = result.reflections.map((match) =>
-			reflectionLineText(reflectionDetails(match.reflection, match.reflectionRecordIndex)),
+			reflectionLineText(reflectionDetails(match.reflection, match.reflectionRecordIndex, match)),
 		);
 		sections.push(`Reflections:\n${lines.join("\n")}`);
 	}
@@ -322,7 +344,7 @@ function resultDetails(
 	includeSourceContent = true,
 ): RecallToolDetails {
 	const reflections = result.reflections.map((match) =>
-		reflectionDetails(match.reflection, match.reflectionRecordIndex),
+		reflectionDetails(match.reflection, match.reflectionRecordIndex, match),
 	);
 	const observations = result.observations.map((match) => observationMatchDetails(match, includeSourceContent));
 	const directMatches = directObservationMatches(result).map((match) =>
@@ -425,7 +447,8 @@ function observationLine(observation: ObservationDetails): string {
 }
 
 function reflectionLine(reflection: ReflectionDetails): string {
-	return alignedRow("✓ reflection", "", reflection.content);
+	const meta = reflection.status === "superseded" ? "[superseded]" : "";
+	return alignedRow("✓ reflection", meta, reflection.content);
 }
 
 function noteLine(kind: string, text: string): string {
@@ -498,6 +521,15 @@ function missingEvidenceNotes(details: RecallToolDetails, sources: RecallSourceE
 	return notes;
 }
 
+function supersededNoteRows(details: RecallToolDetails): string[] {
+	const superseded = details.reflections.filter((reflection) => reflection.status === "superseded");
+	if (superseded.length === 0) return [];
+	const described = superseded.map((reflection) =>
+		reflection.replacedById ? `replaced by ${reflection.replacedById}` : "retracted",
+	);
+	return [noteLine("superseded", described.join(", "))];
+}
+
 function noteRows(details: RecallToolDetails, sources: RecallSourceEntryDetails[]): string[] {
 	const failure = failureNoteLine(details);
 	if (failure) return [failure];
@@ -506,6 +538,7 @@ function noteRows(details: RecallToolDetails, sources: RecallSourceEntryDetails[
 	if (details.observations.some((match) => match.observation.status === "dropped")) {
 		notes.push(noteLine("dropped", "one or more observations are dropped from active memory but remain recallable"));
 	}
+	notes.push(...supersededNoteRows(details));
 	notes.push(...missingEvidenceNotes(details, sources));
 	return notes;
 }
