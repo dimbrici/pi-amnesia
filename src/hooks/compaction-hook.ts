@@ -73,6 +73,65 @@ export type CompactionCutResolution =
 	| { kind: "cut"; cut: CompactionCut; gap?: UnobservedSourceSpan; retainedTokens?: number }
 	| { kind: "delegate"; reason: string; gap: UnobservedSourceSpan };
 
+function resolveCoveredCut(entries: Entry[], firstKeptEntryId: string, cutIndex: number): CompactionCutResolution {
+	// The observer may have passed Pi's cut: a chunk that straddles it also
+	// describes source Pi is about to discard. Folding only through the cut
+	// would leave that chunk out, so fold through the coverage frontier (a
+	// kept source that an observation also describes is redundant, never
+	// lost). `foldThroughEntryId` is what a later compaction replays.
+	if (latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) > cutIndex) {
+		const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+		if (coverageMarkerId) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: coverageMarkerId } };
+	}
+	return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
+}
+
+function findCompactableCutIndex(entries: Entry[], gap: UnobservedSourceSpan): number | undefined {
+	// Only source the observer has covered inside the current compaction range
+	// can be folded. Compare source tokens, not indices: Pi's retention
+	// boundary may sit on a metadata entry (memory ledger rows carry no context
+	// tokens), and cutting one entry past it would free nothing while writing a
+	// new compaction entry every time Pi's threshold fires.
+	const rangeStart = compactionRangeStartIndex(entries);
+	if (latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) < rangeStart) return undefined;
+	const safeCutIndex = findCutPointAtOrBefore(entries, gap.firstIndex, rangeStart);
+	if (safeCutIndex <= rangeStart) return undefined;
+	const freedTokens = rawTokensAfterIndex(entries, rangeStart - 1) - rawTokensAfterIndex(entries, safeCutIndex - 1);
+	return freedTokens > 0 ? safeCutIndex : undefined;
+}
+
+function resolveRetainedCut(
+	entries: Entry[],
+	gap: UnobservedSourceSpan,
+	options: { maxRetainedTokens: number; reason?: string },
+): CompactionCutResolution {
+	// Overflow recovery must free context now; retaining more than Pi asked
+	// for risks overflowing again on the retried turn.
+	if (options.reason === "overflow") return { kind: "delegate", reason: "overflow recovery", gap };
+
+	const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+	if (!coverageMarkerId) return { kind: "delegate", reason: "no observation coverage", gap };
+
+	const safeCutIndex = findCompactableCutIndex(entries, gap);
+	if (safeCutIndex === undefined) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
+
+	const retainedTokens = rawTokensAfterIndex(entries, safeCutIndex - 1);
+	if (retainedTokens > options.maxRetainedTokens) {
+		return {
+			kind: "delegate",
+			reason: `retaining ~${retainedTokens.toLocaleString()} tokens exceeds the ~${options.maxRetainedTokens.toLocaleString()}-token budget`,
+			gap,
+		};
+	}
+
+	return {
+		kind: "cut",
+		cut: { firstKeptEntryId: entries[safeCutIndex].id, foldThroughEntryId: coverageMarkerId },
+		gap,
+		retainedTokens,
+	};
+}
+
 /**
  * Decide where this compaction cuts.
  *
@@ -97,55 +156,8 @@ export function resolveCompactionCut(
 	if (cutIndex === -1) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
 
 	const gap = unobservedSourceSpanBefore(entries, cutIndex);
-	if (!gap) {
-		// The observer may have passed Pi's cut: a chunk that straddles it also
-		// describes source Pi is about to discard. Folding only through the cut
-		// would leave that chunk out, so fold through the coverage frontier (a
-		// kept source that an observation also describes is redundant, never
-		// lost). `foldThroughEntryId` is what a later compaction replays.
-		if (latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) > cutIndex) {
-			const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
-			if (coverageMarkerId) return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: coverageMarkerId } };
-		}
-		return { kind: "cut", cut: { firstKeptEntryId, foldThroughEntryId: firstKeptEntryId } };
-	}
-
-	// Overflow recovery must free context now; retaining more than Pi asked
-	// for risks overflowing again on the retried turn.
-	if (options.reason === "overflow") return { kind: "delegate", reason: "overflow recovery", gap };
-
-	const coverageMarkerId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
-	if (!coverageMarkerId) return { kind: "delegate", reason: "no observation coverage", gap };
-
-	// Only source the observer has covered inside the current compaction range
-	// can be folded. Compare source tokens, not indices: Pi's retention
-	// boundary may sit on a metadata entry (memory ledger rows carry no context
-	// tokens), and cutting one entry past it would free nothing while writing a
-	// new compaction entry every time Pi's threshold fires.
-	const rangeStart = compactionRangeStartIndex(entries);
-	const coverageIndex = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
-	if (coverageIndex < rangeStart) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
-
-	const safeCutIndex = findCutPointAtOrBefore(entries, gap.firstIndex, rangeStart);
-	if (safeCutIndex <= rangeStart) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
-	const freedTokens = rawTokensAfterIndex(entries, rangeStart - 1) - rawTokensAfterIndex(entries, safeCutIndex - 1);
-	if (freedTokens <= 0) return { kind: "delegate", reason: "nothing observed can be compacted", gap };
-
-	const retainedTokens = rawTokensAfterIndex(entries, safeCutIndex - 1);
-	if (retainedTokens > options.maxRetainedTokens) {
-		return {
-			kind: "delegate",
-			reason: `retaining ~${retainedTokens.toLocaleString()} tokens exceeds the ~${options.maxRetainedTokens.toLocaleString()}-token budget`,
-			gap,
-		};
-	}
-
-	return {
-		kind: "cut",
-		cut: { firstKeptEntryId: entries[safeCutIndex].id, foldThroughEntryId: coverageMarkerId },
-		gap,
-		retainedTokens,
-	};
+	if (!gap) return resolveCoveredCut(entries, firstKeptEntryId, cutIndex);
+	return resolveRetainedCut(entries, gap, options);
 }
 
 function gapLabel(gap: UnobservedSourceSpan): string {
@@ -173,6 +185,147 @@ function debugContext(runtime: Runtime, ctx: ExtensionContext): DebugLogContext 
 	};
 }
 
+function notifyCompaction(ctx: ExtensionContext, message: string, level: "info" | "warning"): void {
+	if (ctx.hasUI) ctx.ui.notify(message, level);
+}
+
+function canRunCompactionCatchUp(runtime: Runtime, entries: Entry[]): boolean {
+	return (
+		runtime.config.compactionCatchUpMaxChunks > 0 &&
+		!runtime.consolidationInFlight &&
+		latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED) !== undefined
+	);
+}
+
+async function maybeCatchUpBeforeCompaction(options: {
+	pi: ExtensionAPI;
+	event: SessionBeforeCompactEvent;
+	ctx: ExtensionContext;
+	runtime: Runtime;
+	entries: Entry[];
+	resolution: CompactionCutResolution;
+	firstKeptEntryId: string;
+	maxRetainedTokens: number;
+	reason?: string;
+}): Promise<{ entries: Entry[]; resolution: CompactionCutResolution }> {
+	const { pi, event, ctx, runtime, entries, resolution, firstKeptEntryId, maxRetainedTokens, reason } = options;
+	// The background observer is behind Pi's cut. Rather than retaining the
+	// tail or handing the whole range to Pi's native summarizer, observe the
+	// gap now: Pi waits for this hook, so the memory model has the server to
+	// itself, and observations are durable where a native summary is not.
+	if (!resolution.gap || !canRunCompactionCatchUp(runtime, entries)) {
+		return { entries, resolution };
+	}
+	const catchUp = await catchUpObserver({
+		pi,
+		runtime,
+		ctx,
+		entries,
+		gap: resolution.gap,
+		maxChunks: runtime.config.compactionCatchUpMaxChunks,
+		signal: event.signal,
+	});
+	debugLog("compaction.catch_up", {
+		...catchUp,
+		gapEntries: resolution.gap.entryCount,
+		gapTokens: resolution.gap.tokens,
+	});
+	if (catchUp.chunksRecorded <= 0) return { entries, resolution };
+	const updatedEntries = (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? entries;
+	return {
+		entries: updatedEntries,
+		resolution: resolveCompactionCut(updatedEntries, firstKeptEntryId, { maxRetainedTokens, reason }),
+	};
+}
+
+function checkRetainedPlusSummaryBudget(
+	resolution: Extract<CompactionCutResolution, { kind: "cut" }>,
+	summary: string,
+	maxRetainedTokens: number,
+): CompactionCutResolution {
+	// A moved cut keeps the unobserved tail AND adds the rendered memory on
+	// top of it. Both must fit the budget, or Pi's threshold fires again
+	// right after this compaction and the next hook call can only delegate.
+	if (!resolution.gap || resolution.retainedTokens === undefined) return resolution;
+	const summaryTokens = estimateStringTokens(summary);
+	if (resolution.retainedTokens + summaryTokens <= maxRetainedTokens) return resolution;
+	return {
+		kind: "delegate",
+		gap: resolution.gap,
+		reason: `retaining ~${resolution.retainedTokens.toLocaleString()} tokens plus a ~${summaryTokens.toLocaleString()}-token memory summary exceeds the ~${maxRetainedTokens.toLocaleString()}-token budget`,
+	};
+}
+
+function renderCutMemory(options: {
+	entries: Entry[];
+	resolution: Extract<CompactionCutResolution, { kind: "cut" }>;
+	runtime: Runtime;
+	ctx: ExtensionContext;
+	summaryMaxTokens: number;
+	maxRetainedTokens: number;
+	files: ReturnType<typeof mergeFileLists>;
+}): {
+	projection: ReturnType<typeof buildCompactionProjection>;
+	summary: string;
+	resolution: CompactionCutResolution;
+} {
+	const { entries, resolution, runtime, ctx, summaryMaxTokens, maxRetainedTokens, files } = options;
+	const projection = buildCompactionProjection(entries, resolution.cut.foldThroughEntryId, {
+		observationsPoolMaxTokens: observationsPoolMaxTokens(runtime),
+	});
+	const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, {
+		maxTokens: summaryMaxTokens,
+		files,
+	});
+	let summary = rendered.text;
+	// A summary that kept no record would replace older context with only
+	// instructions and an omission notice. Decline instead, so Pi's native
+	// summarizer preserves the facts.
+	const hadRecords = projection.reflections.length + projection.observations.length > 0;
+	if (hadRecords && rendered.reflections.length + rendered.observations.length === 0) {
+		debugLog("compaction.summary_budget_empty", {
+			summaryMaxTokens,
+			reflections: projection.reflections.length,
+			observations: projection.observations.length,
+		});
+		notifyCompaction(
+			ctx,
+			`Observational memory: no memory record fits the ~${summaryMaxTokens.toLocaleString()}-token summary budget; delegating to Pi's native summarizer`,
+			"warning",
+		);
+		summary = "";
+	}
+	return {
+		projection,
+		summary,
+		resolution: checkRetainedPlusSummaryBudget(resolution, summary, maxRetainedTokens),
+	};
+}
+
+function logObserverBehind(
+	firstKeptEntryId: string,
+	resolution: CompactionCutResolution,
+	summary: string,
+	maxRetainedTokens: number,
+): void {
+	if (!resolution.gap) return;
+	debugLog("compaction.observer_behind", {
+		proposedFirstKeptEntryId: firstKeptEntryId,
+		unobservedEntries: resolution.gap.entryCount,
+		unobservedTokens: resolution.gap.tokens,
+		outcome: resolution.kind,
+		...(resolution.kind === "cut"
+			? {
+					firstKeptEntryId: resolution.cut.firstKeptEntryId,
+					foldThroughEntryId: resolution.cut.foldThroughEntryId,
+					retainedTokens: resolution.retainedTokens,
+					summaryTokens: estimateStringTokens(summary),
+					maxRetainedTokens,
+				}
+			: { reason: resolution.reason }),
+	});
+}
+
 async function handleCompaction(
 	pi: ExtensionAPI,
 	event: SessionBeforeCompactEvent,
@@ -181,117 +334,55 @@ async function handleCompaction(
 ) {
 	const { preparation, branchEntries } = event;
 	const { firstKeptEntryId, tokensBefore } = preparation;
-	let entries = branchEntries as Entry[];
 	const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : undefined;
 	const maxRetainedTokens = resolveCompactionMaxRetainedTokens(runtime.config, contextWindow);
 	const summaryMaxTokens = resolveCompactionSummaryMaxTokens(runtime.config, contextWindow);
 	const reason = (event as { reason?: string }).reason;
-	let resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
+	const initialEntries = branchEntries as Entry[];
+	const initialResolution = resolveCompactionCut(initialEntries, firstKeptEntryId, { maxRetainedTokens, reason });
 
-	// The background observer is behind Pi's cut. Rather than retaining the
-	// tail or handing the whole range to Pi's native summarizer, observe the
-	// gap now: Pi waits for this hook, so the memory model has the server to
-	// itself, and observations are durable where a native summary is not.
-	if (
-		resolution.gap &&
-		runtime.config.compactionCatchUpMaxChunks > 0 &&
-		!runtime.consolidationInFlight &&
-		latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED) !== undefined
-	) {
-		const catchUp = await catchUpObserver({
-			pi,
-			runtime,
-			ctx,
-			entries,
-			gap: resolution.gap,
-			maxChunks: runtime.config.compactionCatchUpMaxChunks,
-			signal: event.signal,
-		});
-		debugLog("compaction.catch_up", {
-			...catchUp,
-			gapEntries: resolution.gap.entryCount,
-			gapTokens: resolution.gap.tokens,
-		});
-		if (catchUp.chunksRecorded > 0) {
-			entries = (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? entries;
-			resolution = resolveCompactionCut(entries, firstKeptEntryId, { maxRetainedTokens, reason });
-		}
-	}
+	const caughtUp = await maybeCatchUpBeforeCompaction({
+		pi,
+		event,
+		ctx,
+		runtime,
+		entries: initialEntries,
+		resolution: initialResolution,
+		firstKeptEntryId,
+		maxRetainedTokens,
+		reason,
+	});
+	const entries = caughtUp.entries;
+	let resolution = caughtUp.resolution;
 
-	let projection: ReturnType<typeof buildCompactionProjection> | undefined;
-	let summary = "";
 	// Files read/modified: Pi's own lists for the range being compacted plus the
 	// previous compaction's (Pi ignores details written by a hook).
 	const files = mergeFileLists(preparation.fileOps, previousFileLists(entries));
+	let projection: ReturnType<typeof buildCompactionProjection> | undefined;
+	let summary = "";
 	if (resolution.kind === "cut") {
-		projection = buildCompactionProjection(entries, resolution.cut.foldThroughEntryId, {
-			observationsPoolMaxTokens: observationsPoolMaxTokens(runtime),
-		});
-		const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, {
-			maxTokens: summaryMaxTokens,
+		const rendered = renderCutMemory({
+			entries,
+			resolution,
+			runtime,
+			ctx,
+			summaryMaxTokens,
+			maxRetainedTokens,
 			files,
 		});
-		summary = rendered.text;
-		// A summary that kept no record would replace older context with only
-		// instructions and an omission notice. Decline instead, so Pi's native
-		// summarizer preserves the facts.
-		const hadRecords = projection.reflections.length + projection.observations.length > 0;
-		if (hadRecords && rendered.reflections.length + rendered.observations.length === 0) {
-			debugLog("compaction.summary_budget_empty", {
-				summaryMaxTokens,
-				reflections: projection.reflections.length,
-				observations: projection.observations.length,
-			});
-			if (ctx.hasUI) {
-				ctx.ui.notify(
-					`Observational memory: no memory record fits the ~${summaryMaxTokens.toLocaleString()}-token summary budget; delegating to Pi's native summarizer`,
-					"warning",
-				);
-			}
-			summary = "";
-		}
-
-		// A moved cut keeps the unobserved tail AND adds the rendered memory on
-		// top of it. Both must fit the budget, or Pi's threshold fires again
-		// right after this compaction and the next hook call can only delegate.
-		if (resolution.gap && resolution.retainedTokens !== undefined) {
-			const summaryTokens = estimateStringTokens(summary);
-			const afterTokens = resolution.retainedTokens + summaryTokens;
-			if (afterTokens > maxRetainedTokens) {
-				resolution = {
-					kind: "delegate",
-					gap: resolution.gap,
-					reason: `retaining ~${resolution.retainedTokens.toLocaleString()} tokens plus a ~${summaryTokens.toLocaleString()}-token memory summary exceeds the ~${maxRetainedTokens.toLocaleString()}-token budget`,
-				};
-			}
-		}
+		projection = rendered.projection;
+		summary = rendered.summary;
+		resolution = rendered.resolution;
 	}
 
-	if (resolution.gap) {
-		debugLog("compaction.observer_behind", {
-			proposedFirstKeptEntryId: firstKeptEntryId,
-			unobservedEntries: resolution.gap.entryCount,
-			unobservedTokens: resolution.gap.tokens,
-			outcome: resolution.kind,
-			...(resolution.kind === "cut"
-				? {
-						firstKeptEntryId: resolution.cut.firstKeptEntryId,
-						foldThroughEntryId: resolution.cut.foldThroughEntryId,
-						retainedTokens: resolution.retainedTokens,
-						summaryTokens: estimateStringTokens(summary),
-						maxRetainedTokens,
-					}
-				: { reason: resolution.reason }),
-		});
-	}
+	logObserverBehind(firstKeptEntryId, resolution, summary, maxRetainedTokens);
 
 	if (resolution.kind === "delegate") {
-		if (ctx.hasUI) {
-			ctx.ui.notify(
-				`Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut and they cannot be retained (${resolution.reason}); delegating to Pi's native summarizer`,
-				"warning",
-			);
-		}
+		notifyCompaction(
+			ctx,
+			`Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut and they cannot be retained (${resolution.reason}); delegating to Pi's native summarizer`,
+			"warning",
+		);
 		// Decline ownership so Pi's native summarizer preserves the pre-cut context.
 		return undefined;
 	}
@@ -301,8 +392,9 @@ async function handleCompaction(
 		return undefined;
 	}
 
-	if (resolution.gap && ctx.hasUI) {
-		ctx.ui.notify(
+	if (resolution.gap) {
+		notifyCompaction(
+			ctx,
 			`Observational memory: observer has not reached ${gapLabel(resolution.gap)} before the compaction cut; keeping them in context until they are observed`,
 			"info",
 		);

@@ -180,6 +180,15 @@ export function workerThinkingLevel(runtime: Runtime, resolved: ResolvedModel) {
 	return runtime.config.model?.thinking ?? "low";
 }
 
+function notifyWorker(runtime: Runtime, ctx: ConsolidationCtx, message: string): void {
+	if (shouldNotifyWorker(runtime, ctx)) ctx.ui?.notify(message, "info");
+}
+
+function positiveContextWindow(model: unknown): number | undefined {
+	const window = (model as { contextWindow?: unknown } | undefined)?.contextWindow;
+	return typeof window === "number" && window > 0 ? window : undefined;
+}
+
 /**
  * Context window the observer chunk is sized against. The chunk is serialized
  * once and reused verbatim if the run falls back mid-call, so cap it to the
@@ -196,12 +205,9 @@ export function observerChunkContextWindow(
 	const primary = (resolved.model as { contextWindow?: number } | undefined)?.contextWindow;
 	const fallback = runtime.config.fallbackModel;
 	if (!fallback) return primary;
-	const fallbackModel = ctx.modelRegistry.find?.(fallback.provider, fallback.id) as
-		| { contextWindow?: number }
-		| undefined;
-	const usablePrimary = typeof primary === "number" && primary > 0 ? primary : undefined;
-	const fallbackWindow = fallbackModel?.contextWindow;
-	const usableFallback = typeof fallbackWindow === "number" && fallbackWindow > 0 ? fallbackWindow : undefined;
+	const fallbackModel = ctx.modelRegistry.find?.(fallback.provider, fallback.id);
+	const usablePrimary = positiveContextWindow(resolved.model);
+	const usableFallback = positiveContextWindow(fallbackModel);
 	if (usablePrimary === undefined) return usableFallback;
 	if (usableFallback === undefined) return usablePrimary;
 	return Math.min(usablePrimary, usableFallback);
@@ -212,6 +218,51 @@ export type ModelResolver = {
 	/** Resolve the configured fallback, caching it for the rest of the pass. */
 	resolveFallback: (stage: ConsolidationPhase) => Promise<ResolvedModel | undefined>;
 };
+
+function toResolveCtx(ctx: ConsolidationCtx): ResolveCtx {
+	return {
+		model: ctx.model,
+		modelRegistry: ctx.modelRegistry,
+		hasUI: ctx.hasUI,
+		ui: ctx.ui,
+	};
+}
+
+function notifyModelUnavailable(
+	runtime: Runtime,
+	ctx: ConsolidationCtx,
+	stage: ConsolidationPhase,
+	reason: string,
+): void {
+	debugLog(`${stage}.model_unavailable`, { reason });
+	if (!runtime.resolveFailureNotified && ctx.hasUI && ctx.ui) {
+		ctx.ui.notify(`Observational memory: ${stage} skipped — ${reason}`, "warning");
+		runtime.resolveFailureNotified = true;
+	}
+}
+
+async function resolveFallbackCandidate(
+	runtime: Runtime,
+	ctx: ConsolidationCtx,
+	stage: ConsolidationPhase,
+): Promise<ResolvedModel | undefined> {
+	const resolveFallbackModel = runtime.resolveFallbackModel;
+	if (typeof resolveFallbackModel !== "function") {
+		debugLog(`${stage}.fallback_unavailable`, { reason: "runtime exposes no resolveFallbackModel" });
+		return undefined;
+	}
+	const result = await resolveFallbackModel.call(runtime, toResolveCtx(ctx));
+	if (!result.ok) {
+		debugLog(`${stage}.fallback_unavailable`, { reason: result.reason });
+		return undefined;
+	}
+	const resolved = workerHeadersFor(ctx, { ...result, fallbackUsed: true });
+	debugLog(`${stage}.fallback_active`, {
+		provider: (resolved.model as { provider?: string })?.provider,
+		id: (resolved.model as { id?: string })?.id,
+	});
+	return resolved;
+}
 
 export function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): ModelResolver {
 	let cached: ResolveResult | undefined;
@@ -224,52 +275,39 @@ export function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): Mode
 			runtime.resolveFailureNotified = false;
 			return fallbackActive;
 		}
-		cached ??= await runtime.resolveModel({
-			model: ctx.model,
-			modelRegistry: ctx.modelRegistry,
-			hasUI: ctx.hasUI,
-			ui: ctx.ui,
-		});
+		cached ??= await runtime.resolveModel(toResolveCtx(ctx));
 		if (cached.ok) {
 			runtime.resolveFailureNotified = false;
 			return workerHeadersFor(ctx, cached);
 		}
-		debugLog(`${stage}.model_unavailable`, { reason: cached.reason });
-		if (!runtime.resolveFailureNotified && ctx.hasUI && ctx.ui) {
-			ctx.ui.notify(`Observational memory: ${stage} skipped — ${cached.reason}`, "warning");
-			runtime.resolveFailureNotified = true;
-		}
+		notifyModelUnavailable(runtime, ctx, stage, cached.reason);
 		return undefined;
 	};
 
 	const resolveFallback = async (stage: ConsolidationPhase): Promise<ResolvedModel | undefined> => {
 		if (fallbackActive) return fallbackActive;
-		const resolveFallbackModel = runtime.resolveFallbackModel;
-		if (typeof resolveFallbackModel !== "function") {
-			debugLog(`${stage}.fallback_unavailable`, { reason: "runtime exposes no resolveFallbackModel" });
-			return undefined;
-		}
-		const resolvedCtx: ResolveCtx = {
-			model: ctx.model,
-			modelRegistry: ctx.modelRegistry,
-			hasUI: ctx.hasUI,
-			ui: ctx.ui,
-		};
-		const result = await resolveFallbackModel.call(runtime, resolvedCtx);
-		if (!result.ok) {
-			debugLog(`${stage}.fallback_unavailable`, { reason: result.reason });
-			return undefined;
-		}
-		const resolved = workerHeadersFor(ctx, { ...result, fallbackUsed: true });
-		fallbackActive = resolved;
-		debugLog(`${stage}.fallback_active`, {
-			provider: (resolved.model as { provider?: string })?.provider,
-			id: (resolved.model as { id?: string })?.id,
-		});
-		return resolved;
+		fallbackActive = await resolveFallbackCandidate(runtime, ctx, stage);
+		return fallbackActive;
 	};
 
 	return { resolve, resolveFallback };
+}
+
+function notifyFallbackRetry(
+	ctx: ConsolidationCtx,
+	stage: ConsolidationPhase,
+	fallback: ResolvedModel,
+	primaryError: unknown,
+): void {
+	const message = primaryError instanceof Error ? primaryError.message : String(primaryError);
+	debugLog(`${stage}.fallback_retry`, {
+		primaryError: message,
+		provider: (fallback.model as { provider?: string })?.provider,
+		id: (fallback.model as { id?: string })?.id,
+	});
+	if (ctx.hasUI && ctx.ui) {
+		ctx.ui.notify(`Observational memory: ${stage} failed (${message}); retrying with fallback model`, "warning");
+	}
 }
 
 /**
@@ -292,19 +330,10 @@ export async function runStageWithFallback<T>(
 	} catch (primaryError) {
 		// An aborted run (consolidateWhenIdle yielding to the session) is not a
 		// model failure: retrying with the fallback would defeat the abort.
-		if (signal?.aborted) throw primaryError;
-		if (resolved.fallbackUsed === true) throw primaryError;
+		if (signal?.aborted || resolved.fallbackUsed === true) throw primaryError;
 		const fallback = await resolver.resolveFallback(stage);
 		if (!fallback) throw primaryError;
-		const message = primaryError instanceof Error ? primaryError.message : String(primaryError);
-		debugLog(`${stage}.fallback_retry`, {
-			primaryError: message,
-			provider: (fallback.model as { provider?: string })?.provider,
-			id: (fallback.model as { id?: string })?.id,
-		});
-		if (ctx.hasUI && ctx.ui) {
-			ctx.ui.notify(`Observational memory: ${stage} failed (${message}); retrying with fallback model`, "warning");
-		}
+		notifyFallbackRetry(ctx, stage, fallback, primaryError);
 		return await work(fallback);
 	}
 }
@@ -318,47 +347,55 @@ export type ConsolidationTriggerHooks = {
 	afterIdleConsolidation?: (ctx: unknown) => void;
 };
 
+function isIdleMode(runtime: Runtime, ctx: ConsolidationCtx): boolean {
+	runtime.ensureConfig(ctx.cwd);
+	return runtime.config.consolidateWhenIdle === true;
+}
+
+function handleAgentStart(pi: ExtensionAPI, runtime: Runtime, ctx: ConsolidationCtx): void {
+	if (!isIdleMode(runtime, ctx)) {
+		maybeLaunchConsolidation(pi, runtime, ctx);
+		return;
+	}
+	// The session model is about to be called: get memory workers off the
+	// shared server. Coverage markers are only appended on success, so an
+	// aborted run simply retries after the next settled event.
+	if (runtime.abortConsolidation?.()) {
+		debugLog("consolidation.aborted", { reason: "agent_start" });
+		notifyWorker(
+			runtime,
+			ctx,
+			"Observational memory: memory workers paused while the agent runs (consolidateWhenIdle)",
+		);
+	}
+}
+
+function handleAgentSettled(
+	pi: ExtensionAPI,
+	runtime: Runtime,
+	ctx: ConsolidationCtx,
+	hooks: ConsolidationTriggerHooks,
+): void {
+	if (!isIdleMode(runtime, ctx)) return;
+	const launched = maybeLaunchConsolidation(pi, runtime, ctx);
+	if (!hooks.afterIdleConsolidation) return;
+	if (!launched) {
+		hooks.afterIdleConsolidation(ctx);
+		return;
+	}
+	void launched.finally(() => hooks.afterIdleConsolidation?.(ctx));
+}
+
 export function registerConsolidationTrigger(
 	pi: ExtensionAPI,
 	runtime: Runtime,
 	hooks: ConsolidationTriggerHooks = {},
 ): void {
-	const idleMode = (ctx: ConsolidationCtx): boolean => {
-		runtime.ensureConfig(ctx.cwd);
-		return runtime.config.consolidateWhenIdle === true;
-	};
-
-	pi.on("agent_start", (_event: unknown, ctx: ConsolidationCtx) => {
-		if (!idleMode(ctx)) {
-			maybeLaunchConsolidation(pi, runtime, ctx);
-			return;
-		}
-		// The session model is about to be called: get memory workers off the
-		// shared server. Coverage markers are only appended on success, so an
-		// aborted run simply retries after the next settled event.
-		if (runtime.abortConsolidation?.()) {
-			debugLog("consolidation.aborted", { reason: "agent_start" });
-			if (shouldNotifyWorker(runtime, ctx))
-				ctx.ui?.notify(
-					"Observational memory: memory workers paused while the agent runs (consolidateWhenIdle)",
-					"info",
-				);
-		}
-	});
+	pi.on("agent_start", (_event: unknown, ctx: ConsolidationCtx) => handleAgentStart(pi, runtime, ctx));
 	pi.on("turn_end", (_event: unknown, ctx: ConsolidationCtx) => {
-		if (idleMode(ctx)) return;
-		maybeLaunchConsolidation(pi, runtime, ctx);
+		if (!isIdleMode(runtime, ctx)) maybeLaunchConsolidation(pi, runtime, ctx);
 	});
-	pi.on("agent_settled", (_event: unknown, ctx: ConsolidationCtx) => {
-		if (!idleMode(ctx)) return;
-		const launched = maybeLaunchConsolidation(pi, runtime, ctx);
-		if (!hooks.afterIdleConsolidation) return;
-		if (!launched) {
-			hooks.afterIdleConsolidation(ctx);
-			return;
-		}
-		void launched.finally(() => hooks.afterIdleConsolidation?.(ctx));
-	});
+	pi.on("agent_settled", (_event: unknown, ctx: ConsolidationCtx) => handleAgentSettled(pi, runtime, ctx, hooks));
 }
 
 function debugSessionMetadata(ctx: ConsolidationCtx): { sessionId?: string; sessionFile?: string } {
@@ -420,6 +457,23 @@ function wasAborted(runtime: Runtime): boolean {
 	return consolidationSignal(runtime)?.aborted === true;
 }
 
+async function runGuardedStage<T>(
+	runtime: Runtime,
+	ctx: ConsolidationCtx,
+	phase: ConsolidationPhase,
+	work: () => Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false }> {
+	runtime.consolidationPhase = phase;
+	try {
+		const value = await work();
+		return wasAborted(runtime) ? { ok: false } : { ok: true, value };
+	} catch (error) {
+		if (wasAborted(runtime)) return { ok: false };
+		debugLog(`${phase}.error`, { errorMessage: runtime.recordConsolidationStageError(ctx, phase, error) });
+		return { ok: false };
+	}
+}
+
 export async function runConsolidationPipeline(
 	pi: ExtensionAPI,
 	runtime: Runtime,
@@ -427,43 +481,205 @@ export async function runConsolidationPipeline(
 ): Promise<void> {
 	const resolver = makeModelResolver(runtime, ctx);
 
-	runtime.consolidationPhase = "observer";
-	try {
-		const observerOutcome = await runObserverStage(pi, runtime, ctx, resolver);
-		if (observerOutcome === "abort") return;
-	} catch (error) {
-		if (wasAborted(runtime)) return;
-		debugLog("observer.error", { errorMessage: runtime.recordConsolidationStageError(ctx, "observer", error) });
-		return;
-	}
-	if (wasAborted(runtime)) return;
+	const observer = await runGuardedStage(runtime, ctx, "observer", () => runObserverStage(pi, runtime, ctx, resolver));
+	if (!observer.ok || observer.value === "abort") return;
 
-	runtime.consolidationPhase = "reflector";
-	let reflectorResult: ReflectorStageResult;
-	try {
-		reflectorResult = await runReflectorStage(pi, runtime, ctx, resolver);
-		if (reflectorResult.outcome === "abort") return;
-	} catch (error) {
-		if (wasAborted(runtime)) return;
-		debugLog("reflector.error", { errorMessage: runtime.recordConsolidationStageError(ctx, "reflector", error) });
-		return;
-	}
-	if (wasAborted(runtime)) return;
+	const reflector = await runGuardedStage(runtime, ctx, "reflector", () =>
+		runReflectorStage(pi, runtime, ctx, resolver),
+	);
+	if (!reflector.ok || reflector.value.outcome === "abort") return;
 
-	runtime.consolidationPhase = "dropper";
-	try {
-		await runDropperStage(
+	await runGuardedStage(runtime, ctx, "dropper", () =>
+		runDropperStage(
 			pi,
 			runtime,
 			ctx,
 			resolver,
-			reflectorResult.sameRunReflections,
-			reflectorResult.effectiveReflectionCoverageId,
-		);
-	} catch (error) {
-		if (wasAborted(runtime)) return;
-		debugLog("dropper.error", { errorMessage: runtime.recordConsolidationStageError(ctx, "dropper", error) });
+			reflector.value.sameRunReflections,
+			reflector.value.effectiveReflectionCoverageId,
+		),
+	);
+}
+
+async function resolveStageModel(
+	runtime: Runtime,
+	resolver: ModelResolver,
+	stage: ConsolidationPhase,
+): Promise<ResolvedModel | undefined> {
+	const resolved = await resolver.resolve(stage);
+	if (!resolved) return undefined;
+	if (wasAborted(runtime)) {
+		debugLog(`${stage}.aborted`, {});
+		return undefined;
 	}
+	return resolved;
+}
+
+function shouldBackoffObserverEmpty(
+	runtime: Runtime,
+	sessionIdentity: string | undefined,
+	coverageId: string | undefined,
+	tokens: number,
+): boolean {
+	// Deliberate-empty backoff (#23): an intentional "nothing to record" verdict
+	// must not re-fire the observer every turn over the same span. Retry only
+	// after another observeAfterTokens worth of new source tokens arrives, and
+	// drop the backoff as soon as coverage advances.
+	const backoff = runtime.observerEmptyBackoff;
+	if (!backoff) return false;
+	const resumeAtTokens = backoff.tokensAtEmpty + runtime.config.observeAfterTokens;
+	if (sessionIdentity !== backoff.sessionIdentity || coverageId !== backoff.coverageId || tokens >= resumeAtTokens) {
+		runtime.observerEmptyBackoff = undefined;
+		return false;
+	}
+	debugLog("observer.empty_backoff", { tokens, resumeAtTokens });
+	return true;
+}
+
+type PreparedObserverChunk = {
+	chunk: string;
+	sourceEntryIds: string[];
+	chunkTokens: number;
+	coversUpToId: string;
+	priorReflections: string[];
+	priorObservations: string[];
+	omittedReflections: number;
+	omittedObservations: number;
+};
+
+function prepareObserverChunk(
+	runtime: Runtime,
+	entries: Entry[],
+	contextWindow: number | undefined,
+	tokens: number,
+): PreparedObserverChunk | undefined {
+	const lastCoverageIdx = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
+	const backlogEntries = sourceEntriesAfter(entries, lastCoverageIdx);
+	// Budget the text that is actually sent to the observer, including source
+	// labels and rendered message content. Complete entries are kept intact.
+	// Only a first entry that cannot fit by itself is represented by a clearly
+	// marked head/tail excerpt; the original ledger entry remains untouched.
+	const maxChunkTokens = resolveObserverChunkMaxTokens(runtime.config, contextWindow);
+	const {
+		text: chunk,
+		sourceEntryIds,
+		estimatedTokens: chunkTokens,
+		truncatedSourceEntryIds,
+	} = serializeSourceAddressedBranchEntries(backlogEntries, { maxTokens: maxChunkTokens });
+	const coversUpToId = sourceEntryIds.at(-1);
+	if (!chunk.trim() || !coversUpToId) return undefined;
+
+	if (sourceEntryIds.length < backlogEntries.length || truncatedSourceEntryIds.length > 0) {
+		debugLog("observer.chunk_capped", {
+			maxChunkTokens,
+			backlogEntries: backlogEntries.length,
+			backlogTokens: tokens,
+			chunkEntries: sourceEntryIds.length,
+			chunkTokens,
+			truncatedSourceEntryIds,
+		});
+	}
+
+	const fullMemory = fullProjection(entries);
+	const memory = boundWorkerMemory(
+		fullMemory.reflections,
+		fullMemory.observations,
+		resolveWorkerMemoryMaxTokens(runtime.config, contextWindow),
+	);
+	return {
+		chunk,
+		sourceEntryIds,
+		chunkTokens,
+		coversUpToId,
+		priorReflections: memory.reflections.map(reflectionToSummaryLine),
+		priorObservations: memory.observations.map(observationToSummaryLine),
+		omittedReflections: memory.omittedReflections,
+		omittedObservations: memory.omittedObservations,
+	};
+}
+
+function persistPartialObserverBatch(
+	pi: ExtensionAPI,
+	runtime: Runtime,
+	error: ObserverStreamError,
+	chunkCoversUpToId: string,
+): void {
+	if (!error.partial) return;
+	const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
+	if (!partialData) return;
+	debugLog("observer.partial", {
+		count: error.partial.observations.length,
+		coversUpToId: error.partial.coversUpToId,
+		chunkCoversUpToId,
+	});
+	appendEntry(pi, OM_OBSERVATIONS_RECORDED, partialData);
+	runtime.observerEmptyBackoff = undefined;
+}
+
+function handleObserverError(options: {
+	pi: ExtensionAPI;
+	runtime: Runtime;
+	ctx: ConsolidationCtx;
+	error: unknown;
+	coversUpToId: string;
+}): StageOutcome {
+	const { pi, runtime, ctx, error, coversUpToId } = options;
+	if (wasAborted(runtime)) {
+		debugLog("observer.aborted", { coversUpToId });
+		return "abort";
+	}
+	if (error instanceof ObserverStreamError) {
+		// API/stream failure is not a clean empty (#32): surface it as a real
+		// failure instead of the "no observations" path. Coverage stays put,
+		// except for a partial run: its recorded batch is kept, but the marker
+		// only claims entries up to the last one a recorded observation cites.
+		persistPartialObserverBatch(pi, runtime, error, coversUpToId);
+		runtime.recordConsolidationStageError(ctx, "observer", error);
+		return "abort";
+	}
+	throw error;
+}
+
+function recordObserverOutcome(options: {
+	pi: ExtensionAPI;
+	runtime: Runtime;
+	ctx: ConsolidationCtx;
+	observations: Observation[] | undefined;
+	coversUpToId: string;
+	sessionIdentity: string | undefined;
+	coverageId: string | undefined;
+	tokens: number;
+}): StageOutcome {
+	const { pi, runtime, ctx, observations, coversUpToId, sessionIdentity, coverageId, tokens } = options;
+	if (!observations || observations.length === 0) {
+		// Deliberate empty: routine info, not a warning, and back off re-fires
+		// over the same span (#23).
+		debugLog("observer.empty", { coversUpToId });
+		runtime.observerEmptyBackoff = { sessionIdentity, coverageId, tokensAtEmpty: tokens };
+		notifyWorker(
+			runtime,
+			ctx,
+			"Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
+		);
+		return "continue";
+	}
+	runtime.observerEmptyBackoff = undefined;
+
+	const data = buildObservationsRecordedData(observations, coversUpToId);
+	if (!data) return "continue";
+	debugLog("observer.records", {
+		count: observations.length,
+		observationTokens: observations.reduce((sum, observation) => sum + observation.tokenCount, 0),
+		coversUpToId,
+	});
+	appendEntry(pi, OM_OBSERVATIONS_RECORDED, data);
+	debugLog("observer.appended", { count: observations.length, coversUpToId });
+	notifyWorker(
+		runtime,
+		ctx,
+		`Observational memory: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`,
+	);
+	return "continue";
 }
 
 async function runObserverStage(
@@ -484,78 +700,27 @@ async function runObserverStage(
 	const sessionMetadata = debugSessionMetadata(ctx);
 	const sessionIdentity = sessionMetadata.sessionId ?? sessionMetadata.sessionFile;
 	const coverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
-
-	// Deliberate-empty backoff (#23): an intentional "nothing to record" verdict
-	// must not re-fire the observer every turn over the same span. Retry only
-	// after another observeAfterTokens worth of new source tokens arrives, and
-	// drop the backoff as soon as coverage advances.
-	const backoff = runtime.observerEmptyBackoff;
-	if (backoff) {
-		if (
-			sessionIdentity !== backoff.sessionIdentity ||
-			coverageId !== backoff.coverageId ||
-			tokens >= backoff.tokensAtEmpty + runtime.config.observeAfterTokens
-		) {
-			runtime.observerEmptyBackoff = undefined;
-		} else {
-			debugLog("observer.empty_backoff", {
-				tokens,
-				resumeAtTokens: backoff.tokensAtEmpty + runtime.config.observeAfterTokens,
-			});
-			return "continue";
-		}
-	}
+	if (shouldBackoffObserverEmpty(runtime, sessionIdentity, coverageId, tokens)) return "continue";
 
 	// Resolve the model before building the chunk: the default chunk cap
 	// derives from the resolved model's context window.
-	const resolved = await resolver.resolve("observer");
+	const resolved = await resolveStageModel(runtime, resolver, "observer");
 	if (!resolved) return "abort";
-	if (wasAborted(runtime)) {
-		debugLog("observer.aborted", {});
-		return "abort";
-	}
 
-	const lastCoverageIdx = latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED);
-	const backlogEntries = sourceEntriesAfter(entries, lastCoverageIdx);
-
-	// Budget the text that is actually sent to the observer, including source
-	// labels and rendered message content. Complete entries are kept intact.
-	// Only a first entry that cannot fit by itself is represented by a clearly
-	// marked head/tail excerpt; the original ledger entry remains untouched.
-	const contextWindow = observerChunkContextWindow(runtime, ctx, resolved);
-	const maxChunkTokens = resolveObserverChunkMaxTokens(runtime.config, contextWindow);
+	const prepared = prepareObserverChunk(runtime, entries, observerChunkContextWindow(runtime, ctx, resolved), tokens);
+	if (!prepared) return "continue";
 	const {
-		text: chunk,
+		chunk,
 		sourceEntryIds,
-		estimatedTokens: chunkTokens,
-		truncatedSourceEntryIds,
-	} = serializeSourceAddressedBranchEntries(backlogEntries, { maxTokens: maxChunkTokens });
-	if (!chunk.trim() || sourceEntryIds.length === 0) return "continue";
-	const coversUpToId = sourceEntryIds.at(-1);
-	if (!coversUpToId) return "continue";
+		chunkTokens,
+		coversUpToId,
+		priorReflections,
+		priorObservations,
+		omittedReflections,
+		omittedObservations,
+	} = prepared;
 
-	if (sourceEntryIds.length < backlogEntries.length || truncatedSourceEntryIds.length > 0) {
-		debugLog("observer.chunk_capped", {
-			maxChunkTokens,
-			backlogEntries: backlogEntries.length,
-			backlogTokens: tokens,
-			chunkEntries: sourceEntryIds.length,
-			chunkTokens,
-			truncatedSourceEntryIds,
-		});
-	}
-
-	const fullMemory = fullProjection(entries);
-	const memory = boundWorkerMemory(
-		fullMemory.reflections,
-		fullMemory.observations,
-		resolveWorkerMemoryMaxTokens(runtime.config, contextWindow),
-	);
-	const priorReflections = memory.reflections.map(reflectionToSummaryLine);
-	const priorObservations = memory.observations.map(observationToSummaryLine);
-
-	if (shouldNotifyWorker(runtime, ctx))
-		ctx.ui?.notify(`Observational memory: observer running on ~${chunkTokens.toLocaleString()}-token chunk`, "info");
+	notifyWorker(runtime, ctx, `Observational memory: observer running on ~${chunkTokens.toLocaleString()}-token chunk`);
 	debugLog("observer.start", {
 		tokens,
 		chunkTokens,
@@ -564,8 +729,8 @@ async function runObserverStage(
 		sourceEntryCount: sourceEntryIds.length,
 		priorReflections: priorReflections.length,
 		priorObservations: priorObservations.length,
-		omittedReflections: memory.omittedReflections,
-		omittedObservations: memory.omittedObservations,
+		omittedReflections,
+		omittedObservations,
 	});
 
 	let observations: Observation[] | undefined;
@@ -594,96 +759,32 @@ async function runObserverStage(
 			consolidationSignal(runtime),
 		);
 	} catch (error) {
-		if (wasAborted(runtime)) {
-			debugLog("observer.aborted", { coversUpToId });
-			return "abort";
-		}
-		if (error instanceof ObserverStreamError) {
-			// API/stream failure is not a clean empty (#32): surface it as a real
-			// failure instead of the "no observations" path. Coverage stays put,
-			// except for a partial run: its recorded batch is kept, but the marker
-			// only claims entries up to the last one a recorded observation cites.
-			if (error.partial) {
-				const partialData = buildObservationsRecordedData(error.partial.observations, error.partial.coversUpToId);
-				if (partialData) {
-					debugLog("observer.partial", {
-						count: error.partial.observations.length,
-						coversUpToId: error.partial.coversUpToId,
-						chunkCoversUpToId: coversUpToId,
-					});
-					appendEntry(pi, OM_OBSERVATIONS_RECORDED, partialData);
-					runtime.observerEmptyBackoff = undefined;
-				}
-			}
-			runtime.recordConsolidationStageError(ctx, "observer", error);
-			return "abort";
-		}
-		throw error;
+		return handleObserverError({ pi, runtime, ctx, error, coversUpToId });
 	}
 	if (wasAborted(runtime)) {
 		debugLog("observer.aborted", { coversUpToId });
 		return "abort";
 	}
-	if (!observations || observations.length === 0) {
-		// Deliberate empty: routine info, not a warning, and back off re-fires
-		// over the same span (#23).
-		debugLog("observer.empty", { coversUpToId });
-		runtime.observerEmptyBackoff = { sessionIdentity, coverageId, tokensAtEmpty: tokens };
-		if (shouldNotifyWorker(runtime, ctx))
-			ctx.ui?.notify(
-				"Observational memory: observer found nothing new in this chunk (coverage unchanged; will retry later)",
-				"info",
-			);
-		return "continue";
-	}
-	runtime.observerEmptyBackoff = undefined;
-
-	const data = buildObservationsRecordedData(observations, coversUpToId);
-	if (!data) return "continue";
-	debugLog("observer.records", {
-		count: observations.length,
-		observationTokens: observations.reduce((sum, observation) => sum + observation.tokenCount, 0),
+	return recordObserverOutcome({
+		pi,
+		runtime,
+		ctx,
+		observations,
 		coversUpToId,
+		sessionIdentity,
+		coverageId,
+		tokens,
 	});
-	appendEntry(pi, OM_OBSERVATIONS_RECORDED, data);
-	debugLog("observer.appended", { count: observations.length, coversUpToId });
-	if (shouldNotifyWorker(runtime, ctx))
-		ctx.ui?.notify(
-			`Observational memory: ${observations.length} observation${observations.length === 1 ? "" : "s"} recorded`,
-			"info",
-		);
-	return "continue";
 }
 
-async function runReflectorStage(
-	pi: ExtensionAPI,
+function invokeReflectorWorker(
 	runtime: Runtime,
 	ctx: ConsolidationCtx,
+	resolved: ResolvedModel,
 	resolver: ModelResolver,
-): Promise<ReflectorStageResult> {
-	const entries = ctx.sessionManager.getBranch() as Entry[];
-	const reflectionTokens = stageTokens(
-		entries,
-		OM_REFLECTIONS_RECORDED,
-		realContextTokens(ctx),
-		observedTokensSinceReflectionCoverage,
-	);
-	if (reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
-
-	const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
-	if (!observationCoverageId) return { outcome: "continue", sameRunReflections: [] };
-
-	if (shouldNotifyWorker(runtime, ctx))
-		ctx.ui?.notify(`Observational memory: reflector running (~${reflectionTokens.toLocaleString()} tokens)`, "info");
-	const resolved = await resolver.resolve("reflector");
-	if (!resolved) return { outcome: "abort", sameRunReflections: [] };
-	if (wasAborted(runtime)) {
-		debugLog("reflector.aborted", {});
-		return { outcome: "abort", sameRunReflections: [] };
-	}
-
-	const folded = foldLedger(entries);
-	const reflections = await runStageWithFallback(
+	folded: ReturnType<typeof foldLedger>,
+): Promise<Reflection[] | undefined> {
+	return runStageWithFallback(
 		ctx,
 		"reflector",
 		resolved,
@@ -710,38 +811,66 @@ async function runReflectorStage(
 		},
 		consolidationSignal(runtime),
 	);
-	if (wasAborted(runtime)) {
-		debugLog("reflector.aborted", {});
-		return { outcome: "abort", sameRunReflections: [] };
-	}
-	if (!reflections) return { outcome: "continue", sameRunReflections: [] };
-
-	const data = buildReflectionsRecordedData(reflections, observationCoverageId);
-	if (!data) return { outcome: "continue", sameRunReflections: [] };
-	appendEntry(pi, OM_REFLECTIONS_RECORDED, data);
-	return {
-		outcome: "continue",
-		sameRunReflections: reflections,
-		effectiveReflectionCoverageId: data.coversUpToId,
-	};
 }
 
-async function runDropperStage(
+async function runReflectorStage(
 	pi: ExtensionAPI,
 	runtime: Runtime,
 	ctx: ConsolidationCtx,
 	resolver: ModelResolver,
+): Promise<ReflectorStageResult> {
+	const entries = ctx.sessionManager.getBranch() as Entry[];
+	const reflectionTokens = stageTokens(
+		entries,
+		OM_REFLECTIONS_RECORDED,
+		realContextTokens(ctx),
+		observedTokensSinceReflectionCoverage,
+	);
+	if (reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
+
+	const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
+	if (!observationCoverageId) return { outcome: "continue", sameRunReflections: [] };
+
+	notifyWorker(runtime, ctx, `Observational memory: reflector running (~${reflectionTokens.toLocaleString()} tokens)`);
+	const resolved = await resolveStageModel(runtime, resolver, "reflector");
+	if (!resolved) return { outcome: "abort", sameRunReflections: [] };
+
+	const reflections = await invokeReflectorWorker(runtime, ctx, resolved, resolver, foldLedger(entries));
+	if (wasAborted(runtime)) {
+		debugLog("reflector.aborted", {});
+		return { outcome: "abort", sameRunReflections: [] };
+	}
+	const data = reflections ? buildReflectionsRecordedData(reflections, observationCoverageId) : undefined;
+	if (!data) return { outcome: "continue", sameRunReflections: [] };
+	appendEntry(pi, OM_REFLECTIONS_RECORDED, data);
+	return {
+		outcome: "continue",
+		sameRunReflections: data.reflections,
+		effectiveReflectionCoverageId: data.coversUpToId,
+	};
+}
+
+type PreparedDropperRun = {
+	entries: Entry[];
+	observationCoverageId: string;
+	sameRunReflectionCoverageId: string;
+	folded: ReturnType<typeof foldLedger>;
+	metrics: ReturnType<typeof observationPoolMetrics>;
+};
+
+function prepareDropperRun(
+	runtime: Runtime,
+	ctx: ConsolidationCtx,
 	sameRunReflections: Reflection[],
 	sameRunReflectionCoverageId: string | undefined,
-): Promise<StageOutcome> {
+): PreparedDropperRun | undefined {
 	if (!sameRunReflectionCoverageId || sameRunReflections.length === 0) {
 		debugLog("dropper.waiting_for_reflection", { sameRunReflections: sameRunReflections.length });
-		return "continue";
+		return undefined;
 	}
-
 	const entries = ctx.sessionManager.getBranch() as Entry[];
 	const observationCoverageId = latestCoverageMarkerId(entries, OM_OBSERVATIONS_RECORDED);
-	if (!observationCoverageId) return "continue";
+	if (!observationCoverageId) return undefined;
 
 	const folded = foldLedger(entries);
 	const metrics = observationPoolMetrics(folded.activeObservations, runtime.config.observationsPoolTargetTokens);
@@ -755,7 +884,7 @@ async function runDropperStage(
 			droppableCount: metrics.droppableCount,
 			maxDropsAllowed: metrics.maxDropsAllowed,
 		});
-		return "continue";
+		return undefined;
 	}
 	debugLog("dropper.stage_start", {
 		observationCoverageId,
@@ -768,21 +897,19 @@ async function runDropperStage(
 		fullness: metrics.fullness,
 		maxDropsAllowed: metrics.maxDropsAllowed,
 	});
+	return { entries, observationCoverageId, sameRunReflectionCoverageId, folded, metrics };
+}
 
-	if (shouldNotifyWorker(runtime, ctx))
-		ctx.ui?.notify(
-			`Observational memory: dropper running after reflection — active observation pool ~${metrics.observationTokens.toLocaleString()} / ${metrics.targetTokens.toLocaleString()} target tokens (${Math.round(metrics.fullness * 100).toLocaleString()}%)`,
-			"info",
-		);
-	const resolved = await resolver.resolve("dropper");
-	if (!resolved) return "abort";
-	if (wasAborted(runtime)) {
-		debugLog("dropper.aborted", {});
-		return "abort";
-	}
-
+function invokeDropperWorker(
+	runtime: Runtime,
+	ctx: ConsolidationCtx,
+	resolved: ResolvedModel,
+	resolver: ModelResolver,
+	folded: ReturnType<typeof foldLedger>,
+	sameRunReflections: Reflection[],
+): Promise<string[] | undefined> {
 	const reflectionsForDropper = mergeReflections(folded.reflections, sameRunReflections);
-	const droppedIds = await runStageWithFallback(
+	return runStageWithFallback(
 		ctx,
 		"dropper",
 		resolved,
@@ -812,10 +939,15 @@ async function runDropperStage(
 		},
 		consolidationSignal(runtime),
 	);
-	if (wasAborted(runtime)) {
-		debugLog("dropper.aborted", {});
-		return "abort";
-	}
+}
+
+function appendDropperOutcome(
+	pi: ExtensionAPI,
+	entries: Entry[],
+	observationCoverageId: string,
+	sameRunReflectionCoverageId: string,
+	droppedIds: string[] | undefined,
+): void {
 	const coversUpToId = earlierCoverageMarkerId(entries, observationCoverageId, sameRunReflectionCoverageId);
 	const data = coversUpToId && droppedIds ? buildObservationsDroppedData(droppedIds, coversUpToId) : undefined;
 	debugLog("dropper.append", {
@@ -825,5 +957,33 @@ async function runDropperStage(
 		appended: data !== undefined,
 	});
 	if (data) appendEntry(pi, OM_OBSERVATIONS_DROPPED, data);
+}
+
+async function runDropperStage(
+	pi: ExtensionAPI,
+	runtime: Runtime,
+	ctx: ConsolidationCtx,
+	resolver: ModelResolver,
+	sameRunReflections: Reflection[],
+	sameRunReflectionCoverageId: string | undefined,
+): Promise<StageOutcome> {
+	const prepared = prepareDropperRun(runtime, ctx, sameRunReflections, sameRunReflectionCoverageId);
+	if (!prepared) return "continue";
+	const { entries, observationCoverageId, folded, metrics } = prepared;
+
+	notifyWorker(
+		runtime,
+		ctx,
+		`Observational memory: dropper running after reflection — active observation pool ~${metrics.observationTokens.toLocaleString()} / ${metrics.targetTokens.toLocaleString()} target tokens (${Math.round(metrics.fullness * 100).toLocaleString()}%)`,
+	);
+	const resolved = await resolveStageModel(runtime, resolver, "dropper");
+	if (!resolved) return "abort";
+
+	const droppedIds = await invokeDropperWorker(runtime, ctx, resolved, resolver, folded, sameRunReflections);
+	if (wasAborted(runtime)) {
+		debugLog("dropper.aborted", {});
+		return "abort";
+	}
+	appendDropperOutcome(pi, entries, observationCoverageId, prepared.sameRunReflectionCoverageId, droppedIds);
 	return "continue";
 }

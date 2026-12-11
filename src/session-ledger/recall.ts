@@ -1,8 +1,8 @@
 import {
+	type Entry,
 	isObservationsDroppedEntry,
 	isObservationsRecordedEntry,
 	isReflectionsRecordedEntry,
-	type Entry,
 	type Observation,
 	type Reflection,
 } from "./types.js";
@@ -114,14 +114,18 @@ function indexLedger(entries: Entry[]): {
 			continue;
 		}
 		if (isObservationsDroppedEntry(entry)) {
-			entry.data.observationIds.forEach((id) => droppedIds.add(id));
+			for (const id of entry.data.observationIds) droppedIds.add(id);
 		}
 	}
 
 	return { observations, reflections, droppedIds };
 }
 
-function resolveObservationSources(entries: Entry[], observation: Observation, location: ObservationLedgerLocation): RecalledObservation {
+function resolveObservationSources(
+	entries: Entry[],
+	observation: Observation,
+	location: ObservationLedgerLocation,
+): RecalledObservation {
 	const sourceEntryIds = uniqueStrings(observation.sourceEntryIds);
 	const byId = new Map(entries.map((entry) => [entry.id, entry]));
 	const sourceEntries: Entry[] = [];
@@ -169,6 +173,38 @@ function notFound(memoryId: string): RecallResult {
 	};
 }
 
+function firstObservationById(indexedObservations: IndexedObservation[]): Map<string, IndexedObservation> {
+	const byId = new Map<string, IndexedObservation>();
+	for (const indexed of indexedObservations) {
+		if (!byId.has(indexed.observation.id)) byId.set(indexed.observation.id, indexed);
+	}
+	return byId;
+}
+
+function classifyRecallKind(directCount: number, reflectionCount: number): "observation" | "reflection" | "mixed" {
+	if (directCount > 0 && reflectionCount > 0) return "mixed";
+	return reflectionCount > 0 ? "reflection" : "observation";
+}
+
+function collectSupportingObservations(
+	reflectionMatches: IndexedReflection[],
+	observationsById: ReadonlyMap<string, IndexedObservation>,
+	addObservation: (indexed: IndexedObservation) => void,
+): string[] {
+	const missing: string[] = [];
+	for (const { reflection } of reflectionMatches) {
+		for (const observationId of uniqueStrings(reflection.supportingObservationIds)) {
+			const indexed = observationsById.get(observationId);
+			if (!indexed) {
+				missing.push(observationId);
+				continue;
+			}
+			addObservation(indexed);
+		}
+	}
+	return uniqueStrings(missing);
+}
+
 export function recallMemorySources(entries: Entry[], memoryId: string): RecallResult {
 	const { observations: indexedObservations, reflections: indexedReflections, droppedIds } = indexLedger(entries);
 	const directObservationMatches = indexedObservations.filter(({ observation }) => observation.id === memoryId);
@@ -176,34 +212,21 @@ export function recallMemorySources(entries: Entry[], memoryId: string): RecallR
 
 	if (directObservationMatches.length === 0 && reflectionMatches.length === 0) return notFound(memoryId);
 
-	const observationsById = new Map<string, IndexedObservation>();
-	for (const indexed of indexedObservations) {
-		if (!observationsById.has(indexed.observation.id)) observationsById.set(indexed.observation.id, indexed);
-	}
-
 	const recalledByKey = new Map<string, RecalledObservation>();
-	const missingSupportingObservationIds: string[] = [];
-
-	function addObservation(indexed: IndexedObservation): void {
+	const addObservation = (indexed: IndexedObservation): void => {
 		const key = `${indexed.entryId}:${indexed.recordIndex}`;
 		if (recalledByKey.has(key)) return;
 		const recalled = resolveObservationSources(entries, indexed.observation, indexed);
 		recalled.status = droppedIds.has(indexed.observation.id) ? "dropped" : "active";
 		recalledByKey.set(key, recalled);
-	}
+	};
 
 	for (const match of directObservationMatches) addObservation(match);
-
-	for (const { reflection } of reflectionMatches) {
-		for (const observationId of uniqueStrings(reflection.supportingObservationIds)) {
-			const indexed = observationsById.get(observationId);
-			if (!indexed) {
-				missingSupportingObservationIds.push(observationId);
-				continue;
-			}
-			addObservation(indexed);
-		}
-	}
+	const missingSupportingObservationIds = collectSupportingObservations(
+		reflectionMatches,
+		firstObservationById(indexedObservations),
+		addObservation,
+	);
 
 	const recalledObservations = Array.from(recalledByKey.values());
 	const recalledReflections: RecalledReflection[] = reflectionMatches.map(({ reflection, entryId, recordIndex }) => ({
@@ -214,24 +237,20 @@ export function recallMemorySources(entries: Entry[], memoryId: string): RecallR
 	const sourceEntries = uniqueById(recalledObservations.flatMap((match) => match.sourceEntries));
 	const missingSourceEntryIds = uniqueStrings(recalledObservations.flatMap((match) => match.missingSourceEntryIds));
 	const nonSourceEntryIds = uniqueStrings(recalledObservations.flatMap((match) => match.nonSourceEntryIds));
-	const uniqueMissingSupportingObservationIds = uniqueStrings(missingSupportingObservationIds);
 	const matchCount = directObservationMatches.length + reflectionMatches.length;
 
 	return {
 		status: "found",
 		memoryId,
-		kind: directObservationMatches.length > 0 && reflectionMatches.length > 0
-			? "mixed"
-			: reflectionMatches.length > 0
-				? "reflection"
-				: "observation",
+		kind: classifyRecallKind(directObservationMatches.length, reflectionMatches.length),
 		reflections: recalledReflections,
 		observations: recalledObservations,
 		sourceEntries,
 		missingSourceEntryIds,
 		nonSourceEntryIds,
-		missingSupportingObservationIds: uniqueMissingSupportingObservationIds,
+		missingSupportingObservationIds,
 		collision: matchCount > 1,
-		partial: missingSourceEntryIds.length > 0 || nonSourceEntryIds.length > 0 || uniqueMissingSupportingObservationIds.length > 0,
+		partial:
+			missingSourceEntryIds.length > 0 || nonSourceEntryIds.length > 0 || missingSupportingObservationIds.length > 0,
 	};
 }

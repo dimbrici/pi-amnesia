@@ -57,31 +57,47 @@ function commitsInRange(range) {
 		});
 }
 
-function main(argv) {
-	const [flag, value] = argv;
-	if (flag === "--strip" && value) {
-		process.stdout.write(stripAiAttribution(readFileSync(value, "utf8")));
-		return 0;
+function resolveMessages(flag, value, io) {
+	if (flag === "--message-file" && value) {
+		return [{ sha: "commit message", body: io.readFile(value) }];
 	}
-	const messages =
-		flag === "--message-file" && value
-			? [{ sha: "commit message", body: readFileSync(value, "utf8") }]
-			: flag === "--range" && value
-				? commitsInRange(value)
-				: null;
-	if (!messages) {
-		console.error("usage: check-ai-attribution.mjs --message-file <path> | --range <base>..<head> | --strip <path>");
-		return 2;
+	if (flag === "--range" && value) {
+		return io.commitsInRange(value);
 	}
+	return null;
+}
+
+function reportFindings(messages, logError) {
 	let failed = false;
 	for (const { sha, body } of messages) {
 		for (const { line, reason } of findAiAttribution(body)) {
-			console.error(`${sha}: ${reason}: ${line}`);
+			logError(`${sha}: ${reason}: ${line}`);
 			failed = true;
 		}
 	}
-	if (failed) console.error("Remove AI attribution lines from the commit message (see CONTRIBUTING.md).");
+	if (failed) logError("Remove AI attribution lines from the commit message (see CONTRIBUTING.md).");
 	return failed ? 1 : 0;
+}
+
+const DEFAULT_IO = {
+	readFile: (path) => readFileSync(path, "utf8"),
+	commitsInRange,
+	writeStdout: (text) => process.stdout.write(text),
+	logError: (line) => console.error(line),
+};
+
+export function main(argv, io = DEFAULT_IO) {
+	const [flag, value] = argv;
+	if (flag === "--strip" && value) {
+		io.writeStdout(stripAiAttribution(io.readFile(value)));
+		return 0;
+	}
+	const messages = resolveMessages(flag, value, io);
+	if (!messages) {
+		io.logError("usage: check-ai-attribution.mjs --message-file <path> | --range <base>..<head> | --strip <path>");
+		return 2;
+	}
+	return reportFindings(messages, io.logError);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) process.exit(main(process.argv.slice(2)));

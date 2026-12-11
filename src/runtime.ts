@@ -111,6 +111,26 @@ function hasConfiguredProviderCredential(registry: unknown, model: unknown): boo
 	}
 }
 
+function fallbackField(primary: unknown, fallback: string | undefined): string {
+	return typeof primary === "string" && primary.length > 0 ? primary : (fallback ?? "unknown");
+}
+
+function classifyCandidateAuth(
+	auth: { ok?: unknown; apiKey?: unknown; headers?: unknown },
+	isOAuth: boolean,
+): { usable: boolean; resolvedEmptyApiKey: boolean; ambientEligible: boolean } {
+	const usable = hasUsableAuth(auth);
+	const resolvedEmptyApiKey = typeof auth.apiKey === "string" && auth.apiKey.length === 0;
+	const ambientEligible = auth.ok === true && !isOAuth && !resolvedEmptyApiKey;
+	return { usable, resolvedEmptyApiKey, ambientEligible };
+}
+
+function inspectCandidateModel(ctx: ResolveCtx, model: unknown): { provider: string; isOAuth: boolean } {
+	const provider = (model as { provider?: string }).provider ?? "unknown";
+	const isOAuth = ctx.modelRegistry.isUsingOAuth?.(model) === true;
+	return { provider, isOAuth };
+}
+
 export interface ResolveCtx {
 	model: unknown;
 	modelRegistry: any;
@@ -140,16 +160,32 @@ export class Runtime {
 	/** provider -> epoch ms of the last availability re-check (see `recheckProviderCredential`). */
 	availabilityRecheckedAt = new Map<string, number>();
 	/** Deliberate-empty backoff (#23): skip observer re-fires over the same span until enough new tokens arrive. */
-	observerEmptyBackoff: {
-		sessionIdentity: string | undefined;
-		coverageId: string | undefined;
-		tokensAtEmpty: number;
-	} | undefined;
+	observerEmptyBackoff:
+		| {
+				sessionIdentity: string | undefined;
+				coverageId: string | undefined;
+				tokensAtEmpty: number;
+		  }
+		| undefined;
 
 	ensureConfig(cwd: string): void {
 		if (this.configLoaded) return;
 		this.config = loadConfig(cwd);
 		this.configLoaded = true;
+	}
+
+	private notifyFallbackUsed(ctx: ResolveCtx, fallbackModel: unknown, primaryFailure: string): void {
+		const target = this.config.fallbackModel;
+		const candidate = fallbackModel as { provider?: unknown; id?: unknown };
+		const provider = fallbackField(candidate.provider, target?.provider);
+		const id = fallbackField(candidate.id, target?.id);
+		if (ctx.hasUI && ctx.ui) {
+			ctx.ui.notify(
+				`Observational memory: primary model unavailable (${primaryFailure}); using fallback ${provider}/${id}`,
+				"warning",
+			);
+		}
+		debugLog("resolve.fallback_used", { provider, id, primaryFailure });
 	}
 
 	/**
@@ -165,20 +201,9 @@ export class Runtime {
 		if (primary.ok) return primary;
 		const fallback = await this.resolveFallbackModel(ctx);
 		if (!fallback.ok) {
-			return this.config.fallbackModel
-				? { ok: false, reason: `${primary.reason}; ${fallback.reason}` }
-				: primary;
+			return this.config.fallbackModel ? { ok: false, reason: `${primary.reason}; ${fallback.reason}` } : primary;
 		}
-		const target = this.config.fallbackModel;
-		const provider = (fallback.model as { provider?: string }).provider ?? target?.provider ?? "unknown";
-		const id = (fallback.model as { id?: string }).id ?? target?.id ?? "unknown";
-		if (ctx.hasUI && ctx.ui) {
-			ctx.ui.notify(
-				`Observational memory: primary model unavailable (${primary.reason}); using fallback ${provider}/${id}`,
-				"warning",
-			);
-		}
-		debugLog("resolve.fallback_used", { provider, id, primaryFailure: primary.reason });
+		this.notifyFallbackUsed(ctx, fallback.model, primary.reason);
 		return { ...fallback, fallbackUsed: true, primaryFailure: primary.reason };
 	}
 
@@ -196,7 +221,8 @@ export class Runtime {
 				);
 			}
 		}
-		if (!model) return { ok: false, reason: "no model available (session has no model and no pi-amnesia model configured)" };
+		if (!model)
+			return { ok: false, reason: "no model available (session has no model and no pi-amnesia model configured)" };
 		return this.resolveCandidate(ctx, model);
 	}
 
@@ -217,20 +243,80 @@ export class Runtime {
 		const configuredResolved = configured
 			? (ctx.modelRegistry.find(configured.provider, configured.id) as { provider?: string; id?: string } | undefined)
 			: undefined;
-		const effectivePrimary = (configuredResolved ?? (ctx.model as { provider?: string; id?: string } | undefined));
+		const effectivePrimary = configuredResolved ?? (ctx.model as { provider?: string; id?: string } | undefined);
 		if (effectivePrimary && effectivePrimary.provider === target.provider && effectivePrimary.id === target.id) {
-			return { ok: false, reason: `fallback model ${target.provider}/${target.id} is identical to the effective primary model` };
+			return {
+				ok: false,
+				reason: `fallback model ${target.provider}/${target.id} is identical to the effective primary model`,
+			};
 		}
 		const model = ctx.modelRegistry.find(target.provider, target.id);
 		if (!model) return { ok: false, reason: `fallback model ${target.provider}/${target.id} not found` };
 		return this.resolveCandidate(ctx, model);
 	}
 
+	private rejectCandidate(options: {
+		provider: string;
+		isOAuth: boolean;
+		auth: { ok?: unknown; apiKey?: unknown; headers?: unknown };
+		resolvedEmptyApiKey: boolean;
+		providerCredentialConfigured: boolean;
+		signsAtRequestTime: boolean;
+	}): ResolveResult {
+		const { provider, isOAuth, auth, resolvedEmptyApiKey, providerCredentialConfigured, signsAtRequestTime } = options;
+		const reason = isOAuth
+			? `authentication failed for provider "${provider}" — OAuth credentials may have expired; run '/login ${provider}' to re-authenticate`
+			: `no API key or auth headers for provider "${provider}"`;
+		// The reason string alone cannot tell `ok: false` from `ok: true` with nothing to
+		// carry, which is what made the ambient-credential outage un-diagnosable from the
+		// debug log. Record the decision inputs — booleans and counts only, never values.
+		debugLog("resolve.rejected", {
+			provider,
+			reason,
+			authOk: auth.ok === true,
+			hasApiKey: typeof auth.apiKey === "string" && auth.apiKey.length > 0,
+			resolvedEmptyApiKey,
+			headerCount: countHeaders(auth.headers),
+			usableHeaderCount: countUsableHeaders(auth.headers),
+			isOAuth,
+			providerCredentialConfigured,
+			signsAtRequestTime,
+		});
+		return { ok: false, reason };
+	}
+
+	private buildAcceptedCandidate(
+		model: unknown,
+		auth: { apiKey?: unknown; headers?: unknown; env?: unknown; baseUrl?: unknown },
+	): ResolveResult {
+		// Match pi's request model: OAuth may route to an account-specific endpoint
+		// (e.g. Copilot Business). Do not mutate the shared session/registry model.
+		const requestModel = auth.baseUrl ? { ...(model as object), baseUrl: auth.baseUrl } : model;
+		return {
+			ok: true,
+			model: requestModel,
+			apiKey: auth.apiKey as string | undefined,
+			headers: auth.headers as Record<string, string> | undefined,
+			env: auth.env as Record<string, string> | undefined,
+			baseUrl: auth.baseUrl as string | undefined,
+		};
+	}
+
+	private async resolveProviderCredentialConfigured(options: {
+		registry: unknown;
+		model: unknown;
+		provider: string;
+		canRecheck: boolean;
+	}): Promise<boolean> {
+		const configured = hasConfiguredProviderCredential(options.registry, options.model);
+		if (configured || !options.canRecheck) return configured;
+		return this.recheckProviderCredential(options.registry, options.model, options.provider);
+	}
+
 	/** Apply Pi's request-auth acceptance rule to one already-selected model. */
 	private async resolveCandidate(ctx: ResolveCtx, model: unknown): Promise<ResolveResult> {
 		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-		const provider = (model as { provider?: string }).provider ?? "unknown";
-		const isOAuth = ctx.modelRegistry.isUsingOAuth?.(model) === true;
+		const { provider, isOAuth } = inspectCandidateModel(ctx, model);
 		// `auth.ok === false` is the only unambiguous failure: pi returns it when a
 		// provider requires a request auth header and no credential resolved.
 		//
@@ -250,67 +336,36 @@ export class Runtime {
 		// again; a credential that resolved to an empty *string* key, which is a
 		// misconfiguration rather than ambient auth; and a provider pi reports no
 		// credential source for at all, which is simply unauthenticated.
-		const usable = hasUsableAuth(auth);
-		const resolvedEmptyApiKey = typeof auth.apiKey === "string" && auth.apiKey.length === 0;
-		let providerCredentialConfigured = hasConfiguredProviderCredential(ctx.modelRegistry, model);
+		const { usable, resolvedEmptyApiKey, ambientEligible } = classifyCandidateAuth(auth, isOAuth);
 		// pi's gate has TWO halves and never trusts the snapshot alone (agent-session.js):
 		//
 		//   hasConfiguredAuth(provider) || (await checkAuth(provider)) !== undefined
-		//
-		// `hasConfiguredAuth` reads `snapshot.configuredProviders`, which is populated by an
-		// availability pass — and left untouched when that pass is skipped
-		// (`refreshOnCreate: false`), aborted, or FAILS (its catch records `availabilityError`
-		// and returns). A provider whose credential could not be checked at startup — an
-		// expired SSO token, say — is therefore absent from the snapshot for the rest of the
-		// session, even after the user renews it out of band. pi recovers on the next turn
-		// because its second half re-checks live; reading only the snapshot half would leave
-		// consolidation dead for the whole session, which is the same silent-failure class as
-		// the bug this gate was fixed for.
 		//
 		// The facade exposes no `checkAuth`, but `refresh({ providers })` performs the same
 		// live check and then updates the snapshot, so re-reading afterwards is equivalent.
 		// Only attempted when everything else already looks like the ambient shape, so an
 		// ordinary unauthenticated provider still fails on the first call.
-		if (auth.ok === true && !usable && !isOAuth && !resolvedEmptyApiKey && !providerCredentialConfigured) {
-			providerCredentialConfigured = await this.recheckProviderCredential(ctx.modelRegistry, model, provider);
-		}
-		const signsAtRequestTime =
-			auth.ok === true && !isOAuth && !resolvedEmptyApiKey && providerCredentialConfigured;
+		const providerCredentialConfigured = await this.resolveProviderCredentialConfigured({
+			registry: ctx.modelRegistry,
+			model,
+			provider,
+			canRecheck: ambientEligible && !usable,
+		});
+		const signsAtRequestTime = ambientEligible && providerCredentialConfigured;
 		if (!auth.ok || (!usable && !signsAtRequestTime)) {
-			const reason = isOAuth
-				? `authentication failed for provider "${provider}" — OAuth credentials may have expired; run '/login ${provider}' to re-authenticate`
-				: `no API key or auth headers for provider "${provider}"`;
-			// The reason string alone cannot tell `ok: false` from `ok: true` with nothing to
-			// carry, which is what made the ambient-credential outage un-diagnosable from the
-			// debug log. Record the decision inputs — booleans and counts only, never values.
-			debugLog("resolve.rejected", {
+			return this.rejectCandidate({
 				provider,
-				reason,
-				authOk: auth.ok === true,
-				hasApiKey: typeof auth.apiKey === "string" && auth.apiKey.length > 0,
-				resolvedEmptyApiKey,
-				headerCount: countHeaders(auth.headers),
-				usableHeaderCount: countUsableHeaders(auth.headers),
 				isOAuth,
+				auth,
+				resolvedEmptyApiKey,
 				providerCredentialConfigured,
 				signsAtRequestTime,
 			});
-			return { ok: false, reason };
 		}
 		if (!usable) {
 			debugLog("resolve.request_time_signing", { provider, providerCredentialConfigured });
 		}
-		// Match pi's request model: OAuth may route to an account-specific endpoint
-		// (e.g. Copilot Business). Do not mutate the shared session/registry model.
-		const requestModel = auth.baseUrl ? { ...(model as object), baseUrl: auth.baseUrl } : model;
-		return {
-			ok: true,
-			model: requestModel,
-			apiKey: auth.apiKey as string | undefined,
-			headers: auth.headers as Record<string, string> | undefined,
-			env: auth.env as Record<string, string> | undefined,
-			baseUrl: auth.baseUrl as string | undefined,
-		};
+		return this.buildAcceptedCandidate(model, auth);
 	}
 
 	/**

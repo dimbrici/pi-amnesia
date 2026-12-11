@@ -29,7 +29,12 @@ describe("Runtime V3 behavior", () => {
 		const registry = modelRegistry();
 		runtime.config = { ...runtime.config, model: { provider: "anthropic", id: "missing" } };
 
-		const result = await runtime.resolveModel({ model: sessionModel, modelRegistry: registry, hasUI: true, ui: { notify } });
+		const result = await runtime.resolveModel({
+			model: sessionModel,
+			modelRegistry: registry,
+			hasUI: true,
+			ui: { notify },
+		});
 
 		expect(result).toMatchObject({ ok: true, model: sessionModel });
 		expect(notify).toHaveBeenCalledWith(
@@ -40,13 +45,17 @@ describe("Runtime V3 behavior", () => {
 
 	it("returns model resolution failures", async () => {
 		const runtime = new Runtime();
-		await expect(runtime.resolveModel({ model: undefined, modelRegistry: modelRegistry(), hasUI: false })).resolves.toEqual({
+		await expect(
+			runtime.resolveModel({ model: undefined, modelRegistry: modelRegistry(), hasUI: false }),
+		).resolves.toEqual({
 			ok: false,
 			reason: "no model available (session has no model and no pi-amnesia model configured)",
 		});
 
 		const registry = modelRegistry({ auth: { ok: false } });
-		await expect(runtime.resolveModel({ model: { provider: "anthropic" }, modelRegistry: registry, hasUI: false })).resolves.toEqual({
+		await expect(
+			runtime.resolveModel({ model: { provider: "anthropic" }, modelRegistry: registry, hasUI: false }),
+		).resolves.toEqual({
 			ok: false,
 			reason: 'no API key or auth headers for provider "anthropic"',
 		});
@@ -84,30 +93,33 @@ describe("Runtime V3 behavior", () => {
 		{ configured: true, headersOnly: false },
 		{ configured: false, headersOnly: true },
 		{ configured: true, headersOnly: true },
-	])("applies auth baseUrl without mutating the model (configured=$configured, headersOnly=$headersOnly)", async ({ configured, headersOnly }) => {
-		const runtime = new Runtime();
-		const model = Object.freeze({
-			provider: "github-copilot",
-			id: "gpt-4.1",
-			baseUrl: "https://api.individual.githubcopilot.com",
-			api: "openai-completions",
-			contextWindow: 128000,
-		});
-		const baseUrl = "https://api.business.githubcopilot.com";
-		const apiKey = headersOnly ? undefined : "test-key";
-		const headers = { Authorization: "Bearer test-token" };
-		const registry = modelRegistry({ found: model, auth: { ok: true, apiKey, headers, baseUrl } });
-		const sessionModel = configured ? { provider: "openai", id: "session-model" } : model;
-		if (configured) runtime.config = { ...runtime.config, model: { provider: model.provider, id: model.id } };
+	])(
+		"applies auth baseUrl without mutating the model (configured=$configured, headersOnly=$headersOnly)",
+		async ({ configured, headersOnly }) => {
+			const runtime = new Runtime();
+			const model = Object.freeze({
+				provider: "github-copilot",
+				id: "gpt-4.1",
+				baseUrl: "https://api.individual.githubcopilot.com",
+				api: "openai-completions",
+				contextWindow: 128000,
+			});
+			const baseUrl = "https://api.business.githubcopilot.com";
+			const apiKey = headersOnly ? undefined : "test-key";
+			const headers = { Authorization: "Bearer test-token" };
+			const registry = modelRegistry({ found: model, auth: { ok: true, apiKey, headers, baseUrl } });
+			const sessionModel = configured ? { provider: "openai", id: "session-model" } : model;
+			if (configured) runtime.config = { ...runtime.config, model: { provider: model.provider, id: model.id } };
 
-		const result = await runtime.resolveModel({ model: sessionModel, modelRegistry: registry, hasUI: false });
+			const result = await runtime.resolveModel({ model: sessionModel, modelRegistry: registry, hasUI: false });
 
-		expect(registry.getApiKeyAndHeaders).toHaveBeenCalledWith(model);
-		expect(result).toMatchObject({ ok: true, model: { ...model, baseUrl }, apiKey, headers });
-		if (!result.ok) throw new Error("model resolution failed");
-		expect(result.model).not.toBe(model);
-		expect(model.baseUrl).toBe("https://api.individual.githubcopilot.com");
-	});
+			expect(registry.getApiKeyAndHeaders).toHaveBeenCalledWith(model);
+			expect(result).toMatchObject({ ok: true, model: { ...model, baseUrl }, apiKey, headers });
+			if (!result.ok) throw new Error("model resolution failed");
+			expect(result.model).not.toBe(model);
+			expect(model.baseUrl).toBe("https://api.individual.githubcopilot.com");
+		},
+	);
 
 	it.each([undefined, ""])("keeps the original model when auth baseUrl is %j", async (baseUrl) => {
 		const runtime = new Runtime();
@@ -151,7 +163,8 @@ describe("Runtime V3 behavior", () => {
 		expect(registry.isUsingOAuth).toHaveBeenCalledWith(model);
 		expect(result).toEqual({
 			ok: false,
-			reason: 'authentication failed for provider "openai-codex" — OAuth credentials may have expired; run \'/login openai-codex\' to re-authenticate',
+			reason:
+				"authentication failed for provider \"openai-codex\" — OAuth credentials may have expired; run '/login openai-codex' to re-authenticate",
 		});
 	});
 
@@ -181,9 +194,15 @@ describe("Runtime V3 behavior", () => {
 		const runtime = new Runtime();
 		const notify = vi.fn();
 
-		expect(runtime.recordConsolidationStageError({ hasUI: true, ui: { notify } }, "observer", new Error("observe failed"))).toBe("observe failed");
-		expect(runtime.recordConsolidationStageError({ hasUI: true, ui: { notify } }, "reflector", new Error("reflect failed"))).toBe("reflect failed");
-		expect(runtime.recordConsolidationStageError({ hasUI: true, ui: { notify } }, "dropper", "drop failed")).toBe("drop failed");
+		expect(
+			runtime.recordConsolidationStageError({ hasUI: true, ui: { notify } }, "observer", new Error("observe failed")),
+		).toBe("observe failed");
+		expect(
+			runtime.recordConsolidationStageError({ hasUI: true, ui: { notify } }, "reflector", new Error("reflect failed")),
+		).toBe("reflect failed");
+		expect(runtime.recordConsolidationStageError({ hasUI: true, ui: { notify } }, "dropper", "drop failed")).toBe(
+			"drop failed",
+		);
 
 		expect(runtime.lastObserverError).toBe("observe failed");
 		expect(runtime.lastReflectorError).toBe("reflect failed");
@@ -210,8 +229,8 @@ describe("Runtime V3 behavior", () => {
 				apiKey: "test-key",
 				headers: { Authorization: "Bearer test" },
 				env: { CLOUDFLARE_ACCOUNT_ID: "abc123" },
-				baseUrl: "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
-			}
+				baseUrl: "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",
+			},
 		});
 
 		const result = await runtime.resolveModel({ model, modelRegistry: registry, hasUI: false });
@@ -222,7 +241,7 @@ describe("Runtime V3 behavior", () => {
 			apiKey: "test-key",
 			headers: { Authorization: "Bearer test" },
 			env: { CLOUDFLARE_ACCOUNT_ID: "abc123" },
-			baseUrl: "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+			baseUrl: "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",
 		});
 	});
 
@@ -244,7 +263,11 @@ describe("Runtime V3 behavior", () => {
 		it("resolves the fallback when the primary model has no usable auth", async () => {
 			const runtime = new Runtime();
 			const notify = vi.fn();
-			runtime.config = { ...runtime.config, model: { provider: "anthropic", id: "haiku" }, fallbackModel: { ...FALLBACK } };
+			runtime.config = {
+				...runtime.config,
+				model: { provider: "anthropic", id: "haiku" },
+				fallbackModel: { ...FALLBACK },
+			};
 			const registry = fallbackRegistry({ ok: false, error: "expired" }, { ok: true, apiKey: "go-key" });
 
 			const result = await runtime.resolveModel({
@@ -298,29 +321,47 @@ describe("Runtime V3 behavior", () => {
 		it("resolveFallbackModel reports unset, identical, and missing fallbacks", async () => {
 			const runtime = new Runtime();
 			const registry = {
-				find: vi.fn((provider: string) => (provider === "anthropic" ? { provider: "anthropic", id: "haiku" } : undefined)),
+				find: vi.fn((provider: string) =>
+					provider === "anthropic" ? { provider: "anthropic", id: "haiku" } : undefined,
+				),
 				getApiKeyAndHeaders: vi.fn(async () => ({ ok: true, apiKey: "k" })),
 			};
 
-			await expect(runtime.resolveFallbackModel({ model: undefined, modelRegistry: registry, hasUI: false })).resolves.toEqual({
+			await expect(
+				runtime.resolveFallbackModel({ model: undefined, modelRegistry: registry, hasUI: false }),
+			).resolves.toEqual({
 				ok: false,
 				reason: "no fallback model configured",
 			});
 
-			runtime.config = { ...runtime.config, model: { provider: "anthropic", id: "haiku" }, fallbackModel: { provider: "anthropic", id: "haiku" } };
-			await expect(runtime.resolveFallbackModel({ model: undefined, modelRegistry: registry, hasUI: false })).resolves.toEqual({
+			runtime.config = {
+				...runtime.config,
+				model: { provider: "anthropic", id: "haiku" },
+				fallbackModel: { provider: "anthropic", id: "haiku" },
+			};
+			await expect(
+				runtime.resolveFallbackModel({ model: undefined, modelRegistry: registry, hasUI: false }),
+			).resolves.toEqual({
 				ok: false,
 				reason: "fallback model anthropic/haiku is identical to the effective primary model",
 			});
 
 			runtime.config = { ...runtime.config, model: undefined, fallbackModel: { provider: "anthropic", id: "haiku" } };
-			await expect(runtime.resolveFallbackModel({ model: { provider: "anthropic", id: "haiku" }, modelRegistry: registry, hasUI: false })).resolves.toEqual({
+			await expect(
+				runtime.resolveFallbackModel({
+					model: { provider: "anthropic", id: "haiku" },
+					modelRegistry: registry,
+					hasUI: false,
+				}),
+			).resolves.toEqual({
 				ok: false,
 				reason: "fallback model anthropic/haiku is identical to the effective primary model",
 			});
 
 			runtime.config = { ...runtime.config, fallbackModel: { ...FALLBACK } };
-			await expect(runtime.resolveFallbackModel({ model: undefined, modelRegistry: registry, hasUI: false })).resolves.toEqual({
+			await expect(
+				runtime.resolveFallbackModel({ model: undefined, modelRegistry: registry, hasUI: false }),
+			).resolves.toEqual({
 				ok: false,
 				reason: "fallback model opencode-go/deepseek-v4.1-flash not found",
 			});
@@ -336,12 +377,17 @@ describe("Runtime V3 behavior", () => {
 				isUsingOAuth: vi.fn((model: unknown) => model === fallback),
 			};
 
-			const result = await runtime.resolveFallbackModel({ model: { provider: "anthropic", id: "haiku" }, modelRegistry: registry, hasUI: false });
+			const result = await runtime.resolveFallbackModel({
+				model: { provider: "anthropic", id: "haiku" },
+				modelRegistry: registry,
+				hasUI: false,
+			});
 
 			expect(registry.isUsingOAuth).toHaveBeenCalledWith(fallback);
 			expect(result).toEqual({
 				ok: false,
-				reason: 'authentication failed for provider "openai-codex" — OAuth credentials may have expired; run \'/login openai-codex\' to re-authenticate',
+				reason:
+					"authentication failed for provider \"openai-codex\" — OAuth credentials may have expired; run '/login openai-codex' to re-authenticate",
 			});
 		});
 
@@ -355,16 +401,34 @@ describe("Runtime V3 behavior", () => {
 				hasConfiguredAuth: vi.fn((model: unknown) => model === fallback),
 			};
 
-			const result = await runtime.resolveFallbackModel({ model: { provider: "anthropic", id: "haiku" }, modelRegistry: registry, hasUI: false });
+			const result = await runtime.resolveFallbackModel({
+				model: { provider: "anthropic", id: "haiku" },
+				modelRegistry: registry,
+				hasUI: false,
+			});
 
 			expect(registry.hasConfiguredAuth).toHaveBeenCalledWith(fallback);
-			expect(result).toEqual({ ok: true, model: fallback, apiKey: undefined, headers: undefined, env: undefined, baseUrl: undefined });
+			expect(result).toEqual({
+				ok: true,
+				model: fallback,
+				apiKey: undefined,
+				headers: undefined,
+				env: undefined,
+				baseUrl: undefined,
+			});
 		});
 
 		it("resolveFallbackModel applies the same auth rules as the primary path", async () => {
 			const runtime = new Runtime();
-			runtime.config = { ...runtime.config, model: { provider: "anthropic", id: "haiku" }, fallbackModel: { ...FALLBACK } };
-			const registry = fallbackRegistry({ ok: true, apiKey: "primary" }, { ok: true, headers: { Authorization: "Bearer go" } });
+			runtime.config = {
+				...runtime.config,
+				model: { provider: "anthropic", id: "haiku" },
+				fallbackModel: { ...FALLBACK },
+			};
+			const registry = fallbackRegistry(
+				{ ok: true, apiKey: "primary" },
+				{ ok: true, headers: { Authorization: "Bearer go" } },
+			);
 
 			const result = await runtime.resolveFallbackModel({ model: undefined, modelRegistry: registry, hasUI: false });
 
@@ -393,7 +457,11 @@ describe("failure notifications", () => {
 	it("keeps the raw error for status and diagnostics", () => {
 		const runtime = new Runtime();
 
-		runtime.recordConsolidationStageError({ hasUI: true, ui: { notify: vi.fn() } }, "observer", new Error(providerError));
+		runtime.recordConsolidationStageError(
+			{ hasUI: true, ui: { notify: vi.fn() } },
+			"observer",
+			new Error(providerError),
+		);
 
 		expect(runtime.lastObserverError).toBe(providerError);
 	});
@@ -417,5 +485,32 @@ describe("failure notifications", () => {
 		});
 
 		expect(notify).toHaveBeenCalledWith("Observational memory: consolidation failed: line one line two", "warning");
+	});
+});
+
+describe("Runtime.abortConsolidation", () => {
+	it("aborts the consolidation run in flight and reports that it did", async () => {
+		const runtime = new Runtime();
+		let runSignal: AbortSignal | undefined;
+		let finishRun: () => void = () => undefined;
+		const work = () =>
+			new Promise<void>((resolve) => {
+				runSignal = runtime.consolidationAbortController?.signal;
+				finishRun = resolve;
+			});
+
+		const done = runtime.launchConsolidationTask({ hasUI: false } as never, work);
+
+		expect(runtime.abortConsolidation()).toBe(true);
+		expect(runSignal?.aborted).toBe(true);
+
+		finishRun();
+		await done;
+		expect(runtime.consolidationInFlight).toBe(false);
+		expect(runtime.abortConsolidation()).toBe(false);
+	});
+
+	it("reports nothing to abort when no consolidation is running", () => {
+		expect(new Runtime().abortConsolidation()).toBe(false);
 	});
 });

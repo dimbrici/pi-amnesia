@@ -34,7 +34,34 @@ export async function copyTextToClipboard(
 	return false;
 }
 
-export function runClipboardCommand(command: ClipboardCommand, text: string): Promise<boolean> {
+export interface ClipboardChildProcess {
+	stdin: {
+		on(event: "error", listener: () => void): unknown;
+		end(data: string, encoding: BufferEncoding): unknown;
+	};
+	on(event: "error", listener: () => void): unknown;
+	on(event: "close", listener: (code: number | null) => void): unknown;
+	kill(): unknown;
+}
+
+export type ClipboardSpawn = (
+	command: string,
+	args: readonly string[],
+	options: { stdio: ["pipe", "ignore", "ignore"] },
+) => ClipboardChildProcess;
+
+export interface RunClipboardOptions {
+	spawnFn?: ClipboardSpawn;
+	timeoutMs?: number;
+}
+
+export function runClipboardCommand(
+	command: ClipboardCommand,
+	text: string,
+	options: RunClipboardOptions = {},
+): Promise<boolean> {
+	const spawnFn = options.spawnFn ?? spawn;
+	const timeoutMs = options.timeoutMs ?? 2_000;
 	return new Promise((resolve) => {
 		let settled = false;
 		let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -46,14 +73,14 @@ export function runClipboardCommand(command: ClipboardCommand, text: string): Pr
 			resolve(ok);
 		};
 
-		const child = spawn(command.command, command.args, {
+		const child = spawnFn(command.command, command.args, {
 			stdio: ["pipe", "ignore", "ignore"],
 		});
 
 		timeout = setTimeout(() => {
 			child.kill();
 			finish(false);
-		}, 2_000);
+		}, timeoutMs);
 
 		child.on("error", () => finish(false));
 		child.on("close", (code) => finish(code === 0));

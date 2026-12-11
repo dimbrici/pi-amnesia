@@ -1,11 +1,11 @@
 import {
 	compactionRangeStartIndex,
+	type Entry,
 	fullProjection,
 	isSourceEntry,
 	latestCoverageIndex,
-	OM_OBSERVATIONS_RECORDED,
-	type Entry,
 	type Observation,
+	OM_OBSERVATIONS_RECORDED,
 } from "../session-ledger/index.js";
 import { estimateEntryTokens, estimateStringTokens } from "../tokens.js";
 import { editedEntryTokens, latestEdits, toolOutputOf } from "./edits.js";
@@ -68,6 +68,50 @@ function textOf(content: unknown): string {
 	return content.map((block) => (typeof block?.text === "string" ? block.text : "")).join("\n");
 }
 
+type EditsMap = ReturnType<typeof latestEdits>;
+
+function sumInContextSourceTokens(entries: Entry[], start: number, edits: EditsMap): number {
+	let total = 0;
+	for (let i = start; i < entries.length; i++) {
+		if (isSourceEntry(entries[i])) total += editedEntryTokens(entries[i], edits);
+	}
+	return total;
+}
+
+function collectQuotedObservationIds(edits: EditsMap): Set<string> {
+	const quoted = new Set<string>();
+	for (const replacement of edits.values()) {
+		if (!replacement) continue;
+		for (const id of quotedObservationIds(textOf(replacement.content))) quoted.add(id);
+	}
+	return quoted;
+}
+
+function buildEvictionDraft(
+	entry: Entry,
+	bySource: ReadonlyMap<string, Observation[]>,
+	quoted: Set<string>,
+	minTokens: number,
+): { draft: EvictionDraft; saved: number } | undefined {
+	if ((entry.message as { role?: unknown } | undefined)?.role !== "toolResult") return undefined;
+	const output = toolOutputOf(entry);
+	if (!output) return undefined;
+	const tokens = estimateEntryTokens(entry);
+	if (tokens < minTokens) return undefined;
+	const marker = buildMarker(
+		{ entryId: entry.id, toolName: output.toolName, lines: output.text.split("\n").length, chars: output.text.length },
+		bySource.get(entry.id) ?? [],
+		quoted,
+	);
+	const saved = tokens - estimateStringTokens(marker);
+	if (saved <= 0) return undefined;
+	for (const id of quotedObservationIds(marker)) quoted.add(id);
+	return {
+		draft: { type: "context_edit", targetId: entry.id, replacement: { content: [{ type: "text", text: marker }] } },
+		saved,
+	};
+}
+
 /**
  * Chooses tool results to evict, MemGPT style: when the context is over the high watermark, the
  * oldest large tool outputs that the observer has already covered are replaced, oldest first,
@@ -83,39 +127,27 @@ function textOf(content: unknown): string {
 export function planEvictions(entries: Entry[], options: EvictionOptions): EvictionPlan {
 	const start = compactionRangeStartIndex(entries);
 	const edits = latestEdits(entries);
-	let total = 0;
-	for (let i = start; i < entries.length; i++) {
-		if (isSourceEntry(entries[i])) total += editedEntryTokens(entries[i], edits);
+	const beforeTokens = sumInContextSourceTokens(entries, start, edits);
+	if (beforeTokens <= options.aboveTokens) {
+		return { drafts: [], beforeTokens, afterTokens: beforeTokens, reason: "under-watermark" };
 	}
-	const beforeTokens = total;
-	if (total <= options.aboveTokens) return { drafts: [], beforeTokens, afterTokens: total, reason: "under-watermark" };
 
-	const limit = Math.min(latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) + 1, protectedFrom(entries, options.protectTurns));
+	const limit = Math.min(
+		latestCoverageIndex(entries, OM_OBSERVATIONS_RECORDED) + 1,
+		protectedFrom(entries, options.protectTurns),
+	);
 	const bySource = observationsBySource(entries);
-	const quoted = new Set<string>();
-	for (const replacement of edits.values()) {
-		if (replacement) for (const id of quotedObservationIds(textOf(replacement.content))) quoted.add(id);
-	}
-
+	const quoted = collectQuotedObservationIds(edits);
 	const drafts: EvictionDraft[] = [];
+	let total = beforeTokens;
+
 	for (let i = start; i < limit && total > options.targetTokens; i++) {
 		const entry = entries[i];
 		if (edits.has(entry.id)) continue;
-		if ((entry.message as { role?: unknown } | undefined)?.role !== "toolResult") continue;
-		const output = toolOutputOf(entry);
-		if (!output) continue;
-		const tokens = estimateEntryTokens(entry);
-		if (tokens < options.minTokens) continue;
-		const marker = buildMarker(
-			{ entryId: entry.id, toolName: output.toolName, lines: output.text.split("\n").length, chars: output.text.length },
-			bySource.get(entry.id) ?? [],
-			quoted,
-		);
-		const saved = tokens - estimateStringTokens(marker);
-		if (saved <= 0) continue;
-		for (const id of quotedObservationIds(marker)) quoted.add(id);
-		drafts.push({ type: "context_edit", targetId: entry.id, replacement: { content: [{ type: "text", text: marker }] } });
-		total -= saved;
+		const planned = buildEvictionDraft(entry, bySource, quoted, options.minTokens);
+		if (!planned) continue;
+		drafts.push(planned.draft);
+		total -= planned.saved;
 	}
 	return drafts.length > 0
 		? { drafts, beforeTokens, afterTokens: total }

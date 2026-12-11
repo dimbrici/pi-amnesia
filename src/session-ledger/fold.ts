@@ -1,12 +1,12 @@
 import {
+	type Entry,
 	isObservationsDroppedData,
 	isObservationsRecordedData,
 	isReflectionsRecordedData,
+	type Observation,
 	OM_OBSERVATIONS_DROPPED,
 	OM_OBSERVATIONS_RECORDED,
 	OM_REFLECTIONS_RECORDED,
-	type Entry,
-	type Observation,
 	type Reflection,
 } from "./types.js";
 
@@ -40,6 +40,31 @@ function isCustomEntry(entry: Entry, customType: string): boolean {
 	return entry.type === "custom" && entry.customType === customType;
 }
 
+function addFirstById<T extends { id: string }>(target: Map<string, T>, items: T[]): void {
+	for (const item of items) {
+		if (!target.has(item.id)) target.set(item.id, item);
+	}
+}
+
+function applyLedgerEntry(
+	entry: Entry,
+	observationsById: Map<string, Observation>,
+	reflectionsById: Map<string, Reflection>,
+	droppedObservationIds: Set<string>,
+): void {
+	if (isCustomEntry(entry, OM_OBSERVATIONS_RECORDED)) {
+		if (isObservationsRecordedData(entry.data)) addFirstById(observationsById, entry.data.observations);
+		return;
+	}
+	if (isCustomEntry(entry, OM_REFLECTIONS_RECORDED)) {
+		if (isReflectionsRecordedData(entry.data)) addFirstById(reflectionsById, entry.data.reflections);
+		return;
+	}
+	if (isCustomEntry(entry, OM_OBSERVATIONS_DROPPED) && isObservationsDroppedData(entry.data)) {
+		for (const observationId of entry.data.observationIds) droppedObservationIds.add(observationId);
+	}
+}
+
 /**
  * Fold valid V3 memory ledger entries from the branch root through the target entry.
  *
@@ -55,34 +80,7 @@ export function foldLedger(entries: Entry[], options: FoldLedgerOptions = {}): F
 
 	for (let i = 0; i <= endIdx; i++) {
 		const entry = entries[i];
-		if (!entry) continue;
-
-		if (isCustomEntry(entry, OM_OBSERVATIONS_RECORDED)) {
-			if (!isObservationsRecordedData(entry.data)) continue;
-			for (const observation of entry.data.observations) {
-				if (!observationsById.has(observation.id)) {
-					observationsById.set(observation.id, observation);
-				}
-			}
-			continue;
-		}
-
-		if (isCustomEntry(entry, OM_REFLECTIONS_RECORDED)) {
-			if (!isReflectionsRecordedData(entry.data)) continue;
-			for (const reflection of entry.data.reflections) {
-				if (!reflectionsById.has(reflection.id)) {
-					reflectionsById.set(reflection.id, reflection);
-				}
-			}
-			continue;
-		}
-
-		if (isCustomEntry(entry, OM_OBSERVATIONS_DROPPED)) {
-			if (!isObservationsDroppedData(entry.data)) continue;
-			for (const observationId of entry.data.observationIds) {
-				droppedObservationIds.add(observationId);
-			}
-		}
+		if (entry) applyLedgerEntry(entry, observationsById, reflectionsById, droppedObservationIds);
 	}
 
 	const observations = Array.from(observationsById.values());

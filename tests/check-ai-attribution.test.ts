@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findAiAttribution, stripAiAttribution } from "../scripts/check-ai-attribution.mjs";
+import { findAiAttribution, main, stripAiAttribution } from "../scripts/check-ai-attribution.mjs";
 
 describe("findAiAttribution", () => {
 	it("accepts a plain conventional commit", () => {
@@ -67,5 +67,67 @@ describe("stripAiAttribution", () => {
 	it("keeps prose that only mentions the check", () => {
 		const prose = "The AI-attribution check rejects Generated-with footers naming a tool.";
 		expect(stripAiAttribution(prose)).toBe(prose);
+	});
+});
+
+describe("main CLI", () => {
+	function makeIo(files: Record<string, string> = {}, rangeCommits: Array<{ sha: string; body: string }> = []) {
+		const stdout: string[] = [];
+		const errors: string[] = [];
+		const ranges: string[] = [];
+		return {
+			stdout,
+			errors,
+			ranges,
+			io: {
+				readFile: (path: string) => files[path] ?? "",
+				commitsInRange: (range: string) => {
+					ranges.push(range);
+					return rangeCommits;
+				},
+				writeStdout: (text: string) => stdout.push(text),
+				logError: (line: string) => errors.push(line),
+			},
+		};
+	}
+
+	it("strips attribution lines for --strip and returns 0", () => {
+		const { io, stdout, errors } = makeIo({
+			"body.md": "Summary\n\n---\nGenerated with Claude\n",
+		});
+		expect(main(["--strip", "body.md"], io)).toBe(0);
+		expect(stdout.join("")).toBe("Summary\n");
+		expect(errors).toEqual([]);
+	});
+
+	it("checks --message-file and returns 0 on clean input and 1 on attribution", () => {
+		const clean = makeIo({ "ok.txt": "fix: tighten guard" });
+		expect(main(["--message-file", "ok.txt"], clean.io)).toBe(0);
+		expect(clean.errors).toEqual([]);
+
+		const bad = makeIo({ "bad.txt": "fix: x\n\nCo-authored-by: Codex <codex@openai.com>" });
+		expect(main(["--message-file", "bad.txt"], bad.io)).toBe(1);
+		expect(bad.errors[0]).toContain("commit message: AI credited in a trailer:");
+		expect(bad.errors.at(-1)).toContain("Remove AI attribution lines");
+	});
+
+	it("checks --range commits, forwards the range argument, and reports findings per sha", () => {
+		const { io, errors, ranges } = makeIo({}, [
+			{ sha: "111111111111", body: "feat: clean" },
+			{ sha: "222222222222", body: "feat: bad\n\nGenerated with Aider" },
+		]);
+		expect(main(["--range", "main..HEAD"], io)).toBe(1);
+		expect(ranges).toEqual(["main..HEAD"]);
+		expect(errors[0]).toContain("222222222222: AI generation footer: Generated with Aider");
+	});
+
+	it("prints usage and returns 2 on unknown or incomplete arguments", () => {
+		const { io, errors } = makeIo();
+		expect(main([], io)).toBe(2);
+		expect(main(["--unknown", "x"], io)).toBe(2);
+		expect(main(["--strip"], io)).toBe(2);
+		expect(main(["--message-file"], io)).toBe(2);
+		expect(main(["--range"], io)).toBe(2);
+		expect(errors[0]).toContain("usage: check-ai-attribution.mjs");
 	});
 });
