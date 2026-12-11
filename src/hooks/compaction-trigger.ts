@@ -1,8 +1,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { resolveCompactAfterTokens } from "../config.js";
-import { observedTokensSinceLastCompaction, rawTokensSinceLastCompaction, type Entry } from "../session-ledger/index.js";
-import type { Runtime } from "../runtime.js";
 import { observedContextTokensSinceLastCompaction } from "../evict/edits.js";
+import type { Runtime } from "../runtime.js";
+import {
+	type Entry,
+	observedTokensSinceLastCompaction,
+	rawTokensSinceLastCompaction,
+} from "../session-ledger/index.js";
 
 /**
  * Source tokens counted toward the proactive threshold. Normally only tokens
@@ -18,7 +22,9 @@ import { observedContextTokensSinceLastCompaction } from "../evict/edits.js";
  */
 export function compactionProgress(runtime: Runtime, entries: Entry[]): number {
 	if (runtime.config.piAutoCompactionEnabled === false) return rawTokensSinceLastCompaction(entries);
-	return runtime.config.evict ? observedContextTokensSinceLastCompaction(entries) : observedTokensSinceLastCompaction(entries);
+	return runtime.config.evict
+		? observedContextTokensSinceLastCompaction(entries)
+		: observedTokensSinceLastCompaction(entries);
 }
 
 export function progressLabel(runtime: Runtime): "observed" | "estimated" {
@@ -33,78 +39,97 @@ export function registerCompactionTrigger(pi: ExtensionAPI, runtime: Runtime): v
 	pi.on("agent_settled", (_event, ctx) => maybeTriggerCompaction(runtime, ctx));
 }
 
+type NotifyFn = (message: string, level: "info" | "error") => void;
+
+function createNotifier(ctx: CompactionTriggerCtx): NotifyFn {
+	// Capture ctx properties synchronously — the setTimeout + async work below
+	// may outlive the extension ctx (stale after session replacement/reload).
+	const hasUI = ctx.hasUI;
+	const ui = ctx.ui;
+	return (message, level) => {
+		if (hasUI && ui) ui.notify(message, level);
+	};
+}
+
+function branchEntries(ctx: CompactionTriggerCtx): Entry[] | undefined {
+	return ctx.sessionManager?.getBranch?.() as Entry[] | undefined;
+}
+
+function buildCompactCallbacks(runtime: Runtime, notify: NotifyFn) {
+	return {
+		onComplete: () => {
+			runtime.compactInFlight = false;
+			notify("Observational memory: compaction complete", "info");
+		},
+		onError: (error: { message: string }) => {
+			runtime.compactInFlight = false;
+			if (error.message === "Compaction cancelled") {
+				// We already notified the user with the real reason before returning { cancel: true }.
+				return;
+			}
+			notify(`Observational memory: ${error.message}`, "error");
+		},
+	};
+}
+
+function shouldRunDeferredCompaction(
+	runtime: Runtime,
+	ctx: CompactionTriggerCtx,
+	threshold: number,
+	notify: NotifyFn,
+): boolean {
+	if (!ctx.isIdle()) {
+		notify("Observational memory: compaction deferred — agent became busy before compaction", "info");
+		return false;
+	}
+	const currentEntries = branchEntries(ctx);
+	if (!currentEntries) return false;
+	if (compactionProgress(runtime, currentEntries) < threshold) {
+		notify(
+			"Observational memory: compaction skipped — another compaction already ran before deferred compaction",
+			"info",
+		);
+		return false;
+	}
+	return true;
+}
+
+function runDeferredCompaction(runtime: Runtime, ctx: CompactionTriggerCtx, threshold: number, notify: NotifyFn): void {
+	try {
+		if (!shouldRunDeferredCompaction(runtime, ctx, threshold, notify)) {
+			runtime.compactInFlight = false;
+			return;
+		}
+		ctx.compact(buildCompactCallbacks(runtime, notify));
+	} catch (error) {
+		runtime.compactInFlight = false;
+		const msg = error instanceof Error ? error.message : String(error);
+		notify(`Observational memory: compact threw: ${msg}`, "error");
+	}
+}
+
 /**
  * Trigger proactive compaction when the observed-source threshold is reached
  * and Pi is idle. Also called after an idle-mode consolidation run finishes, so
  * compaction is not starved by memory work that ran on the same settled event.
  */
 export function maybeTriggerCompaction(runtime: Runtime, ctx: CompactionTriggerCtx): void {
-	{
-		runtime.ensureConfig(ctx.cwd);
-		if (runtime.config.passive === true) return;
-		if (runtime.compactInFlight) return;
+	runtime.ensureConfig(ctx.cwd);
+	if (runtime.config.passive === true || runtime.compactInFlight) return;
 
-		const entries = ctx.sessionManager?.getBranch?.() as Entry[] | undefined;
-		if (!entries) return;
-		const progress = compactionProgress(runtime, entries);
-		const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : undefined;
-		const threshold = resolveCompactAfterTokens(runtime.config, contextWindow);
-		if (progress < threshold) return;
+	const entries = branchEntries(ctx);
+	if (!entries) return;
+	const progress = compactionProgress(runtime, entries);
+	const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : undefined;
+	const threshold = resolveCompactAfterTokens(runtime.config, contextWindow);
+	if (progress < threshold) return;
 
-		// Capture ctx properties synchronously — the setTimeout + async work below
-		// may outlive the extension ctx (stale after session replacement/reload).
-		const hasUI = ctx.hasUI;
-		const ui = ctx.ui;
+	const notify = createNotifier(ctx);
+	notify(
+		`Observational memory: compaction threshold reached (~${progress.toLocaleString()} ${progressLabel(runtime)} source tokens); triggering compaction`,
+		"info",
+	);
 
-		if (hasUI) ui?.notify(
-			`Observational memory: compaction threshold reached (~${progress.toLocaleString()} ${progressLabel(runtime)} source tokens); triggering compaction`,
-			"info",
-		);
-
-		runtime.compactInFlight = true;
-		setTimeout(() => {
-			try {
-				if (!ctx.isIdle()) {
-					runtime.compactInFlight = false;
-					if (hasUI) ui?.notify(
-						"Observational memory: compaction deferred — agent became busy before compaction",
-						"info",
-					);
-					return;
-				}
-				const currentEntries = ctx.sessionManager?.getBranch?.() as Entry[] | undefined;
-				if (!currentEntries) {
-					runtime.compactInFlight = false;
-					return;
-				}
-				const currentProgress = compactionProgress(runtime, currentEntries);
-				if (currentProgress < threshold) {
-					runtime.compactInFlight = false;
-					if (hasUI) ui?.notify(
-						"Observational memory: compaction skipped — another compaction already ran before deferred compaction",
-						"info",
-					);
-					return;
-				}
-				ctx.compact({
-					onComplete: () => {
-						runtime.compactInFlight = false;
-						if (hasUI) ui?.notify("Observational memory: compaction complete", "info");
-					},
-					onError: (error: { message: string }) => {
-						runtime.compactInFlight = false;
-						if (error.message === "Compaction cancelled") {
-							// We already notified the user with the real reason before returning { cancel: true }.
-							return;
-						}
-						if (hasUI) ui?.notify(`Observational memory: ${error.message}`, "error");
-					},
-				});
-			} catch (error) {
-				runtime.compactInFlight = false;
-				const msg = error instanceof Error ? error.message : String(error);
-				if (hasUI) ui?.notify(`Observational memory: compact threw: ${msg}`, "error");
-			}
-		}, 0);
-	}
+	runtime.compactInFlight = true;
+	setTimeout(() => runDeferredCompaction(runtime, ctx, threshold, notify), 0);
 }
