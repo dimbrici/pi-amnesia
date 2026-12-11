@@ -5,7 +5,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { normalizeId } from "../guard/retrieve.js";
 import { Store } from "../guard/store.js";
-import { renderRecallSourceEntries, renderRecallSourceEntry } from "../serialize.js";
+import { formatRecallTimestamp, renderRecallSourceEntries, renderRecallSourceEntry } from "../serialize.js";
 import type { Observation, Reflection } from "../session-ledger/index.js";
 import {
 	type Entry,
@@ -70,23 +70,6 @@ export type RecallObservationToolDetails = {
 	message?: string;
 };
 
-function pad(n: number): string {
-	return n.toString().padStart(2, "0");
-}
-
-function fmtLocal(d: Date): string {
-	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function formatDisplayTimestamp(...values: Array<number | string | undefined>): string {
-	for (const v of values) {
-		if (v === undefined) continue;
-		const d = new Date(v);
-		if (!Number.isNaN(d.getTime())) return fmtLocal(d);
-	}
-	return "Unknown time";
-}
-
 function textContentBlocks(content: unknown): Array<Record<string, unknown>> {
 	return Array.isArray(content)
 		? content.filter((block): block is Record<string, unknown> => !!block && typeof block === "object")
@@ -97,40 +80,44 @@ function uniqueStrings(items: string[]): string[] {
 	return Array.from(new Set(items));
 }
 
+function assistantToolCallQualifiers(content: unknown): string[] {
+	const toolCalls = uniqueStrings(
+		textContentBlocks(content)
+			.filter((block) => block.type === "toolCall" && typeof block.name === "string")
+			.map((block) => block.name as string),
+	);
+	return toolCalls.length > 0 ? [`tool calls: ${toolCalls.join(", ")}`] : [];
+}
+
+function messageOriginAndQualifiers(
+	msg: Message,
+	entryTimestamp: string | undefined,
+): { origin: string; timestamp: string; qualifiers: string[] } {
+	const timestamp = formatRecallTimestamp(msg.timestamp, entryTimestamp);
+	if (msg.role === "user") return { origin: "User", timestamp, qualifiers: [] };
+	if (msg.role === "assistant") {
+		return { origin: "Assistant", timestamp, qualifiers: assistantToolCallQualifiers(msg.content) };
+	}
+	const toolName = (msg as ToolResultMessage).toolName;
+	const label = typeof toolName === "string" && toolName ? toolName : "unknown";
+	return { origin: `Tool result: ${label}`, timestamp, qualifiers: [] };
+}
+
+function nonMessageOriginAndQualifiers(entry: Entry): { origin: string; timestamp: string; qualifiers: string[] } {
+	const timestamp = formatRecallTimestamp(entry.timestamp);
+	if (entry.type === "custom_message") {
+		const qualifiers = typeof entry.customType === "string" && entry.customType ? [`custom: ${entry.customType}`] : [];
+		return { origin: "Custom message", timestamp, qualifiers };
+	}
+	if (entry.type === "branch_summary") return { origin: "Branch summary", timestamp, qualifiers: [] };
+	return { origin: entry.type || "Entry", timestamp, qualifiers: [] };
+}
+
 function sourceOriginAndQualifiers(entry: Entry): { origin: string; timestamp: string; qualifiers: string[] } {
 	if (entry.type === "message" && entry.message && typeof entry.message === "object") {
-		const msg = entry.message as Message;
-		const timestamp = formatDisplayTimestamp(msg.timestamp, entry.timestamp);
-		if (msg.role === "user") return { origin: "User", timestamp, qualifiers: [] };
-		if (msg.role === "assistant") {
-			const toolCalls = uniqueStrings(
-				textContentBlocks(msg.content)
-					.filter((block) => block.type === "toolCall" && typeof block.name === "string")
-					.map((block) => block.name as string),
-			);
-			return {
-				origin: "Assistant",
-				timestamp,
-				qualifiers: toolCalls.length > 0 ? [`tool calls: ${toolCalls.join(", ")}`] : [],
-			};
-		}
-		const toolName = (msg as ToolResultMessage).toolName;
-		return {
-			origin: `Tool result: ${typeof toolName === "string" && toolName ? toolName : "unknown"}`,
-			timestamp,
-			qualifiers: [],
-		};
+		return messageOriginAndQualifiers(entry.message as Message, entry.timestamp);
 	}
-	if (entry.type === "custom_message") {
-		return {
-			origin: "Custom message",
-			timestamp: formatDisplayTimestamp(entry.timestamp),
-			qualifiers: typeof entry.customType === "string" && entry.customType ? [`custom: ${entry.customType}`] : [],
-		};
-	}
-	if (entry.type === "branch_summary")
-		return { origin: "Branch summary", timestamp: formatDisplayTimestamp(entry.timestamp), qualifiers: [] };
-	return { origin: entry.type || "Entry", timestamp: formatDisplayTimestamp(entry.timestamp), qualifiers: [] };
+	return nonMessageOriginAndQualifiers(entry);
 }
 
 function renderSourceEntryContentOnly(entry: Entry): string | undefined {
@@ -216,19 +203,20 @@ function emptyDetails(
 	};
 }
 
-function aggregateStatus(details: Omit<RecallObservationToolDetails, "status">): RecallObservationToolStatus {
-	const observationOnly = details.reflections.length === 0 && details.unavailableSupportingObservations.length === 0;
-	if (details.partial) return "partial";
-	if (observationOnly && details.observations.some((match) => match.status === "source_unavailable"))
-		return "source_unavailable";
-	if (
-		observationOnly &&
+function hasNoResolvedSources(details: Omit<RecallObservationToolDetails, "status">): boolean {
+	return (
 		details.observations.length > 0 &&
 		details.sourceEntries.length === 0 &&
 		details.matches.every((match) => (match.sourceEntries ?? []).length === 0)
-	)
-		return "no_source";
-	return "ok";
+	);
+}
+
+function aggregateStatus(details: Omit<RecallObservationToolDetails, "status">): RecallObservationToolStatus {
+	if (details.partial) return "partial";
+	const observationOnly = details.reflections.length === 0 && details.unavailableSupportingObservations.length === 0;
+	if (!observationOnly) return "ok";
+	if (details.observations.some((match) => match.status === "source_unavailable")) return "source_unavailable";
+	return hasNoResolvedSources(details) ? "no_source" : "ok";
 }
 
 function friendlyNoSourceMessage(memoryId: string): string {
@@ -291,30 +279,45 @@ function unavailableSupportingLineText(item: RecallUnavailableSupportingObservat
 	return `Supporting observation ${item.observationId} is unavailable on the current branch.`;
 }
 
-function renderMemoryText(result: Extract<RecallResult, { status: "found" }>): string {
+function unavailableSourceEntriesSection(missingIds: string[], nonSourceIds: string[]): string | undefined {
+	const parts: string[] = [];
+	if (missingIds.length > 0) parts.push(`missing: ${missingIds.join(", ")}`);
+	if (nonSourceIds.length > 0) parts.push(`non-source: ${nonSourceIds.join(", ")}`);
+	return parts.length > 0 ? `Unavailable source entries: ${parts.join("; ")}` : undefined;
+}
+
+function memoryEvidenceSections(result: Extract<RecallResult, { status: "found" }>): string[] {
 	const sections: string[] = [];
-	if (result.collision)
+	if (result.collision) {
 		sections.push(
 			`Memory id ${result.memoryId} matched multiple observations/reflections; returning all available evidence from the current branch.`,
 		);
-	if (result.reflections.length > 0)
-		sections.push(
-			`Reflections:\n${result.reflections.map((match) => reflectionLineText(reflectionDetails(match.reflection, match.reflectionRecordIndex))).join("\n")}`,
-		);
-	if (result.observations.length > 0)
-		sections.push(
-			`Observations:\n${result.observations.map((match) => observationLineText(observationDetails(match.observation, match.status))).join("\n")}`,
-		);
-	if (result.missingSupportingObservationIds.length > 0)
-		sections.push(
-			`Unavailable supporting observations:\n${result.missingSupportingObservationIds.map((id) => unavailableSupportingLineText({ observationId: id })).join("\n")}`,
-		);
-	if (result.missingSourceEntryIds.length > 0 || result.nonSourceEntryIds.length > 0) {
-		const parts: string[] = [];
-		if (result.missingSourceEntryIds.length > 0) parts.push(`missing: ${result.missingSourceEntryIds.join(", ")}`);
-		if (result.nonSourceEntryIds.length > 0) parts.push(`non-source: ${result.nonSourceEntryIds.join(", ")}`);
-		sections.push(`Unavailable source entries: ${parts.join("; ")}`);
 	}
+	if (result.reflections.length > 0) {
+		const lines = result.reflections.map((match) =>
+			reflectionLineText(reflectionDetails(match.reflection, match.reflectionRecordIndex)),
+		);
+		sections.push(`Reflections:\n${lines.join("\n")}`);
+	}
+	if (result.observations.length > 0) {
+		const lines = result.observations.map((match) =>
+			observationLineText(observationDetails(match.observation, match.status)),
+		);
+		sections.push(`Observations:\n${lines.join("\n")}`);
+	}
+	return sections;
+}
+
+function renderMemoryText(result: Extract<RecallResult, { status: "found" }>): string {
+	const sections = memoryEvidenceSections(result);
+	if (result.missingSupportingObservationIds.length > 0) {
+		const lines = result.missingSupportingObservationIds.map((id) =>
+			unavailableSupportingLineText({ observationId: id }),
+		);
+		sections.push(`Unavailable supporting observations:\n${lines.join("\n")}`);
+	}
+	const unavailableSources = unavailableSourceEntriesSection(result.missingSourceEntryIds, result.nonSourceEntryIds);
+	if (unavailableSources) sections.push(unavailableSources);
 	const sourceText = renderRecallSourceEntries(result.sourceEntries);
 	if (sourceText.trim()) sections.push(`Sources:\n${sourceText}`);
 	if (sections.length === 0) sections.push(`Memory ${result.memoryId} was found, but no source evidence rendered.`);
@@ -465,37 +468,67 @@ function memoryRows(details: RecallObservationToolDetails): string[] {
 	];
 }
 
-function noteRows(details: RecallObservationToolDetails, sources: RecallSourceEntryDetails[]): string[] {
-	const notes: string[] = [];
+function failureNoteLine(details: RecallObservationToolDetails): string | undefined {
 	if (details.status === "invalid_id") {
-		notes.push(noteLine("invalid id", `memory ids must be 12 lowercase hex characters; received ${details.memoryId}`));
-		return notes;
+		return noteLine("invalid id", `memory ids must be 12 lowercase hex characters; received ${details.memoryId}`);
 	}
 	if (details.status === "not_found") {
-		notes.push(
-			noteLine("not found", `no observation or reflection with id ${details.memoryId} was found on the current branch`),
+		return noteLine(
+			"not found",
+			`no observation or reflection with id ${details.memoryId} was found on the current branch`,
 		);
-		return notes;
 	}
-	if (details.collision) notes.push(noteLine("id collision", `multiple memory items share ${details.memoryId}`));
-	if (details.observations.some((match) => match.observation.status === "dropped"))
-		notes.push(noteLine("dropped", "one or more observations are dropped from active memory but remain recallable"));
-	if (details.unavailableSupportingObservations.length > 0)
+	return undefined;
+}
+
+function hasAnyMemoryMatch(details: RecallObservationToolDetails): boolean {
+	return details.reflections.length > 0 || details.observations.length > 0 || details.matches.length > 0;
+}
+
+function missingEvidenceNotes(details: RecallObservationToolDetails, sources: RecallSourceEntryDetails[]): string[] {
+	const notes: string[] = [];
+	if (details.unavailableSupportingObservations.length > 0) {
 		notes.push(
 			noteLine(
 				"missing support",
 				details.unavailableSupportingObservations.map((item) => item.observationId).join(", "),
 			),
 		);
-	if (details.missingSourceEntryIds.length > 0)
+	}
+	if (details.missingSourceEntryIds.length > 0) {
 		notes.push(noteLine("missing source", details.missingSourceEntryIds.join(", ")));
+	}
 	if (details.nonSourceEntryIds.length > 0) notes.push(noteLine("non-source", details.nonSourceEntryIds.join(", ")));
-	if (
-		sources.length === 0 &&
-		(details.reflections.length > 0 || details.observations.length > 0 || details.matches.length > 0)
-	)
+	if (sources.length === 0 && hasAnyMemoryMatch(details)) {
 		notes.push(noteLine("unavailable evidence", unavailableEvidenceMessage(details)));
+	}
 	return notes;
+}
+
+function noteRows(details: RecallObservationToolDetails, sources: RecallSourceEntryDetails[]): string[] {
+	const failure = failureNoteLine(details);
+	if (failure) return [failure];
+	const notes: string[] = [];
+	if (details.collision) notes.push(noteLine("id collision", `multiple memory items share ${details.memoryId}`));
+	if (details.observations.some((match) => match.observation.status === "dropped")) {
+		notes.push(noteLine("dropped", "one or more observations are dropped from active memory but remain recallable"));
+	}
+	notes.push(...missingEvidenceNotes(details, sources));
+	return notes;
+}
+
+function fallbackResultText(content: AgentToolResult<RecallObservationToolDetails>["content"]): string {
+	const text = content
+		.filter((part): part is { type: "text"; text: string } => part.type === "text" && typeof part.text === "string")
+		.map((part) => part.text)
+		.join("\n");
+	return text || "recall";
+}
+
+function appendSection(lines: string[], section: string[]): void {
+	if (section.length === 0) return;
+	if (lines.length > 0) lines.push("");
+	lines.push(...section);
 }
 
 export function formatRecallResultForTui(
@@ -503,21 +536,12 @@ export function formatRecallResultForTui(
 	expanded: boolean,
 ): string {
 	const details = result.details;
-	if (!details) {
-		const text = result.content
-			.filter((part): part is { type: "text"; text: string } => part.type === "text" && typeof part.text === "string")
-			.map((part) => part.text)
-			.join("\n");
-		return text || "recall";
-	}
+	if (!details) return fallbackResultText(result.content);
 	const sources = sourceEntriesFromDetails(details);
 	const lines: string[] = [];
-	const rows = memoryRows(details);
-	const notes = noteRows(details, sources);
-	lines.push(...rows);
-	if (rows.length > 0 && notes.length > 0) lines.push("");
-	lines.push(...notes);
-	if ((rows.length > 0 || notes.length > 0) && sources.length > 0) lines.push("");
+	appendSection(lines, memoryRows(details));
+	appendSection(lines, noteRows(details, sources));
+	if (lines.length > 0 && sources.length > 0) lines.push("");
 	pushSourceLines(lines, sources, expanded);
 	if (!expanded && sources.some((source) => source.content)) lines.push("", "(Ctrl+O to expand)");
 	return lines.join("\n").trimEnd();

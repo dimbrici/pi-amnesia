@@ -187,6 +187,20 @@ export const COMPACTION_RETAINED_FALLBACK_MAX_TOKENS = 60_000;
  */
 export const COMPACTION_RETAINED_CONTEXT_RATIO = 0.5;
 
+function resolveContextBudget(options: {
+	explicit: number | undefined;
+	contextWindow: number | undefined;
+	ratio: number;
+	fallback: number;
+}): number {
+	const { explicit, contextWindow, ratio, fallback } = options;
+	if (explicit !== undefined && explicit > 0) return explicit;
+	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
+		return Math.max(1, Math.floor(contextWindow * ratio));
+	}
+	return fallback;
+}
+
 /**
  * Resolve how many estimated source tokens the compaction hook may retain when
  * observation coverage lags behind Pi's proposed retention boundary.
@@ -197,13 +211,12 @@ export const COMPACTION_RETAINED_CONTEXT_RATIO = 0.5;
  * when the window is unknown.
  */
 export function resolveCompactionMaxRetainedTokens(config: Config, contextWindow: number | undefined): number {
-	if (config.compactionMaxRetainedTokens !== undefined && config.compactionMaxRetainedTokens > 0) {
-		return config.compactionMaxRetainedTokens;
-	}
-	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-		return Math.max(1, Math.floor(contextWindow * COMPACTION_RETAINED_CONTEXT_RATIO));
-	}
-	return COMPACTION_RETAINED_FALLBACK_MAX_TOKENS;
+	return resolveContextBudget({
+		explicit: config.compactionMaxRetainedTokens,
+		contextWindow,
+		ratio: COMPACTION_RETAINED_CONTEXT_RATIO,
+		fallback: COMPACTION_RETAINED_FALLBACK_MAX_TOKENS,
+	});
 }
 
 /** Summary budget used when `compactionSummaryMaxTokens` is unset and the context window is unknown. */
@@ -219,13 +232,12 @@ export const COMPACTION_SUMMARY_CONTEXT_RATIO = 0.125;
  * when the window is unknown.
  */
 export function resolveCompactionSummaryMaxTokens(config: Config, contextWindow: number | undefined): number {
-	if (config.compactionSummaryMaxTokens !== undefined && config.compactionSummaryMaxTokens > 0) {
-		return config.compactionSummaryMaxTokens;
-	}
-	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-		return Math.max(1, Math.floor(contextWindow * COMPACTION_SUMMARY_CONTEXT_RATIO));
-	}
-	return COMPACTION_SUMMARY_FALLBACK_MAX_TOKENS;
+	return resolveContextBudget({
+		explicit: config.compactionSummaryMaxTokens,
+		contextWindow,
+		ratio: COMPACTION_SUMMARY_CONTEXT_RATIO,
+		fallback: COMPACTION_SUMMARY_FALLBACK_MAX_TOKENS,
+	});
 }
 
 /** Worker prior-memory budget used when unset and the memory model's context window is unknown. */
@@ -242,14 +254,23 @@ export const WORKER_MEMORY_CONTEXT_RATIO = 0.25;
  * reservation this keeps a worker request inside the window.
  */
 export function resolveWorkerMemoryMaxTokens(config: Config, contextWindow: number | undefined): number {
-	if (config.workerMemoryMaxTokens !== undefined && config.workerMemoryMaxTokens > 0) return config.workerMemoryMaxTokens;
-	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-		return Math.max(1, Math.floor(contextWindow * WORKER_MEMORY_CONTEXT_RATIO));
-	}
-	return WORKER_MEMORY_FALLBACK_MAX_TOKENS;
+	return resolveContextBudget({
+		explicit: config.workerMemoryMaxTokens,
+		contextWindow,
+		ratio: WORKER_MEMORY_CONTEXT_RATIO,
+		fallback: WORKER_MEMORY_FALLBACK_MAX_TOKENS,
+	});
 }
 
-export const THINKING_LEVEL_VALUES: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const THINKING_LEVEL_VALUES: readonly ModelThinkingLevel[] = [
+	"off",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+] as const;
 
 /** Observer chunk cap used when no config is set and the model's context window is unknown. */
 export const OBSERVER_CHUNK_FALLBACK_MAX_TOKENS = 60_000;
@@ -285,10 +306,7 @@ export function resolveObserverChunkMaxTokens(config: Config, contextWindow: num
 		return Math.max(OBSERVER_CHUNK_MIN_TOKENS, config.observerChunkMaxTokens);
 	}
 	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-		return Math.max(
-			OBSERVER_CHUNK_MIN_TOKENS,
-			Math.floor(contextWindow * OBSERVER_CHUNK_CONTEXT_RATIO),
-		);
+		return Math.max(OBSERVER_CHUNK_MIN_TOKENS, Math.floor(contextWindow * OBSERVER_CHUNK_CONTEXT_RATIO));
 	}
 	return OBSERVER_CHUNK_FALLBACK_MAX_TOKENS;
 }
@@ -347,49 +365,66 @@ function normalizeModel(value: unknown): ConfiguredModel | undefined {
 	return model;
 }
 
+const POSITIVE_INTEGER_KEYS = [
+	"observeAfterTokens",
+	"reflectAfterTokens",
+	"observerChunkMaxTokens",
+	"compactAfterTokens",
+	"compactionMaxRetainedTokens",
+	"compactionSummaryMaxTokens",
+	"workerMemoryMaxTokens",
+	"observationsPoolMaxTokens",
+	"observationsPoolTargetTokens",
+	"agentMaxTurns",
+	"agentMaxTokens",
+	"evictAboveTokens",
+	"evictTargetTokens",
+	"evictMinTokens",
+] as const;
+
+const NON_NEGATIVE_INTEGER_KEYS = ["compactionCatchUpMaxChunks", "evictProtectTurns", "guardTargetChars"] as const;
+
+const BOOLEAN_KEYS = ["consolidateWhenIdle", "showWorkerNotifications", "passive", "evict", "debugLog"] as const;
+
+function copyPositiveIntegers(value: Record<string, unknown>, target: Partial<Config>): void {
+	for (const key of POSITIVE_INTEGER_KEYS) {
+		const normalizedValue = positiveIntegerOrUndefined(value[key]);
+		if (normalizedValue !== undefined) target[key] = normalizedValue;
+	}
+}
+
+function copyNonNegativeIntegers(value: Record<string, unknown>, target: Partial<Config>): void {
+	for (const key of NON_NEGATIVE_INTEGER_KEYS) {
+		const n = value[key];
+		if (typeof n === "number" && Number.isInteger(n) && n >= 0) target[key] = n;
+	}
+}
+
+function copyBooleans(value: Record<string, unknown>, target: Partial<Config>): void {
+	for (const key of BOOLEAN_KEYS) {
+		const flag = value[key];
+		if (typeof flag === "boolean") target[key] = flag;
+	}
+}
+
+function copyConfiguredModels(value: Record<string, unknown>, target: Partial<Config>): void {
+	const model = normalizeModel(value.model);
+	if (model) target.model = model;
+	const fallbackModel = normalizeModel(value.fallbackModel);
+	if (fallbackModel) target.fallbackModel = fallbackModel;
+}
+
 function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config> {
 	const normalized: Partial<Config> = {};
-	const numberKeys = [
-		"observeAfterTokens",
-		"reflectAfterTokens",
-		"observerChunkMaxTokens",
-		"compactAfterTokens",
-		"compactionMaxRetainedTokens",
-		"compactionSummaryMaxTokens",
-		"workerMemoryMaxTokens",
-		"observationsPoolMaxTokens",
-		"observationsPoolTargetTokens",
-		"agentMaxTurns",
-		"agentMaxTokens",
-		"evictAboveTokens",
-		"evictTargetTokens",
-		"evictMinTokens",
-	] as const;
-	for (const key of numberKeys) {
-		const normalizedValue = positiveIntegerOrUndefined(value[key]);
-		if (normalizedValue !== undefined) normalized[key] = normalizedValue;
-	}
-	if (Number.isInteger(value.compactionCatchUpMaxChunks) && (value.compactionCatchUpMaxChunks as number) >= 0) {
-		normalized.compactionCatchUpMaxChunks = value.compactionCatchUpMaxChunks as number;
-	}
+	copyPositiveIntegers(value, normalized);
+	copyNonNegativeIntegers(value, normalized);
+	copyBooleans(value, normalized);
+	copyConfiguredModels(value, normalized);
 	if (isCompactAfterTokensMode(value.compactAfterTokensMode)) {
 		normalized.compactAfterTokensMode = value.compactAfterTokensMode;
 	}
 	const ratio = validRatioOrUndefined(value.compactAfterTokensRatio);
 	if (ratio !== undefined) normalized.compactAfterTokensRatio = ratio;
-	if (typeof value.consolidateWhenIdle === "boolean") normalized.consolidateWhenIdle = value.consolidateWhenIdle;
-	if (typeof value.showWorkerNotifications === "boolean") normalized.showWorkerNotifications = value.showWorkerNotifications;
-	if (typeof value.passive === "boolean") normalized.passive = value.passive;
-	if (typeof value.evict === "boolean") normalized.evict = value.evict;
-	for (const key of ["evictProtectTurns", "guardTargetChars"] as const) {
-		const n = value[key];
-		if (Number.isInteger(n) && (n as number) >= 0) normalized[key] = n as number;
-	}
-	if (typeof value.debugLog === "boolean") normalized.debugLog = value.debugLog;
-	const model = normalizeModel(value.model);
-	if (model) normalized.model = model;
-	const fallbackModel = normalizeModel(value.fallbackModel);
-	if (fallbackModel) normalized.fallbackModel = fallbackModel;
 	return normalized;
 }
 
@@ -447,14 +482,12 @@ export function loadConfig(cwd: string, env: NodeJS.ProcessEnv = process.env): C
 		...projectConfig,
 		...envConfig,
 	};
-	const target = validTargetOrUndefined(
-		merged.observationsPoolTargetTokens,
-		merged.observationsPoolMaxTokens,
-	) ?? derivedObservationPoolTarget(merged.observationsPoolMaxTokens);
+	const target =
+		validTargetOrUndefined(merged.observationsPoolTargetTokens, merged.observationsPoolMaxTokens) ??
+		derivedObservationPoolTarget(merged.observationsPoolMaxTokens);
 
-	const piAutoCompactionEnabled = readPiCompactionEnabled(projectPath)
-		?? readPiCompactionEnabled(globalPath)
-		?? DEFAULTS.piAutoCompactionEnabled;
+	const piAutoCompactionEnabled =
+		readPiCompactionEnabled(projectPath) ?? readPiCompactionEnabled(globalPath) ?? DEFAULTS.piAutoCompactionEnabled;
 
 	// An inverted watermark pair would evict on every turn: fall back to the defaults.
 	const watermarksValid = merged.evictTargetTokens < merged.evictAboveTokens;

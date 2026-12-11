@@ -32,6 +32,7 @@ Code follows [ub-mode](https://github.com/unclebob/ub-mode): make it work, make 
 "Make it right" uses Uncle Bob's tools, run from the repository root:
 
 - [crapper](https://github.com/unclebob/crapper): every function under CRAP 10.
+  Flat-predicate exceptions at 100% coverage: `isMemoryDetails`, `isErrorSignal`, `isIdOrTimeKey`.
 - [dryer](https://github.com/unclebob/dryer): no duplication at similarity 0.8 or above.
 - [mutator](https://github.com/unclebob/mutator) (needs `../crapper` next to it): kill survivors, delete dead code.
 

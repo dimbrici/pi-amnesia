@@ -284,4 +284,34 @@ describe("V3 recall tool", () => {
 
 		expect(formatRecallRenderedResultForTui({ content: [], details } as never, false)).toBe("\n✓ success");
 	});
+
+	it("reports custom_message and branch_summary source origins and qualifiers", async () => {
+		const obs = observation("aaaaaaaaaaaa", { sourceEntryIds: ["custom-1", "sum-1"] });
+		const entries = [
+			{
+				type: "custom_message",
+				id: "custom-1",
+				parentId: null,
+				timestamp: "2026-03-19T12:00:00.000Z",
+				customType: "note",
+				content: "remember this",
+			},
+			{
+				type: "branch_summary",
+				id: "sum-1",
+				parentId: "custom-1",
+				timestamp: "2026-03-19T12:01:00.000Z",
+				summary: "earlier branch work",
+			},
+			observationsRecordedEntry("om-obs", { observations: [obs], coversUpToId: "sum-1" }),
+		];
+
+		const { result } = await execute("aaaaaaaaaaaa", entries);
+		expect(result.details.sourceEntries).toMatchObject([
+			{ id: "custom-1", origin: "Custom message", qualifiers: ["custom: note"] },
+			{ id: "sum-1", origin: "Branch summary", qualifiers: [] },
+		]);
+		expect(formatRecallRenderedResultForTui(result, false)).toContain("[custom]");
+		expect(formatRecallRenderedResultForTui(result, false)).toContain("[summary]");
+	});
 });

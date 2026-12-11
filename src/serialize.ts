@@ -15,13 +15,36 @@ function formatTimestamp(v: number | string | undefined): string {
 	return Number.isNaN(d.getTime()) ? "????-??-?? ??:??" : fmtLocal(d);
 }
 
-function formatRecallTimestamp(...values: Array<number | string | undefined>): string {
+export function formatRecallTimestamp(...values: Array<number | string | undefined>): string {
 	for (const v of values) {
 		if (v === undefined) continue;
 		const d = new Date(v);
 		if (!Number.isNaN(d.getTime())) return fmtLocal(d);
 	}
 	return "Unknown time";
+}
+
+function renderThinkingBlock(
+	record: Record<string, unknown>,
+	options: { omitRedactedThinking?: boolean; includeThinking?: boolean },
+): string | null {
+	if (options.omitRedactedThinking && record.redacted === true) return null;
+	if (options.includeThinking && typeof record.thinking === "string") return `[thinking: ${record.thinking}]`;
+	return "[non-text content omitted]";
+}
+
+function renderContentBlock(
+	block: unknown,
+	options: { omitRedactedThinking?: boolean; includeThinking?: boolean },
+): string | null {
+	if (!block || typeof block !== "object") return "[non-text content omitted]";
+	const record = block as Record<string, unknown>;
+	if (record.type === "text" && typeof record.text === "string") return record.text;
+	if (record.type === "thinking") return renderThinkingBlock(record, options);
+	if (record.type === "toolCall" && typeof record.name === "string") {
+		return `[${record.name}(${JSON.stringify(record.arguments ?? {})})]`;
+	}
+	return "[non-text content omitted]";
 }
 
 function textAndPlaceholders(
@@ -32,29 +55,9 @@ function textAndPlaceholders(
 	if (!Array.isArray(content)) return "[non-text content omitted]";
 
 	const parts: string[] = [];
-	for (const block of content as Array<Record<string, unknown>>) {
-		if (!block || typeof block !== "object") {
-			parts.push("[non-text content omitted]");
-			continue;
-		}
-		if (block.type === "text" && typeof block.text === "string") {
-			parts.push(block.text);
-			continue;
-		}
-		if (block.type === "thinking") {
-			if (options.omitRedactedThinking && block.redacted === true) continue;
-			if (options.includeThinking && typeof block.thinking === "string") {
-				parts.push(`[thinking: ${block.thinking}]`);
-				continue;
-			}
-			parts.push("[non-text content omitted]");
-			continue;
-		}
-		if (block.type === "toolCall" && typeof block.name === "string") {
-			parts.push(`[${block.name}(${JSON.stringify(block.arguments ?? {})})]`);
-			continue;
-		}
-		parts.push("[non-text content omitted]");
+	for (const block of content) {
+		const rendered = renderContentBlock(block, options);
+		if (rendered !== null) parts.push(rendered);
 	}
 	return parts.join("\n");
 }
@@ -153,24 +156,15 @@ export type RenderableEntry = {
 	summary?: unknown;
 };
 
+function customMessageLabel(customType: string | undefined, recallFormat: boolean): string {
+	const prefix = recallFormat ? "Custom message" : "Custom";
+	return customType ? `${prefix} (${customType})` : prefix;
+}
+
 function renderCustomMessage(entry: RenderableEntry, options: { recallFormat: boolean }): string {
 	const time = options.recallFormat ? formatRecallTimestamp(entry.timestamp) : formatTimestamp(entry.timestamp);
-	const text = options.recallFormat
-		? textAndPlaceholders(entry.content)
-		: typeof entry.content === "string"
-			? entry.content
-			: Array.isArray(entry.content)
-				? (entry.content as Array<{ type?: string; text?: string }>)
-						.filter((b) => b?.type === "text" && typeof b.text === "string")
-						.map((b) => b.text as string)
-						.join("\n")
-				: "";
-	if (options.recallFormat) {
-		const origin = entry.customType ? `Custom message (${entry.customType})` : "Custom message";
-		return `[${origin} @ ${time}]: ${text}`;
-	}
-	const tag = entry.customType ? `Custom (${entry.customType})` : "Custom";
-	return `[${tag} @ ${time}]: ${text}`;
+	const text = options.recallFormat ? textAndPlaceholders(entry.content) : textOnly(entry.content);
+	return `[${customMessageLabel(entry.customType, options.recallFormat)} @ ${time}]: ${text}`;
 }
 
 export function serializeBranchEntries(entries: RenderableEntry[]): string {
@@ -225,6 +219,13 @@ function isSourceRenderableEntry(entry: RenderableEntry): boolean {
 	return entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary";
 }
 
+function renderAddressedEntry(entry: RenderableEntry): { id: string; label: string; rendered: string } | undefined {
+	if (!entry.id || !isSourceRenderableEntry(entry)) return undefined;
+	const rendered = serializeBranchEntries([entry]);
+	if (!rendered.trim()) return undefined;
+	return { id: entry.id, label: `[Source entry id: ${entry.id}]`, rendered };
+}
+
 /**
  * Serialize complete source entries up to the token budget. If the first entry
  * alone exceeds the budget, include a clearly marked head/tail excerpt so one
@@ -238,31 +239,30 @@ export function serializeSourceAddressedBranchEntries(
 	const blocks: string[] = [];
 	const sourceEntryIds: string[] = [];
 	const truncatedSourceEntryIds: string[] = [];
+	const maxTokens = options.maxTokens;
 	let estimatedTokens = 0;
 
 	for (const entry of entries) {
-		if (!entry.id || !isSourceRenderableEntry(entry)) continue;
-		const rendered = serializeBranchEntries([entry]);
-		if (!rendered.trim()) continue;
-		const label = `[Source entry id: ${entry.id}]`;
-		const block = `${label}\n${rendered}`;
+		const addressed = renderAddressedEntry(entry);
+		if (!addressed) continue;
+		const block = `${addressed.label}\n${addressed.rendered}`;
 		const separator = blocks.length > 0 ? "\n\n" : "";
 		const blockTokens = estimateStringTokens(`${separator}${block}`);
-		const maxTokens = options.maxTokens;
 
 		if (maxTokens !== undefined && estimatedTokens + blockTokens > maxTokens) {
-			if (blocks.length > 0) break;
-			const excerpt = truncateSourceBlockToTokenBudget(label, rendered, maxTokens);
-			if (!excerpt) break;
-			blocks.push(excerpt);
-			sourceEntryIds.push(entry.id);
-			truncatedSourceEntryIds.push(entry.id);
-			estimatedTokens = estimateStringTokens(excerpt);
+			if (blocks.length === 0) {
+				const excerpt = truncateSourceBlockToTokenBudget(addressed.label, addressed.rendered, maxTokens);
+				if (excerpt) {
+					blocks.push(excerpt);
+					sourceEntryIds.push(addressed.id);
+					truncatedSourceEntryIds.push(addressed.id);
+				}
+			}
 			break;
 		}
 
 		blocks.push(block);
-		sourceEntryIds.push(entry.id);
+		sourceEntryIds.push(addressed.id);
 		estimatedTokens += blockTokens;
 	}
 
