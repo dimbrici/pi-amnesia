@@ -1560,7 +1560,7 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 					role: "toolResult",
 					toolName: "recall",
 					content: [{ type: "text", text: "[111111111111] Tests run via npm test." }],
-					details: { status: "found", memoryId: "111111111111" },
+					details: { status: "ok", memoryId: "111111111111" },
 				},
 			},
 		];
@@ -1648,6 +1648,7 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 			}),
 		};
 		const latestEntries: TestEntry[] = [
+			textCustomMessage("raw-1", "a"),
 			{
 				type: "custom",
 				id: "wc-model-1",
@@ -1684,5 +1685,56 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 
 		expect(persisted).toEqual([]);
 		expect(appended).toEqual([]);
+	});
+
+	it("drops curator edits when the branch switched mid-run and coversUpToId is no longer on the branch", () => {
+		const lineId = lineIdForContent("project", "From branch A.");
+		const pi = { appendEntry: vi.fn() };
+		const branchBEntries: TestEntry[] = [textCustomMessage("branch-b-1", "different branch")];
+
+		const persisted = persistCuratorEdits(
+			pi as never,
+			branchBEntries,
+			[
+				{
+					kind: "add",
+					block: "project",
+					lineId,
+					content: "From branch A.",
+					timestamp: "2026-12-12 14:01",
+				},
+			],
+			"branch-a-raw-1",
+		);
+
+		expect(persisted).toEqual([]);
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+	});
+
+	it("aborts curator without persisting edits when consolidation is aborted mid-curator", async () => {
+		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
+		const refA = reflection("111111111111", ["aaaaaaaaaaaa"]);
+		const lineId = lineIdForContent("project", "Should not persist.");
+		const entries: TestEntry[] = [
+			textCustomMessage("raw-1", "a".repeat(200)),
+			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
+		];
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [refA], supersessions: [] });
+		const { fireAgentSettled, fireAgentStart, runLaunchedWork, pi } = setup({
+			entries,
+			observeAfterTokens: 999,
+			reflectAfterTokens: 1,
+			consolidateWhenIdle: true,
+		});
+		mockAgents.runCurator.mockImplementationOnce(async () => {
+			fireAgentStart();
+			return [{ kind: "add", block: "project", lineId, content: "Should not persist.", timestamp: "2026-12-12 14:00" }];
+		});
+
+		fireAgentSettled();
+		await runLaunchedWork();
+
+		expect(pi.appendEntry).not.toHaveBeenCalledWith(AMNESIA_WORKING_CONTEXT_UPDATED, expect.anything());
+		expect(mockAgents.runDropper).not.toHaveBeenCalled();
 	});
 });

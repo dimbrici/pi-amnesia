@@ -4,6 +4,7 @@ import {
 	BLOCK_LIMITS_TOKENS,
 	type BlockName,
 	CURATOR_MANAGED_BLOCKS,
+	isCuratorManagedBlock,
 	isWorkingContextUpdatedEntry,
 	type WorkingContextAuthor,
 	type WorkingContextEdit,
@@ -34,7 +35,7 @@ export type FoldedWorkingContext = {
 	history: WorkingContextHistoryEntry[];
 	/** Line ids added, updated, or retired by the main model; curator cannot overwrite or re-add them (D-28). */
 	modelOwnedLineIds: Set<string>;
-	/** Normalized line contents retired by the main model; curator cannot re-add them under a new id (D-28). */
+	/** Normalized line contents retired or replaced by the main model in curator-managed blocks (D-28). */
 	modelRejectedContents: Set<string>;
 };
 
@@ -49,11 +50,11 @@ export type WorkingContextBatchOutcome = {
 	state: FoldedWorkingContext;
 };
 
-export function normalizeComparableContent(content: string): string {
+function normalizeComparableContent(content: string): string {
 	return content.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
-export function lineTokenCount(lineId: string, content: string): number {
+function lineTokenCount(lineId: string, content: string): number {
 	return estimateStringTokens(`[${lineId}] ${content}`);
 }
 
@@ -72,6 +73,13 @@ export function emptyWorkingContext(): FoldedWorkingContext {
 	};
 }
 
+/** True when at least one line in a curator-managed block is not model-owned. */
+export function hasCuratorEditableLines(state: FoldedWorkingContext): boolean {
+	return CURATOR_MANAGED_BLOCKS.some((block) =>
+		state.blocks[block].some((line) => !state.modelOwnedLineIds.has(line.lineId)),
+	);
+}
+
 function cloneWorkingContext(state: FoldedWorkingContext): FoldedWorkingContext {
 	return {
 		blocks: {
@@ -86,20 +94,33 @@ function cloneWorkingContext(state: FoldedWorkingContext): FoldedWorkingContext 
 	};
 }
 
+function recordManagedRejectionState(
+	state: FoldedWorkingContext,
+	edit: WorkingContextEdit,
+	previousContent?: string,
+): void {
+	if (!isCuratorManagedBlock(edit.block)) return;
+	if (edit.kind === "retire") {
+		if (previousContent) state.modelRejectedContents.add(normalizeComparableContent(previousContent));
+		return;
+	}
+	const nextComparable = normalizeComparableContent(edit.content);
+	if (edit.kind === "update" && previousContent) {
+		const prevComparable = normalizeComparableContent(previousContent);
+		if (prevComparable !== nextComparable) state.modelRejectedContents.add(prevComparable);
+	}
+	state.modelRejectedContents.delete(nextComparable);
+}
+
 function recordOwnership(
 	state: FoldedWorkingContext,
 	edit: WorkingContextEdit,
 	author: WorkingContextAuthor,
-	retiredContent?: string,
+	previousContent?: string,
 ): void {
 	if (author !== "model") return;
 	state.modelOwnedLineIds.add(edit.lineId);
-	if (edit.kind === "retire" && retiredContent) {
-		state.modelRejectedContents.add(normalizeComparableContent(retiredContent));
-	}
-	if (edit.kind === "add" || edit.kind === "update") {
-		state.modelRejectedContents.delete(normalizeComparableContent(edit.content));
-	}
+	recordManagedRejectionState(state, edit, previousContent);
 }
 
 function recordHistory(
@@ -133,6 +154,7 @@ function applySingleEditUnchecked(
 		recordHistory(state, edit, author, removed?.content);
 		return;
 	}
+	const previousContent = idx >= 0 ? lines[idx].content : undefined;
 	const nextLine: WorkingContextLine = {
 		lineId: edit.lineId,
 		block: edit.block,
@@ -144,8 +166,21 @@ function applySingleEditUnchecked(
 	};
 	if (idx >= 0) lines[idx] = nextLine;
 	else lines.push(nextLine);
-	recordOwnership(state, edit, author);
+	recordOwnership(state, edit, author, previousContent);
 	recordHistory(state, edit, author);
+}
+
+function checkCuratorPermissions(state: FoldedWorkingContext, edit: WorkingContextEdit): string | undefined {
+	if (!isCuratorManagedBlock(edit.block)) {
+		return `block ${edit.block} is reserved for the main model's free use`;
+	}
+	if (state.modelOwnedLineIds.has(edit.lineId)) {
+		return `line ${edit.lineId} is owned by the main model`;
+	}
+	if (edit.kind !== "retire" && state.modelRejectedContents.has(normalizeComparableContent(edit.content))) {
+		return "content was previously retired or replaced by the main model";
+	}
+	return undefined;
 }
 
 /**
@@ -157,41 +192,26 @@ export function foldWorkingContext(entries: readonly Entry[]): FoldedWorkingCont
 	for (const entry of entries) {
 		if (!isWorkingContextUpdatedEntry(entry)) continue;
 		for (const edit of entry.data.edits) {
+			if (entry.data.author === "curator" && checkCuratorPermissions(state, edit)) continue;
 			applySingleEditUnchecked(state, edit, entry.data.author);
 		}
 	}
 	return state;
 }
 
-function checkCuratorPermissions(state: FoldedWorkingContext, edit: WorkingContextEdit): string | undefined {
-	if (!(CURATOR_MANAGED_BLOCKS as readonly string[]).includes(edit.block)) {
-		return `block ${edit.block} is reserved for the main model's free use`;
+function checkEditExistence(existingIndex: number, edit: WorkingContextEdit): string | undefined {
+	if (edit.kind === "add") {
+		return existingIndex >= 0 ? `line ${edit.lineId} already exists in ${edit.block}` : undefined;
 	}
-	if (state.modelOwnedLineIds.has(edit.lineId)) {
-		return `line ${edit.lineId} is owned by the main model (D-28)`;
-	}
-	if (edit.kind !== "retire" && state.modelRejectedContents.has(normalizeComparableContent(edit.content))) {
-		return "content was previously retired by the main model (D-28)";
-	}
-	return undefined;
+	return existingIndex < 0 ? `line ${edit.lineId} does not exist in ${edit.block}` : undefined;
 }
 
-function checkEditStructureAndBudget(
-	state: FoldedWorkingContext,
-	edit: WorkingContextEdit,
+function checkDuplicateAndBudget(
+	lines: readonly WorkingContextLine[],
+	existingIndex: number,
+	edit: Exclude<WorkingContextEdit, { kind: "retire" }>,
 	limit: number,
 ): string | undefined {
-	const lines = state.blocks[edit.block];
-	const existingIndex = lines.findIndex((line) => line.lineId === edit.lineId);
-	if (edit.kind === "retire") {
-		return existingIndex >= 0 ? undefined : `line ${edit.lineId} does not exist in ${edit.block}`;
-	}
-	if (edit.kind === "update" && existingIndex < 0) {
-		return `line ${edit.lineId} does not exist in ${edit.block}`;
-	}
-	if (edit.kind === "add" && existingIndex >= 0) {
-		return `line ${edit.lineId} already exists in ${edit.block}`;
-	}
 	const comparable = normalizeComparableContent(edit.content);
 	const duplicate = lines.some(
 		(line, i) => i !== existingIndex && normalizeComparableContent(line.content) === comparable,
@@ -203,6 +223,18 @@ function checkEditStructureAndBudget(
 		return `${edit.block} would reach ~${nextTokens} tokens (limit ${limit}); retire or shorten lines first`;
 	}
 	return undefined;
+}
+
+function checkEditStructureAndBudget(
+	state: FoldedWorkingContext,
+	edit: WorkingContextEdit,
+	limit: number,
+): string | undefined {
+	const lines = state.blocks[edit.block];
+	const existingIndex = lines.findIndex((line) => line.lineId === edit.lineId);
+	const existenceError = checkEditExistence(existingIndex, edit);
+	if (existenceError || edit.kind === "retire") return existenceError;
+	return checkDuplicateAndBudget(lines, existingIndex, edit, limit);
 }
 
 /**

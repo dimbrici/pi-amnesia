@@ -2,8 +2,8 @@
  * System prompt for the background working-context curator (D-26..D-30, D-52).
  *
  * The curator only sees current curator-managed blocks (`project`, `user`, `task`),
- * recent edit/rejection history, active post-supersession reflections, and recall
- * counts — never raw turns or the main model's private `notes` scratchpad.
+ * recent accepted edit history for those blocks, active post-supersession reflections,
+ * and recall counts — never raw turns or the main model's private `notes` scratchpad.
  */
 export const CURATOR_SYSTEM = `You curate three small working-context blocks that sit in the main agent's system prompt across turns and compactions:
 

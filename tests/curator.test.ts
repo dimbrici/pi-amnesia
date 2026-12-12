@@ -63,20 +63,27 @@ describe("background curator worker (D-26..D-30, D-52)", () => {
 		]);
 		const r1 = reflection("111111111111", ["aaaaaaaaaaaa"], { content: "Tests run via npm test." });
 		const r2 = reflection("222222222222", ["bbbbbbbbbbbb"], { content: "User prefers narrow PRs." });
+		const r3 = reflection("333333333333", ["cccccccccccc"], { content: "Recalled once." });
 		const prompt = buildCuratorUserPrompt({
 			workingContext,
-			activeReflections: [r1, r2],
-			recallCounts: new Map([["111111111111", 3]]),
+			activeReflections: [r1, r2, r3],
+			recallCounts: new Map([
+				["111111111111", 3],
+				["222222222222", 0],
+				["333333333333", 1],
+			]),
 		});
 
 		expect(prompt).toContain("### project");
 		expect(prompt).toContain("### user");
 		expect(prompt).toContain("### task");
 		expect(prompt).not.toContain("### notes");
+		expect(prompt).not.toContain("Private scratchpad note");
 		expect(prompt).toContain(`[${projectId}] [model] Run npm test before committing.`);
 		expect(prompt).toContain("[111111111111]");
 		expect(prompt).toContain("[recalls: 3]");
-		expect(prompt).not.toContain("[222222222222] 2026-12-12 14:00 User prefers narrow PRs. [recalls:");
+		expect(prompt).toContain("Recalled once. [recalls: 1]");
+		expect(prompt).not.toContain("User prefers narrow PRs. [recalls:");
 	});
 
 	it("returns undefined without invoking model when there are no active reflections and no managed lines", async () => {
@@ -211,6 +218,7 @@ describe("background curator worker (D-26..D-30, D-52)", () => {
 						{ action: "update", block: "task", content: "missing lineId" },
 						{ action: "add", block: "task", content: "line1\nline2" },
 						{ action: "add", block: "unknown_block", content: "nope" },
+						{ action: "delete", block: "task", lineId: modelLineId },
 					],
 				});
 				toolReply = res.content[0].text;
@@ -218,14 +226,15 @@ describe("background curator worker (D-26..D-30, D-52)", () => {
 		});
 
 		expect(result).toBeUndefined();
-		expect(toolReply).toContain("Accepted 0 edits; rejected 7.");
+		expect(toolReply).toContain("Accepted 0 edits; rejected 8.");
 		expect(toolReply).toContain("owned by the main model");
-		expect(toolReply).toContain("previously retired by the main model");
+		expect(toolReply).toContain("previously retired or replaced by the main model");
 		expect(toolReply).toContain("reserved for the main model");
 		expect(toolReply).toContain("retire requires an 8-hex lineId");
 		expect(toolReply).toContain("update requires an 8-hex lineId");
 		expect(toolReply).toContain("requires non-empty single-line content");
 		expect(toolReply).toContain('unknown block "unknown_block"');
+		expect(toolReply).toContain('unknown action "delete"');
 	});
 
 	it("supports sequential retire-then-add within budget and preserves state across tool calls", async () => {
@@ -314,6 +323,57 @@ describe("background curator worker (D-26..D-30, D-52)", () => {
 
 		expect(result).toHaveLength(1);
 		expect(result?.[0]).toMatchObject({ kind: "retire", block: "task", lineId: staleId });
+	});
+
+	it("skips curator when active reflections are empty and all managed lines are model-owned", async () => {
+		const modelId = lineIdForContent("task", "Model-owned task line.");
+		const workingContext = foldWorkingContext([
+			{
+				type: "custom",
+				id: "wc-1",
+				customType: AMNESIA_WORKING_CONTEXT_UPDATED,
+				data: {
+					author: "model",
+					edits: [
+						{
+							kind: "add",
+							block: "task",
+							lineId: modelId,
+							content: "Model-owned task line.",
+							timestamp: "2026-12-12 13:00",
+						},
+					],
+				},
+			},
+		]);
+		let invoked = false;
+		const result = await runCurator({
+			model: FAKE_MODEL,
+			apiKey: "test",
+			workingContext,
+			activeReflections: [],
+			agentLoop: fakeAgentLoop(() => {
+				invoked = true;
+			}),
+		});
+		expect(result).toBeUndefined();
+		expect(invoked).toBe(false);
+	});
+
+	it("handles non-array edits defensively in tool execution", async () => {
+		let reply = "";
+		const result = await runCurator({
+			model: FAKE_MODEL,
+			apiKey: "test",
+			workingContext: emptyWorkingContext(),
+			activeReflections: [reflection("111111111111", ["aaaaaaaaaaaa"])],
+			agentLoop: fakeAgentLoop(async (_prompts, context) => {
+				const res = await context.tools[0].execute("call-1", { edits: "not-an-array" });
+				reply = res.content[0].text;
+			}),
+		});
+		expect(result).toBeUndefined();
+		expect(reply).toContain("edits must be a non-empty array");
 	});
 
 	it("throws CuratorStreamError on stream failure when no edits were accepted", async () => {

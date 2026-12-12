@@ -8,14 +8,9 @@ import {
 	BLOCK_LIMITS_TOKENS,
 	type BlockName,
 	blockTokenCount,
-	buildWorkingContextUpdatedData,
 	foldWorkingContext,
 	formatWorkingContextForPrompt,
-	isWorkingContextLineId,
-	lineIdForContent,
-	normalizeWorkingContextContent,
-	normalizeWorkingContextReason,
-	type WorkingContextEdit,
+	parseWorkingContextEditInput,
 } from "../working-context/index.js";
 
 export const WORKING_CONTEXT_TOOL_NAME = "working_context";
@@ -64,36 +59,6 @@ export type WorkingContextToolDetails = {
 	reason?: string;
 };
 
-function buildModelEdit(
-	params: WorkingContextToolParams,
-): { ok: true; edit: WorkingContextEdit } | { ok: false; reason: string } {
-	const timestamp = nowTimestamp();
-	const reason = normalizeWorkingContextReason(params.reason);
-	if (params.action === "retire") {
-		const lineId = params.lineId?.trim() ?? "";
-		if (!isWorkingContextLineId(lineId)) return { ok: false, reason: "retire requires a valid 8-hex lineId" };
-		return {
-			ok: true,
-			edit: { kind: "retire", block: params.block, lineId, timestamp, ...(reason ? { reason } : {}) },
-		};
-	}
-	const content = params.content ? normalizeWorkingContextContent(params.content) : undefined;
-	if (!content) return { ok: false, reason: `${params.action} requires non-empty single-line content` };
-	if (params.action === "update") {
-		const lineId = params.lineId?.trim() ?? "";
-		if (!isWorkingContextLineId(lineId)) return { ok: false, reason: "update requires a valid 8-hex lineId" };
-		return {
-			ok: true,
-			edit: { kind: "update", block: params.block, lineId, content, timestamp, ...(reason ? { reason } : {}) },
-		};
-	}
-	const lineId = lineIdForContent(params.block, content);
-	return {
-		ok: true,
-		edit: { kind: "add", block: params.block, lineId, content, timestamp, ...(reason ? { reason } : {}) },
-	};
-}
-
 function rejectedResult(
 	params: WorkingContextToolParams,
 	reason: string,
@@ -119,34 +84,37 @@ export function createWorkingContextTool(pi: ExtensionAPI) {
 			"Your edits take precedence over the background curator.",
 		parameters: WorkingContextToolSchema,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const built = buildModelEdit(params);
-			if (!built.ok) return rejectedResult(params, built.reason);
-
 			const entries = ctx.sessionManager.getBranch() as Entry[];
 			const current = foldWorkingContext(entries);
+			const built = parseWorkingContextEditInput({
+				input: params,
+				timestamp: nowTimestamp(),
+				existingLineIdsForBlock: (block) => new Set(current.blocks[block].map((line) => line.lineId)),
+			});
+			if (!built.ok) return rejectedResult(params, built.reason);
+
 			const outcome = applyWorkingContextEdits({ state: current, edits: [built.edit], author: "model" });
 			if (outcome.accepted.length === 0) {
 				const reason = outcome.rejected[0]?.reason ?? "edit rejected";
 				return rejectedResult(params, reason, formatWorkingContextForPrompt(current, { maxHistory: 0 }));
 			}
 
-			const data = buildWorkingContextUpdatedData({ author: "model", edits: outcome.accepted });
-			if (data) pi.appendEntry(AMNESIA_WORKING_CONTEXT_UPDATED, data);
+			pi.appendEntry(AMNESIA_WORKING_CONTEXT_UPDATED, { author: "model", edits: outcome.accepted });
 
-			const usedTokens = blockTokenCount(outcome.state.blocks[params.block]);
-			const limitTokens = BLOCK_LIMITS_TOKENS[params.block];
+			const usedTokens = blockTokenCount(outcome.state.blocks[built.edit.block]);
+			const limitTokens = BLOCK_LIMITS_TOKENS[built.edit.block];
 			const lineId = built.edit.lineId;
 			return {
 				content: [
 					{
 						type: "text" as const,
-						text: `Working context ${params.block}: ${params.action} [${lineId}] (~${usedTokens} / ${limitTokens} tokens).`,
+						text: `Working context ${built.edit.block}: ${built.edit.kind} [${lineId}] (~${usedTokens} / ${limitTokens} tokens).`,
 					},
 				],
 				details: {
 					status: "ok" as const,
-					action: params.action,
-					block: params.block,
+					action: built.edit.kind,
+					block: built.edit.block,
 					lineId,
 					usedTokens,
 					limitTokens,

@@ -1,24 +1,26 @@
 import { type Entry, isMemoryId } from "../session-ledger/types.js";
+import { isPlainRecord } from "./types.js";
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-	return !!value && typeof value === "object";
+function addIdsFromReflections(items: unknown, ids: Set<string>): void {
+	if (!Array.isArray(items)) return;
+	for (const item of items) {
+		if (isPlainRecord(item) && isMemoryId(item.id)) ids.add(item.id);
+	}
+}
+
+function addIdsFromDirectMatches(matches: unknown, ids: Set<string>): void {
+	if (!Array.isArray(matches)) return;
+	for (const match of matches) {
+		if (!isPlainRecord(match) || !isPlainRecord(match.observation)) continue;
+		if (isMemoryId(match.observation.id)) ids.add(match.observation.id);
+	}
 }
 
 function collectMatchedMemoryIds(details: Record<string, unknown>): Set<string> {
 	const ids = new Set<string>();
 	if (isMemoryId(details.memoryId)) ids.add(details.memoryId);
-	if (Array.isArray(details.reflections)) {
-		for (const item of details.reflections) {
-			if (isPlainRecord(item) && isMemoryId(item.id)) ids.add(item.id);
-		}
-	}
-	if (Array.isArray(details.directObservationMatches)) {
-		for (const match of details.directObservationMatches) {
-			if (isPlainRecord(match) && isPlainRecord(match.observation) && isMemoryId(match.observation.id)) {
-				ids.add(match.observation.id);
-			}
-		}
-	}
+	addIdsFromReflections(details.reflections, ids);
+	addIdsFromDirectMatches(details.directObservationMatches, ids);
 	return ids;
 }
 

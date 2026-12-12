@@ -1798,6 +1798,9 @@ var WORKING_CONTEXT_BLOCKS = ["project", "user", "task", "notes"];
 var CURATOR_MANAGED_BLOCKS = ["project", "user", "task"];
 var WORKING_CONTEXT_AUTHORS = ["curator", "model"];
 var WORKING_CONTEXT_LINE_ID_PATTERN = /^[a-f0-9]{8}$/;
+var MAX_WORKING_CONTEXT_REASON_CHARS = 200;
+var FORBIDDEN_CONTROL_OR_BIDI_PATTERN = /[\x00-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+var SECTION_XML_TAG_PATTERN = /<\/?(?:amnesia_(?:project|user|task|notes)|preamble|tools|rules|docs|addendum|project_context|project_instructions|skills|cwd|system)\b[^>]*>/gi;
 var BLOCK_LIMITS_TOKENS = {
   project: 500,
   user: 300,
@@ -1817,10 +1820,14 @@ var BLOCK_DESCRIPTIONS = {
   notes: "Free-use working memory for your own notes across turns and compactions."
 };
 function isPlainRecord2(value) {
-  return !!value && typeof value === "object";
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function hasUnsafeLineChars(value) {
+  SECTION_XML_TAG_PATTERN.lastIndex = 0;
+  return FORBIDDEN_CONTROL_OR_BIDI_PATTERN.test(value) || SECTION_XML_TAG_PATTERN.test(value);
 }
 function isSingleLineNonEmpty(value) {
-  return isNonEmptyString(value) && !/\r|\n/.test(value);
+  return isNonEmptyString(value) && value.trim().length > 0 && !FORBIDDEN_CONTROL_OR_BIDI_PATTERN.test(value);
 }
 function isOptionalSingleLine(value) {
   return value === void 0 || isSingleLineNonEmpty(value);
@@ -1831,6 +1838,9 @@ function isOptionalMemoryId2(value) {
 function isBlockName(value) {
   return typeof value === "string" && WORKING_CONTEXT_BLOCKS.includes(value);
 }
+function isCuratorManagedBlock(block) {
+  return CURATOR_MANAGED_BLOCKS.includes(block);
+}
 function isWorkingContextAuthor(value) {
   return typeof value === "string" && WORKING_CONTEXT_AUTHORS.includes(value);
 }
@@ -1838,16 +1848,27 @@ function isWorkingContextLineId(value) {
   return typeof value === "string" && WORKING_CONTEXT_LINE_ID_PATTERN.test(value);
 }
 function normalizeWorkingContextContent(content) {
-  const trimmed = truncateRecordContent(content.trim());
-  if (!trimmed || /\r|\n/.test(trimmed)) return void 0;
-  return trimmed;
+  const trimmed = content.trim();
+  if (!trimmed || hasUnsafeLineChars(trimmed)) return void 0;
+  return truncateRecordContent(trimmed);
 }
 function normalizeWorkingContextReason(reason) {
   if (!reason) return void 0;
-  return normalizeWorkingContextContent(reason);
+  const normalized = normalizeWorkingContextContent(reason);
+  if (!normalized) return void 0;
+  return normalized.length > MAX_WORKING_CONTEXT_REASON_CHARS ? normalized.slice(0, MAX_WORKING_CONTEXT_REASON_CHARS) : normalized;
 }
 function lineIdForContent(block, content) {
   return hashId(`${block}:${content.trim()}`).slice(0, 8);
+}
+function allocateLineId(block, content, existingIds) {
+  const base = lineIdForContent(block, content);
+  if (!existingIds.has(base)) return base;
+  for (let salt = 1; salt < 1e3; salt++) {
+    const candidate = hashId(`${block}:${content.trim()}#${salt}`).slice(0, 8);
+    if (!existingIds.has(candidate)) return candidate;
+  }
+  return base;
 }
 function isCommonEditFields(value) {
   return isBlockName(value.block) && isWorkingContextLineId(value.lineId) && isSingleLineNonEmpty(value.timestamp) && isOptionalSingleLine(value.reason);
@@ -1894,6 +1915,11 @@ function emptyWorkingContext() {
     modelRejectedContents: /* @__PURE__ */ new Set()
   };
 }
+function hasCuratorEditableLines(state) {
+  return CURATOR_MANAGED_BLOCKS.some(
+    (block) => state.blocks[block].some((line) => !state.modelOwnedLineIds.has(line.lineId))
+  );
+}
 function cloneWorkingContext(state) {
   return {
     blocks: {
@@ -1907,15 +1933,23 @@ function cloneWorkingContext(state) {
     modelRejectedContents: new Set(state.modelRejectedContents)
   };
 }
-function recordOwnership(state, edit, author, retiredContent) {
+function recordManagedRejectionState(state, edit, previousContent) {
+  if (!isCuratorManagedBlock(edit.block)) return;
+  if (edit.kind === "retire") {
+    if (previousContent) state.modelRejectedContents.add(normalizeComparableContent(previousContent));
+    return;
+  }
+  const nextComparable = normalizeComparableContent(edit.content);
+  if (edit.kind === "update" && previousContent) {
+    const prevComparable = normalizeComparableContent(previousContent);
+    if (prevComparable !== nextComparable) state.modelRejectedContents.add(prevComparable);
+  }
+  state.modelRejectedContents.delete(nextComparable);
+}
+function recordOwnership(state, edit, author, previousContent) {
   if (author !== "model") return;
   state.modelOwnedLineIds.add(edit.lineId);
-  if (edit.kind === "retire" && retiredContent) {
-    state.modelRejectedContents.add(normalizeComparableContent(retiredContent));
-  }
-  if (edit.kind === "add" || edit.kind === "update") {
-    state.modelRejectedContents.delete(normalizeComparableContent(edit.content));
-  }
+  recordManagedRejectionState(state, edit, previousContent);
 }
 function recordHistory(state, edit, author, retiredContent) {
   const content = edit.kind === "retire" ? retiredContent : edit.content;
@@ -1938,6 +1972,7 @@ function applySingleEditUnchecked(state, edit, author) {
     recordHistory(state, edit, author, removed?.content);
     return;
   }
+  const previousContent = idx >= 0 ? lines[idx].content : void 0;
   const nextLine = {
     lineId: edit.lineId,
     block: edit.block,
@@ -1949,43 +1984,39 @@ function applySingleEditUnchecked(state, edit, author) {
   };
   if (idx >= 0) lines[idx] = nextLine;
   else lines.push(nextLine);
-  recordOwnership(state, edit, author);
+  recordOwnership(state, edit, author, previousContent);
   recordHistory(state, edit, author);
+}
+function checkCuratorPermissions(state, edit) {
+  if (!isCuratorManagedBlock(edit.block)) {
+    return `block ${edit.block} is reserved for the main model's free use`;
+  }
+  if (state.modelOwnedLineIds.has(edit.lineId)) {
+    return `line ${edit.lineId} is owned by the main model`;
+  }
+  if (edit.kind !== "retire" && state.modelRejectedContents.has(normalizeComparableContent(edit.content))) {
+    return "content was previously retired or replaced by the main model";
+  }
+  return void 0;
 }
 function foldWorkingContext(entries) {
   const state = emptyWorkingContext();
   for (const entry of entries) {
     if (!isWorkingContextUpdatedEntry(entry)) continue;
     for (const edit of entry.data.edits) {
+      if (entry.data.author === "curator" && checkCuratorPermissions(state, edit)) continue;
       applySingleEditUnchecked(state, edit, entry.data.author);
     }
   }
   return state;
 }
-function checkCuratorPermissions(state, edit) {
-  if (!CURATOR_MANAGED_BLOCKS.includes(edit.block)) {
-    return `block ${edit.block} is reserved for the main model's free use`;
+function checkEditExistence(existingIndex, edit) {
+  if (edit.kind === "add") {
+    return existingIndex >= 0 ? `line ${edit.lineId} already exists in ${edit.block}` : void 0;
   }
-  if (state.modelOwnedLineIds.has(edit.lineId)) {
-    return `line ${edit.lineId} is owned by the main model (D-28)`;
-  }
-  if (edit.kind !== "retire" && state.modelRejectedContents.has(normalizeComparableContent(edit.content))) {
-    return "content was previously retired by the main model (D-28)";
-  }
-  return void 0;
+  return existingIndex < 0 ? `line ${edit.lineId} does not exist in ${edit.block}` : void 0;
 }
-function checkEditStructureAndBudget(state, edit, limit) {
-  const lines = state.blocks[edit.block];
-  const existingIndex = lines.findIndex((line) => line.lineId === edit.lineId);
-  if (edit.kind === "retire") {
-    return existingIndex >= 0 ? void 0 : `line ${edit.lineId} does not exist in ${edit.block}`;
-  }
-  if (edit.kind === "update" && existingIndex < 0) {
-    return `line ${edit.lineId} does not exist in ${edit.block}`;
-  }
-  if (edit.kind === "add" && existingIndex >= 0) {
-    return `line ${edit.lineId} already exists in ${edit.block}`;
-  }
+function checkDuplicateAndBudget(lines, existingIndex, edit, limit) {
   const comparable = normalizeComparableContent(edit.content);
   const duplicate = lines.some(
     (line, i) => i !== existingIndex && normalizeComparableContent(line.content) === comparable
@@ -1997,6 +2028,13 @@ function checkEditStructureAndBudget(state, edit, limit) {
     return `${edit.block} would reach ~${nextTokens} tokens (limit ${limit}); retire or shorten lines first`;
   }
   return void 0;
+}
+function checkEditStructureAndBudget(state, edit, limit) {
+  const lines = state.blocks[edit.block];
+  const existingIndex = lines.findIndex((line) => line.lineId === edit.lineId);
+  const existenceError = checkEditExistence(existingIndex, edit);
+  if (existenceError || edit.kind === "retire") return existenceError;
+  return checkDuplicateAndBudget(lines, existingIndex, edit, limit);
 }
 function applyWorkingContextEdits(options) {
   const limits = options.limits ?? BLOCK_LIMITS_TOKENS;
@@ -2016,31 +2054,98 @@ function applyWorkingContextEdits(options) {
   return { accepted, rejected, state: nextState };
 }
 
+// src/working-context/parse.ts
+function readOptionalTrimmedString(value) {
+  return typeof value === "string" ? value.trim() : void 0;
+}
+function readOptionalSourceReflectionId(value, activeReflectionIds) {
+  if (!activeReflectionIds || typeof value !== "string") return void 0;
+  const trimmed = value.trim();
+  return activeReflectionIds.has(trimmed) ? trimmed : void 0;
+}
+function parseRetireInput(input, block, timestamp) {
+  const lineId = readOptionalTrimmedString(input.lineId);
+  if (!isWorkingContextLineId(lineId)) {
+    return { ok: false, reason: "retire requires an 8-hex lineId" };
+  }
+  const reason = normalizeWorkingContextReason(typeof input.reason === "string" ? input.reason : void 0);
+  return { ok: true, edit: { kind: "retire", block, lineId, timestamp, ...reason ? { reason } : {} } };
+}
+function parseWriteInput(options) {
+  const { action, input, block, timestamp, existingLineIds, activeReflectionIds } = options;
+  const rawContent = typeof input.content === "string" ? input.content : void 0;
+  const content = rawContent ? normalizeWorkingContextContent(rawContent) : void 0;
+  if (!content) {
+    return {
+      ok: false,
+      reason: `${action} requires non-empty single-line content without control characters or section XML tags`
+    };
+  }
+  const lineId = action === "add" ? allocateLineId(block, content, existingLineIds) : readOptionalTrimmedString(input.lineId);
+  if (!isWorkingContextLineId(lineId)) {
+    return { ok: false, reason: "update requires an 8-hex lineId" };
+  }
+  const sourceReflectionId = readOptionalSourceReflectionId(input.sourceReflectionId, activeReflectionIds);
+  const reason = normalizeWorkingContextReason(typeof input.reason === "string" ? input.reason : void 0);
+  return {
+    ok: true,
+    edit: {
+      kind: action,
+      block,
+      lineId,
+      content,
+      timestamp,
+      ...sourceReflectionId ? { sourceReflectionId } : {},
+      ...reason ? { reason } : {}
+    }
+  };
+}
+function parseWorkingContextEditInput(options) {
+  const { input, timestamp, existingLineIdsForBlock, activeReflectionIds } = options;
+  if (!isBlockName(input.block)) {
+    return { ok: false, reason: `unknown block "${String(input.block)}"` };
+  }
+  if (input.action === "retire") {
+    return parseRetireInput(input, input.block, timestamp);
+  }
+  if (input.action === "add" || input.action === "update") {
+    return parseWriteInput({
+      action: input.action,
+      input,
+      block: input.block,
+      timestamp,
+      existingLineIds: existingLineIdsForBlock(input.block),
+      activeReflectionIds
+    });
+  }
+  return { ok: false, reason: `unknown action "${String(input.action)}"` };
+}
+
 // src/working-context/recall-counts.ts
-function isPlainRecord3(value) {
-  return !!value && typeof value === "object";
+function addIdsFromReflections(items, ids) {
+  if (!Array.isArray(items)) return;
+  for (const item of items) {
+    if (isPlainRecord2(item) && isMemoryId(item.id)) ids.add(item.id);
+  }
+}
+function addIdsFromDirectMatches(matches, ids) {
+  if (!Array.isArray(matches)) return;
+  for (const match of matches) {
+    if (!isPlainRecord2(match) || !isPlainRecord2(match.observation)) continue;
+    if (isMemoryId(match.observation.id)) ids.add(match.observation.id);
+  }
 }
 function collectMatchedMemoryIds(details) {
   const ids = /* @__PURE__ */ new Set();
   if (isMemoryId(details.memoryId)) ids.add(details.memoryId);
-  if (Array.isArray(details.reflections)) {
-    for (const item of details.reflections) {
-      if (isPlainRecord3(item) && isMemoryId(item.id)) ids.add(item.id);
-    }
-  }
-  if (Array.isArray(details.directObservationMatches)) {
-    for (const match of details.directObservationMatches) {
-      if (isPlainRecord3(match) && isPlainRecord3(match.observation) && isMemoryId(match.observation.id)) {
-        ids.add(match.observation.id);
-      }
-    }
-  }
+  addIdsFromReflections(details.reflections, ids);
+  addIdsFromDirectMatches(details.directObservationMatches, ids);
   return ids;
 }
 function recallToolResultDetails(entry) {
-  if (entry.type !== "message" || !isPlainRecord3(entry.message)) return void 0;
+  if (entry.type !== "message" || !isPlainRecord2(entry.message)) return void 0;
   if (entry.message.role !== "toolResult" || entry.message.toolName !== "recall") return void 0;
-  if (!isPlainRecord3(entry.message.details)) return void 0;
+  if (!isPlainRecord2(entry.message.details)) return void 0;
   if (entry.message.details.status === "not_found" || entry.message.details.status === "invalid_id") return void 0;
   return entry.message.details;
 }
@@ -2058,6 +2163,10 @@ function countRecallsByMemoryId(entries) {
 
 // src/working-context/render.ts
 var DEFAULT_HISTORY_LIMIT = 20;
+var MAX_HISTORY_REASON_DISPLAY_CHARS = 200;
+function sanitizeSectionText(text) {
+  return text.replace(SECTION_XML_TAG_PATTERN, (match) => match.replace(/^</, "&lt;"));
+}
 function renderBlockSection(block, folded, limits = BLOCK_LIMITS_TOKENS) {
   const lines = folded.blocks[block];
   if (lines.length === 0) return void 0;
@@ -2065,7 +2174,7 @@ function renderBlockSection(block, folded, limits = BLOCK_LIMITS_TOKENS) {
   const limit = limits[block];
   const header = `Purpose: ${BLOCK_DESCRIPTIONS[block]}
 Usage: ~${used} / ${limit} tokens`;
-  const body = lines.map((line) => `[${line.lineId}] ${line.content}`).join("\n");
+  const body = lines.map((line) => `[${line.lineId}] ${sanitizeSectionText(line.content)}`).join("\n");
   return `${header}
 
 ${body}`;
@@ -2079,7 +2188,8 @@ function renderWorkingContextSections(folded, limits = BLOCK_LIMITS_TOKENS) {
   return sections;
 }
 function formatHistoryLine(item) {
-  const reason = item.reason ? ` (${item.reason})` : "";
+  const boundedReason = item.reason ? item.reason.slice(0, MAX_HISTORY_REASON_DISPLAY_CHARS) : void 0;
+  const reason = boundedReason ? ` (${boundedReason})` : "";
   const content = item.content ? `: ${item.content}` : "";
   return `- ${item.timestamp} [${item.author}] ${item.kind} ${item.block} [${item.lineId}]${content}${reason}`;
 }
@@ -2101,8 +2211,9 @@ function formatWorkingContextForPrompt(folded, options = {}) {
   const limits = options.limits ?? BLOCK_LIMITS_TOKENS;
   const maxHistory = options.maxHistory ?? DEFAULT_HISTORY_LIMIT;
   const blocks = options.blocks ?? WORKING_CONTEXT_BLOCKS;
+  const allowedBlocks = new Set(blocks);
   const blockSections = blocks.map((block) => formatBlockForInspection(block, folded, limits));
-  const recentHistory = maxHistory > 0 ? folded.history.slice(-maxHistory) : [];
+  const recentHistory = maxHistory > 0 ? folded.history.filter((item) => allowedBlocks.has(item.block)).slice(-maxHistory) : [];
   if (recentHistory.length === 0) return blockSections.join("\n\n");
   const historySection = `### Recent working-context edit history
 ${recentHistory.map(formatHistoryLine).join("\n")}`;
@@ -2969,47 +3080,6 @@ ${reflectionsText}
 
 Call edit_working_context only if a block should be updated, or respond briefly with no tool calls when no change is needed.`;
 }
-function resolveOptionalSourceId(sourceReflectionId, activeReflectionIds) {
-  if (!sourceReflectionId) return void 0;
-  return activeReflectionIds.has(sourceReflectionId) ? sourceReflectionId : void 0;
-}
-function parseCuratorRetireEdit(item, block, timestamp) {
-  const lineId = item.lineId?.trim();
-  if (!isWorkingContextLineId(lineId)) {
-    return { ok: false, reason: "retire requires an 8-hex lineId" };
-  }
-  const reason = normalizeWorkingContextReason(item.reason);
-  return { ok: true, edit: { kind: "retire", block, lineId, timestamp, ...reason ? { reason } : {} } };
-}
-function parseCuratorWriteEdit(item, block, timestamp, activeReflectionIds) {
-  const content = item.content ? normalizeWorkingContextContent(item.content) : void 0;
-  if (!content) return { ok: false, reason: `${item.action} requires non-empty single-line content` };
-  const lineId = item.action === "add" ? lineIdForContent(block, content) : item.lineId?.trim();
-  if (!isWorkingContextLineId(lineId)) {
-    return { ok: false, reason: "update requires an 8-hex lineId" };
-  }
-  const sourceReflectionId = resolveOptionalSourceId(item.sourceReflectionId, activeReflectionIds);
-  const reason = normalizeWorkingContextReason(item.reason);
-  return {
-    ok: true,
-    edit: {
-      kind: item.action === "add" ? "add" : "update",
-      block,
-      lineId,
-      content,
-      timestamp,
-      ...sourceReflectionId ? { sourceReflectionId } : {},
-      ...reason ? { reason } : {}
-    }
-  };
-}
-function parseCuratorEditItem(item, timestamp, activeReflectionIds) {
-  if (!isBlockName(item.block)) {
-    return { ok: false, reason: `unknown block "${String(item.block)}"` };
-  }
-  if (item.action === "retire") return parseCuratorRetireEdit(item, item.block, timestamp);
-  return parseCuratorWriteEdit(item, item.block, timestamp, activeReflectionIds);
-}
 function formatBlockUsageSummary(state, limits) {
   return CURATOR_MANAGED_BLOCKS.map(
     (block) => `${block}: ~${blockTokenCount(state.blocks[block])}/${limits[block]}`
@@ -3024,6 +3094,39 @@ function formatCuratorToolReply(options) {
   for (const reason of rejections) lines.push(`Rejected: ${reason}`);
   return lines.join("\n");
 }
+function existingIdsByBlock(state) {
+  return {
+    project: new Set(state.blocks.project.map((line) => line.lineId)),
+    user: new Set(state.blocks.user.map((line) => line.lineId)),
+    task: new Set(state.blocks.task.map((line) => line.lineId)),
+    notes: new Set(state.blocks.notes.map((line) => line.lineId))
+  };
+}
+function parseCuratorBatch(options) {
+  const { rawEdits, state, timestamp, activeReflectionIds } = options;
+  if (!Array.isArray(rawEdits) || rawEdits.length === 0) {
+    return { candidateEdits: [], rejections: ["edits must be a non-empty array"], requestedCount: 0 };
+  }
+  const knownIds = existingIdsByBlock(state);
+  const candidateEdits = [];
+  const rejections = [];
+  for (const item of rawEdits) {
+    const input = item && typeof item === "object" ? item : {};
+    const parsed = parseWorkingContextEditInput({
+      input,
+      timestamp,
+      existingLineIdsForBlock: (block) => knownIds[block],
+      activeReflectionIds
+    });
+    if (!parsed.ok) {
+      rejections.push(parsed.reason);
+      continue;
+    }
+    if (parsed.edit.kind === "add") knownIds[parsed.edit.block].add(parsed.edit.lineId);
+    candidateEdits.push(parsed.edit);
+  }
+  return { candidateEdits, rejections, requestedCount: rawEdits.length };
+}
 function buildCuratorTool(options) {
   const { activeReflectionIds, limits, timestamp: getTimestamp, acceptedEdits, stats } = options;
   let currentState = options.initialState;
@@ -3034,34 +3137,29 @@ function buildCuratorTool(options) {
     parameters: EditWorkingContextSchema,
     execute: async (_id, params) => {
       stats.toolCallCount++;
-      stats.requestedEdits += params.edits.length;
-      const timestamp = getTimestamp();
-      const candidateEdits = [];
-      const rejections = [];
-      for (const item of params.edits) {
-        const parsed = parseCuratorEditItem(item, timestamp, activeReflectionIds);
-        if (!parsed.ok) {
-          rejections.push(parsed.reason);
-          continue;
-        }
-        candidateEdits.push(parsed.edit);
-      }
+      const batch = parseCuratorBatch({
+        rawEdits: params?.edits,
+        state: currentState,
+        timestamp: getTimestamp(),
+        activeReflectionIds
+      });
+      stats.requestedEdits += batch.requestedCount;
       const outcome = applyWorkingContextEdits({
         state: currentState,
-        edits: candidateEdits,
+        edits: batch.candidateEdits,
         author: "curator",
         limits
       });
       currentState = outcome.state;
       for (const edit of outcome.accepted) acceptedEdits.push(edit);
-      for (const rejected of outcome.rejected) rejections.push(rejected.reason);
+      for (const rejected of outcome.rejected) batch.rejections.push(rejected.reason);
       stats.acceptedEdits += outcome.accepted.length;
-      stats.rejectedEdits += rejections.length;
+      stats.rejectedEdits += batch.rejections.length;
       agentLog("curator.tool_call", {
         toolCallCount: stats.toolCallCount,
-        requestedEdits: params.edits.length,
+        requestedEdits: batch.requestedCount,
         acceptedEdits: outcome.accepted.length,
-        rejectedEdits: rejections.length,
+        rejectedEdits: batch.rejections.length,
         totalAccepted: acceptedEdits.length
       });
       return {
@@ -3070,7 +3168,7 @@ function buildCuratorTool(options) {
             type: "text",
             text: formatCuratorToolReply({
               acceptedCount: outcome.accepted.length,
-              rejections,
+              rejections: batch.rejections,
               state: currentState,
               limits
             })
@@ -3078,31 +3176,14 @@ function buildCuratorTool(options) {
         ],
         details: {
           accepted: outcome.accepted.length,
-          rejected: rejections.length,
+          rejected: batch.rejections.length,
           totalAccepted: acceptedEdits.length
         }
       };
     }
   };
 }
-function hasCuratorManagedLines(workingContext) {
-  return CURATOR_MANAGED_BLOCKS.some((block) => workingContext.blocks[block].length > 0);
-}
-async function runCurator(args) {
-  const { workingContext, activeReflections, recallCounts } = args;
-  if (activeReflections.length === 0 && !hasCuratorManagedLines(workingContext)) {
-    return void 0;
-  }
-  const limits = args.limits ?? BLOCK_LIMITS_TOKENS;
-  const timestamp = args.timestamp ?? nowTimestamp;
-  const activeReflectionIds = new Set(activeReflections.map((reflection) => reflection.id));
-  const acceptedEdits = [];
-  const stats = {
-    toolCallCount: 0,
-    requestedEdits: 0,
-    acceptedEdits: 0,
-    rejectedEdits: 0
-  };
+function logCuratorStart(workingContext, activeReflections, recallCounts) {
   agentLog("curator.agent_start", {
     activeReflectionCount: activeReflections.length,
     recalledReflectionCount: recallCounts?.size ?? 0,
@@ -3112,9 +3193,25 @@ async function runCurator(args) {
       task: workingContext.blocks.task.length
     }
   });
+}
+async function runCurator(args) {
+  const { workingContext, activeReflections, recallCounts } = args;
+  if (activeReflections.length === 0 && !hasCuratorEditableLines(workingContext)) {
+    return void 0;
+  }
+  const limits = args.limits ?? BLOCK_LIMITS_TOKENS;
+  const timestamp = args.timestamp ?? nowTimestamp;
+  const acceptedEdits = [];
+  const stats = {
+    toolCallCount: 0,
+    requestedEdits: 0,
+    acceptedEdits: 0,
+    rejectedEdits: 0
+  };
+  logCuratorStart(workingContext, activeReflections, recallCounts);
   const tool = buildCuratorTool({
     initialState: workingContext,
-    activeReflectionIds,
+    activeReflectionIds: new Set(activeReflections.map((reflection) => reflection.id)),
     limits,
     timestamp,
     acceptedEdits,
@@ -3130,10 +3227,7 @@ async function runCurator(args) {
   if (acceptedEdits.length === 0 && streamError) {
     throw new CuratorStreamError(streamError.stopReason, streamError.errorMessage);
   }
-  agentLog("curator.result", {
-    ...stats,
-    resultCount: acceptedEdits.length
-  });
+  agentLog("curator.result", { ...stats, resultCount: acceptedEdits.length });
   return acceptedEdits.length > 0 ? acceptedEdits : void 0;
 }
 
@@ -4555,8 +4649,23 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
   appendDropperOutcome(pi, entries, observationCoverageId, prepared.sameRunReflectionCoverageId, droppedIds);
   return "continue";
 }
-function hasCuratorManagedLines2(workingContext) {
-  return CURATOR_MANAGED_BLOCKS.some((block) => workingContext.blocks[block].length > 0);
+function prepareCuratorRun(ctx, sameRunReflectionCoverageId) {
+  if (!sameRunReflectionCoverageId) {
+    debugLog("curator.waiting_for_reflection", {});
+    return void 0;
+  }
+  const entries = ctx.sessionManager.getBranch();
+  const folded = foldLedger(entries);
+  const workingContext = foldWorkingContext(entries);
+  if (folded.activeReflections.length === 0 && !hasCuratorEditableLines(workingContext)) {
+    return void 0;
+  }
+  return {
+    sameRunReflectionCoverageId,
+    workingContext,
+    activeReflections: folded.activeReflections,
+    recallCounts: countRecallsByMemoryId(entries)
+  };
 }
 function invokeCuratorWorker(runtime, ctx, resolved, resolver, workingContext, activeReflections, recallCounts) {
   return runStageWithFallback(
@@ -4590,6 +4699,10 @@ function invokeCuratorWorker(runtime, ctx, resolved, resolver, workingContext, a
 }
 function persistCuratorEdits(pi, latestEntries, edits, coversUpToId) {
   if (!edits || edits.length === 0) return [];
+  if (!latestEntries.some((entry) => entry.id === coversUpToId)) {
+    debugLog("curator.branch_changed", { coversUpToId, droppedCount: edits.length });
+    return [];
+  }
   const latestWorkingContext = foldWorkingContext(latestEntries);
   const revalidated = applyWorkingContextEdits({
     state: latestWorkingContext,
@@ -4612,17 +4725,8 @@ function persistCuratorEdits(pi, latestEntries, edits, coversUpToId) {
   return revalidated.accepted;
 }
 async function runCuratorStage(pi, runtime, ctx, resolver, sameRunReflectionCoverageId) {
-  if (!sameRunReflectionCoverageId) {
-    debugLog("curator.waiting_for_reflection", {});
-    return "continue";
-  }
-  const entries = ctx.sessionManager.getBranch();
-  const folded = foldLedger(entries);
-  const workingContext = foldWorkingContext(entries);
-  if (folded.activeReflections.length === 0 && !hasCuratorManagedLines2(workingContext)) {
-    return "continue";
-  }
-  const recallCounts = countRecallsByMemoryId(entries);
+  const prepared = prepareCuratorRun(ctx, sameRunReflectionCoverageId);
+  if (!prepared) return "continue";
   notifyWorker(runtime, ctx, "Amnesia: curator updating working context");
   const resolved = await resolveStageModel(runtime, resolver, "curator");
   if (!resolved) return "abort";
@@ -4631,16 +4735,20 @@ async function runCuratorStage(pi, runtime, ctx, resolver, sameRunReflectionCove
     ctx,
     resolved,
     resolver,
-    workingContext,
-    folded.activeReflections,
-    recallCounts
+    prepared.workingContext,
+    prepared.activeReflections,
+    prepared.recallCounts
   );
   if (wasAborted(runtime)) {
     debugLog("curator.aborted", {});
     return "abort";
   }
-  const latestEntries = ctx.sessionManager.getBranch();
-  const persisted = persistCuratorEdits(pi, latestEntries, edits, sameRunReflectionCoverageId);
+  const persisted = persistCuratorEdits(
+    pi,
+    ctx.sessionManager.getBranch(),
+    edits,
+    prepared.sameRunReflectionCoverageId
+  );
   if (persisted.length > 0) {
     notifyWorker(
       runtime,
@@ -7412,33 +7520,6 @@ var WorkingContextToolSchema = Type6.Object({
     })
   )
 });
-function buildModelEdit(params) {
-  const timestamp = nowTimestamp();
-  const reason = normalizeWorkingContextReason(params.reason);
-  if (params.action === "retire") {
-    const lineId2 = params.lineId?.trim() ?? "";
-    if (!isWorkingContextLineId(lineId2)) return { ok: false, reason: "retire requires a valid 8-hex lineId" };
-    return {
-      ok: true,
-      edit: { kind: "retire", block: params.block, lineId: lineId2, timestamp, ...reason ? { reason } : {} }
-    };
-  }
-  const content = params.content ? normalizeWorkingContextContent(params.content) : void 0;
-  if (!content) return { ok: false, reason: `${params.action} requires non-empty single-line content` };
-  if (params.action === "update") {
-    const lineId2 = params.lineId?.trim() ?? "";
-    if (!isWorkingContextLineId(lineId2)) return { ok: false, reason: "update requires a valid 8-hex lineId" };
-    return {
-      ok: true,
-      edit: { kind: "update", block: params.block, lineId: lineId2, content, timestamp, ...reason ? { reason } : {} }
-    };
-  }
-  const lineId = lineIdForContent(params.block, content);
-  return {
-    ok: true,
-    edit: { kind: "add", block: params.block, lineId, content, timestamp, ...reason ? { reason } : {} }
-  };
-}
 function rejectedResult(params, reason, stateSummary) {
   const text = stateSummary ? `Working context ${params.action} rejected: ${reason}
 
@@ -7455,31 +7536,34 @@ function createWorkingContextTool(pi) {
     description: "Edit working-context blocks that stay visible in your system prompt across turns and compactions. Blocks: `project` (project-specific context), `user` (user-specific context), `task` (current task state), and `notes` (your own free-use working memory, never edited by the background curator). Your edits take precedence over the background curator.",
     parameters: WorkingContextToolSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const built = buildModelEdit(params);
-      if (!built.ok) return rejectedResult(params, built.reason);
       const entries = ctx.sessionManager.getBranch();
       const current = foldWorkingContext(entries);
+      const built = parseWorkingContextEditInput({
+        input: params,
+        timestamp: nowTimestamp(),
+        existingLineIdsForBlock: (block) => new Set(current.blocks[block].map((line) => line.lineId))
+      });
+      if (!built.ok) return rejectedResult(params, built.reason);
       const outcome = applyWorkingContextEdits({ state: current, edits: [built.edit], author: "model" });
       if (outcome.accepted.length === 0) {
         const reason = outcome.rejected[0]?.reason ?? "edit rejected";
         return rejectedResult(params, reason, formatWorkingContextForPrompt(current, { maxHistory: 0 }));
       }
-      const data = buildWorkingContextUpdatedData({ author: "model", edits: outcome.accepted });
-      if (data) pi.appendEntry(AMNESIA_WORKING_CONTEXT_UPDATED, data);
-      const usedTokens = blockTokenCount(outcome.state.blocks[params.block]);
-      const limitTokens = BLOCK_LIMITS_TOKENS[params.block];
+      pi.appendEntry(AMNESIA_WORKING_CONTEXT_UPDATED, { author: "model", edits: outcome.accepted });
+      const usedTokens = blockTokenCount(outcome.state.blocks[built.edit.block]);
+      const limitTokens = BLOCK_LIMITS_TOKENS[built.edit.block];
       const lineId = built.edit.lineId;
       return {
         content: [
           {
             type: "text",
-            text: `Working context ${params.block}: ${params.action} [${lineId}] (~${usedTokens} / ${limitTokens} tokens).`
+            text: `Working context ${built.edit.block}: ${built.edit.kind} [${lineId}] (~${usedTokens} / ${limitTokens} tokens).`
           }
         ],
         details: {
           status: "ok",
-          action: params.action,
-          block: params.block,
+          action: built.edit.kind,
+          block: built.edit.block,
           lineId,
           usedTokens,
           limitTokens
