@@ -66,9 +66,9 @@ function setup(args: {
 }) {
 	let entries = [...args.entries];
 	let sessionId = args.sessionId ?? "session-1";
-	const handlers: Record<string, ((event: unknown, ctx: any) => void) | undefined> = {};
+	const handlers: Record<string, ((event: unknown, ctx: unknown) => void) | undefined> = {};
 	const pi = {
-		on: vi.fn((eventName: string, cb: (event: unknown, ctx: any) => void) => {
+		on: vi.fn((eventName: string, cb: (event: unknown, ctx: unknown) => void) => {
 			handlers[eventName] = cb;
 		}),
 		appendEntry: vi.fn((customType: string, data: unknown) => {
@@ -142,10 +142,15 @@ function setup(args: {
 			return message;
 		}),
 	};
-	registerConsolidationTrigger(pi as any, runtime as any, { afterIdleConsolidation: args.afterIdleConsolidation });
-	if (!handlers.agent_start) throw new Error("agent_start consolidation handler not registered");
-	if (!handlers.turn_end) throw new Error("turn_end consolidation handler not registered");
-	if (!handlers.agent_settled) throw new Error("agent_settled consolidation handler not registered");
+	registerConsolidationTrigger(pi as never, runtime as never, {
+		afterIdleConsolidation: args.afterIdleConsolidation,
+	});
+	const onAgentStart = handlers.agent_start;
+	const onTurnEnd = handlers.turn_end;
+	const onAgentSettled = handlers.agent_settled;
+	if (!onAgentStart) throw new Error("agent_start consolidation handler not registered");
+	if (!onTurnEnd) throw new Error("turn_end consolidation handler not registered");
+	if (!onAgentSettled) throw new Error("agent_settled consolidation handler not registered");
 	const ctx = {
 		cwd: "/tmp/project",
 		hasUI: true,
@@ -161,9 +166,9 @@ function setup(args: {
 		pi,
 		runtime,
 		ctx,
-		fire: (eventName = "turn_end") => handlers[eventName]!(undefined, ctx),
-		fireAgentStart: () => handlers.agent_start!(undefined, ctx),
-		fireTurnEnd: () => handlers.turn_end!(undefined, ctx),
+		fire: (eventName = "turn_end") => handlers[eventName]?.(undefined, ctx),
+		fireAgentStart: () => onAgentStart(undefined, ctx),
+		fireTurnEnd: () => onTurnEnd(undefined, ctx),
 		runLaunchedWork: async () => {
 			try {
 				await launchedWork?.();
@@ -171,7 +176,7 @@ function setup(args: {
 				resolveLaunched?.();
 			}
 		},
-		fireAgentSettled: () => handlers.agent_settled!(undefined, ctx),
+		fireAgentSettled: () => onAgentSettled(undefined, ctx),
 		addEntries: (...more: TestEntry[]) => {
 			entries = [...entries, ...more];
 		},
@@ -245,7 +250,7 @@ describe("V3 consolidation trigger", () => {
 			textCustomMessage("raw-3", "cccc"),
 		];
 		const { fireTurnEnd, runtime, ctx } = setup({ entries, observeAfterTokens: 5, reflectAfterTokens: 1000 });
-		(ctx as any).getContextUsage = () => ({ tokens: 1000, contextWindow: 65536 });
+		(ctx as Record<string, unknown>).getContextUsage = () => ({ tokens: 1000, contextWindow: 65536 });
 
 		fireTurnEnd();
 
@@ -263,7 +268,7 @@ describe("V3 consolidation trigger", () => {
 			textCustomMessage("raw-2", "bbbb"),
 		];
 		const { fireTurnEnd, runtime, ctx } = setup({ entries, observeAfterTokens: 5, reflectAfterTokens: 1000 });
-		(ctx as any).getContextUsage = () => ({ tokens: 1002, contextWindow: 65536 });
+		(ctx as Record<string, unknown>).getContextUsage = () => ({ tokens: 1002, contextWindow: 65536 });
 
 		fireTurnEnd();
 
@@ -964,7 +969,11 @@ describe("V3 consolidation trigger", () => {
 				entries: [textCustomMessage("raw-1", "aaaaaaaa")],
 				reflectAfterTokens: 999,
 			});
-			(runtime.config as any).fallbackModel = { provider: "opencode-go", id: "deepseek-v4.1-flash", thinking: "high" };
+			(runtime.config as Record<string, unknown>).fallbackModel = {
+				provider: "opencode-go",
+				id: "deepseek-v4.1-flash",
+				thinking: "high",
+			};
 			const fallback = { provider: "opencode-go", id: "deepseek-v4.1-flash", baseUrl: "https://opencode.ai/zen/go/v1" };
 			runtime.resolveModel.mockResolvedValueOnce({
 				ok: true,
@@ -1172,7 +1181,11 @@ describe("V3 consolidation trigger", () => {
 				.mockResolvedValueOnce([obs]);
 			const entries = [textCustomMessage("raw-1", "aaaaaaaa")];
 			const { fire, runLaunchedWork, runtime } = setup({ entries, reflectAfterTokens: 999 });
-			(runtime.config as any).fallbackModel = { provider: "opencode-go", id: "deepseek-v4.1-flash", thinking: "high" };
+			(runtime.config as Record<string, unknown>).fallbackModel = {
+				provider: "opencode-go",
+				id: "deepseek-v4.1-flash",
+				thinking: "high",
+			};
 			runtime.resolveFallbackModel.mockResolvedValueOnce({
 				ok: true,
 				model: { provider: "opencode-go", id: "deepseek-v4.1-flash" },
@@ -1191,7 +1204,10 @@ describe("V3 consolidation trigger", () => {
 			mockAgents.runObserver.mockResolvedValueOnce([first]);
 			const entries = [textCustomMessage("raw-1", "a".repeat(800)), textCustomMessage("raw-2", "b".repeat(800))];
 			const { fire, runLaunchedWork, runtime, ctx } = setup({ entries, reflectAfterTokens: 999 });
-			(runtime.config as any).fallbackModel = { provider: "opencode-go", id: "deepseek-v4.1-flash" };
+			(runtime.config as Record<string, unknown>).fallbackModel = {
+				provider: "opencode-go",
+				id: "deepseek-v4.1-flash",
+			};
 			runtime.resolveModel.mockResolvedValueOnce({
 				ok: true,
 				model: { provider: "anthropic", contextWindow: 200000 },
@@ -1325,7 +1341,7 @@ describe("observer chunk cap", () => {
 			model: { reasoning: true, contextWindow: 1_280 },
 			apiKey: "key",
 			headers: { h: "v" },
-		} as any);
+		} as never);
 
 		fire();
 		await runLaunchedWork();

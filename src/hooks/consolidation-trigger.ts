@@ -1,9 +1,11 @@
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { runCurator } from "../agents/curator/agent.js";
 import { runDropper } from "../agents/dropper/agent.js";
 import { observationPoolMetrics } from "../agents/dropper/pool.js";
 import { ObserverStreamError, runObserver } from "../agents/observer/agent.js";
 import { type ReflectorResult, runReflector } from "../agents/reflector/agent.js";
+import type { StreamableModelRegistry } from "../agents/worker-stream.js";
 import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens } from "../config.js";
 import { debugLog, withDebugLogContext } from "../debug-log.js";
 import type { ConsolidationPhase, ResolveCtx, ResolveResult, Runtime } from "../runtime.js";
@@ -53,7 +55,7 @@ export type ConsolidationCtx = {
 	hasUI: boolean;
 	ui?: { notify: (message: string, type?: "warning" | "info" | "error") => void };
 	model: unknown;
-	modelRegistry: any;
+	modelRegistry: ResolveCtx["modelRegistry"];
 	getContextUsage?: () => { tokens?: number | null; contextWindow?: number } | undefined;
 	sessionManager: {
 		getBranch: () => unknown;
@@ -103,7 +105,6 @@ function realContextTokens(ctx: ConsolidationCtx): number | undefined {
 
 function stageDue(
 	entries: Entry[],
-	runtime: Runtime,
 	currentTokens: number | undefined,
 	customType: AmnesiaLedgerCustomType,
 	rawEstimateFn: (entries: Entry[]) => number,
@@ -142,7 +143,6 @@ function anyStageDue(entries: Entry[], runtime: Runtime, currentTokens: number |
 	return (
 		stageDue(
 			entries,
-			runtime,
 			currentTokens,
 			AMNESIA_OBSERVATIONS_RECORDED,
 			rawTokensSinceObservationCoverage,
@@ -150,7 +150,6 @@ function anyStageDue(entries: Entry[], runtime: Runtime, currentTokens: number |
 		) ||
 		stageDue(
 			entries,
-			runtime,
 			currentTokens,
 			AMNESIA_REFLECTIONS_RECORDED,
 			observedTokensSinceReflectionCoverage,
@@ -757,7 +756,7 @@ async function runObserverStage(
 			resolver,
 			(worker) =>
 				runObserver({
-					model: worker.model as any,
+					model: worker.model as Model<Api>,
 					apiKey: worker.apiKey,
 					headers: worker.headers,
 					env: worker.env,
@@ -769,7 +768,7 @@ async function runObserverStage(
 					maxOutputTokens: runtime.config.agentMaxTokens,
 					signal: consolidationSignal(runtime),
 					thinkingLevel: workerThinkingLevel(runtime, worker),
-					modelRegistry: ctx.modelRegistry,
+					modelRegistry: ctx.modelRegistry as StreamableModelRegistry,
 				}),
 			consolidationSignal(runtime),
 		);
@@ -865,7 +864,7 @@ function invokeReflectorWorker(
 				(worker.model as { contextWindow?: number }).contextWindow,
 			);
 			return runReflector({
-				model: worker.model as any,
+				model: worker.model as Model<Api>,
 				apiKey: worker.apiKey,
 				headers: worker.headers,
 				env: worker.env,
@@ -875,7 +874,7 @@ function invokeReflectorWorker(
 				maxOutputTokens: runtime.config.agentMaxTokens,
 				signal: consolidationSignal(runtime),
 				thinkingLevel: workerThinkingLevel(runtime, worker),
-				modelRegistry: ctx.modelRegistry,
+				modelRegistry: ctx.modelRegistry as StreamableModelRegistry,
 			});
 		},
 		consolidationSignal(runtime),
@@ -990,7 +989,7 @@ function invokeDropperWorker(
 				{ observationsFrom: "oldest" },
 			);
 			return runDropper({
-				model: worker.model as any,
+				model: worker.model as Model<Api>,
 				apiKey: worker.apiKey,
 				headers: worker.headers,
 				env: worker.env,
@@ -1001,7 +1000,7 @@ function invokeDropperWorker(
 				maxOutputTokens: runtime.config.agentMaxTokens,
 				signal: consolidationSignal(runtime),
 				thinkingLevel: workerThinkingLevel(runtime, worker),
-				modelRegistry: ctx.modelRegistry,
+				modelRegistry: ctx.modelRegistry as StreamableModelRegistry,
 			});
 		},
 		consolidationSignal(runtime),
@@ -1105,7 +1104,7 @@ function invokeCuratorWorker(
 				resolveWorkerMemoryMaxTokens(runtime.config, (worker.model as { contextWindow?: number }).contextWindow),
 			);
 			return runCurator({
-				model: worker.model as any,
+				model: worker.model as Model<Api>,
 				apiKey: worker.apiKey,
 				headers: worker.headers,
 				env: worker.env,
@@ -1116,7 +1115,7 @@ function invokeCuratorWorker(
 				maxOutputTokens: runtime.config.agentMaxTokens,
 				signal: consolidationSignal(runtime),
 				thinkingLevel: workerThinkingLevel(runtime, worker),
-				modelRegistry: ctx.modelRegistry,
+				modelRegistry: ctx.modelRegistry as StreamableModelRegistry,
 			});
 		},
 		consolidationSignal(runtime),

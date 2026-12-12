@@ -131,9 +131,23 @@ function inspectCandidateModel(ctx: ResolveCtx, model: unknown): { provider: str
 	return { provider, isOAuth };
 }
 
+export interface ModelRegistryLike {
+	find(provider: string, id: string): unknown;
+	getApiKeyAndHeaders(model: unknown): Promise<{
+		ok?: unknown;
+		apiKey?: unknown;
+		headers?: unknown;
+		env?: unknown;
+		baseUrl?: unknown;
+	}>;
+	isUsingOAuth?(model: unknown): boolean;
+	hasConfiguredAuth?(model: unknown): boolean;
+	refresh?(options?: unknown): Promise<unknown>;
+}
+
 export interface ResolveCtx {
 	model: unknown;
-	modelRegistry: any;
+	modelRegistry: ModelRegistryLike;
 	hasUI: boolean;
 	ui?: { notify: Notify };
 }

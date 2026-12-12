@@ -17,8 +17,13 @@ import {
 	textCustomMessage,
 } from "./fixtures/session.js";
 
-function setup(args: { entries: TestEntry[]; runtime?: Partial<any>; model?: unknown; contextUsage?: unknown }) {
-	let handler: ((args: unknown, ctx: any) => Promise<void>) | undefined;
+function setup(args: {
+	entries: TestEntry[];
+	runtime?: Record<string, unknown>;
+	model?: unknown;
+	contextUsage?: unknown;
+}) {
+	let handler: ((args: unknown, ctx: unknown) => Promise<void>) | undefined;
 	const pi = {
 		registerCommand: vi.fn((name: string, command: { handler: typeof handler }) => {
 			expect(name).toBe("amnesia:status");
@@ -44,8 +49,9 @@ function setup(args: { entries: TestEntry[]; runtime?: Partial<any>; model?: unk
 		lastDropperError: undefined,
 		...args.runtime,
 	};
-	registerStatusCommand(pi as any, runtime as any);
+	registerStatusCommand(pi as never, runtime as never);
 	if (!handler) throw new Error("status handler not registered");
+	const registeredHandler = handler;
 	const notify = vi.fn();
 	const ctx = {
 		cwd: "/tmp/project",
@@ -55,7 +61,7 @@ function setup(args: { entries: TestEntry[]; runtime?: Partial<any>; model?: unk
 		getContextUsage: () => args.contextUsage,
 	};
 	const run = async () => {
-		await handler!(undefined, ctx);
+		await registeredHandler(undefined, ctx);
 		return notify.mock.calls.at(-1)?.[0] as string;
 	};
 	return { run, notify };

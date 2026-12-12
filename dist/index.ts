@@ -3988,7 +3988,7 @@ function realContextTokens(ctx) {
   const tokens = usage?.tokens;
   return typeof tokens === "number" && Number.isFinite(tokens) ? tokens : void 0;
 }
-function stageDue(entries, runtime, currentTokens, customType, rawEstimateFn, threshold) {
+function stageDue(entries, currentTokens, customType, rawEstimateFn, threshold) {
   if (rawEstimateFn(entries) >= threshold) return true;
   if (currentTokens !== void 0) {
     const real = realTokensSinceAnchor(entries, customType, currentTokens);
@@ -4004,14 +4004,12 @@ function stageTokens(entries, customType, currentTokens, rawEstimateFn) {
 function anyStageDue(entries, runtime, currentTokens) {
   return stageDue(
     entries,
-    runtime,
     currentTokens,
     AMNESIA_OBSERVATIONS_RECORDED,
     rawTokensSinceObservationCoverage,
     runtime.config.observeAfterTokens
   ) || stageDue(
     entries,
-    runtime,
     currentTokens,
     AMNESIA_REFLECTIONS_RECORDED,
     observedTokensSinceReflectionCoverage,
