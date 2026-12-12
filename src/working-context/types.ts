@@ -4,8 +4,12 @@ import { type Entry, isMemoryId, isNonEmptyString } from "../session-ledger/type
 
 export const AMNESIA_WORKING_CONTEXT_UPDATED = "amnesia.working_context.updated";
 
-export const WORKING_CONTEXT_BLOCKS = ["project_rules", "user", "task"] as const;
+export const WORKING_CONTEXT_BLOCKS = ["project", "user", "task", "notes"] as const;
 export type BlockName = (typeof WORKING_CONTEXT_BLOCKS)[number];
+
+/** Blocks the background curator may edit; `notes` is reserved for the main model's free use. */
+export const CURATOR_MANAGED_BLOCKS = ["project", "user", "task"] as const;
+export type CuratorManagedBlockName = (typeof CURATOR_MANAGED_BLOCKS)[number];
 
 export const WORKING_CONTEXT_AUTHORS = ["curator", "model"] as const;
 export type WorkingContextAuthor = (typeof WORKING_CONTEXT_AUTHORS)[number];
@@ -14,23 +18,26 @@ export const WORKING_CONTEXT_LINE_ID_PATTERN = /^[a-f0-9]{8}$/;
 
 /** Per-block token budgets in stable-first order (D-17, D-27). */
 export const BLOCK_LIMITS_TOKENS: Readonly<Record<BlockName, number>> = {
-	project_rules: 500,
+	project: 500,
 	user: 300,
 	task: 500,
+	notes: 500,
 };
 
 /** Pi 1.8 system-prompt section names matching `/^[a-z][a-z0-9_-]*$/` (D-51). */
 export const BLOCK_SECTION_NAMES: Readonly<Record<BlockName, string>> = {
-	project_rules: "amnesia_project_rules",
+	project: "amnesia_project",
 	user: "amnesia_user",
 	task: "amnesia_task",
+	notes: "amnesia_notes",
 };
 
-/** Short purpose descriptions without rigid usage rules (D-17). */
+/** Short destination descriptions without prescriptive rules (D-17). */
 export const BLOCK_DESCRIPTIONS: Readonly<Record<BlockName, string>> = {
-	project_rules: "Repository conventions, architecture invariants, commands, and hard project rules.",
-	user: "User preferences, role, communication style, and personal workflow constraints.",
-	task: "Current goal, active decisions, open blockers, and pointers to files or archival notes.",
+	project: "Project-specific context learned in this session.",
+	user: "User-specific context.",
+	task: "Current task state.",
+	notes: "Free-use working memory for your own notes across turns and compactions.",
 };
 
 export type WorkingContextAddEdit = {

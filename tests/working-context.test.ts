@@ -28,16 +28,25 @@ function wcEntry(id: string, author: "curator" | "model", edits: WorkingContextE
 
 describe("working-context types and guards", () => {
 	it("validates add, update, and retire edits and rejects malformed ones", () => {
-		const id = lineIdForContent("project_rules", "Run npm test before commits.");
+		const id = lineIdForContent("project", "Run npm test before commits.");
 		expect(id).toMatch(/^[a-f0-9]{8}$/);
 		expect(
 			isWorkingContextEdit({
 				kind: "add",
-				block: "project_rules",
+				block: "project",
 				lineId: id,
 				content: "Run npm test before commits.",
 				timestamp: "2026-12-12 13:00",
 				sourceReflectionId: "aaaaaaaaaaaa",
+			}),
+		).toBe(true);
+		expect(
+			isWorkingContextEdit({
+				kind: "add",
+				block: "notes",
+				lineId: id,
+				content: "Free-form scratchpad note.",
+				timestamp: "2026-12-12 13:01",
 			}),
 		).toBe(true);
 		expect(
@@ -53,7 +62,7 @@ describe("working-context types and guards", () => {
 		expect(
 			isWorkingContextEdit({
 				kind: "add",
-				block: "project_rules",
+				block: "project",
 				lineId: id,
 				content: "line 1\nline 2",
 				timestamp: "2026-12-12 13:00",
@@ -115,13 +124,13 @@ describe("working-context types and guards", () => {
 
 describe("working-context fold and model-wins precedence (D-27, D-28)", () => {
 	it("folds add, update, and retire edits across blocks and ignores invalid entries", () => {
-		const id1 = lineIdForContent("project_rules", "Use Biome for formatting.");
+		const id1 = lineIdForContent("project", "Use Biome for formatting.");
 		const id2 = lineIdForContent("task", "Build M2 working-context ledger.");
 		const entries: Entry[] = [
 			wcEntry("wc-1", "curator", [
 				{
 					kind: "add",
-					block: "project_rules",
+					block: "project",
 					lineId: id1,
 					content: "Use Biome for formatting.",
 					timestamp: "2026-12-12 13:00",
@@ -154,12 +163,49 @@ describe("working-context fold and model-wins precedence (D-27, D-28)", () => {
 
 		const folded = foldWorkingContext(entries);
 
-		expect(folded.blocks.project_rules.map((l) => l.content)).toEqual(["Use Biome for formatting."]);
+		expect(folded.blocks.project.map((l) => l.content)).toEqual(["Use Biome for formatting."]);
 		expect(folded.blocks.task.map((l) => l.content)).toEqual(["Finish M2a working-context PR."]);
 		expect(folded.blocks.task[0].author).toBe("model");
 		expect(folded.modelOwnedLineIds.has(id2)).toBe(true);
 		expect(folded.modelOwnedLineIds.has(id1)).toBe(false);
 		expect(folded.history).toHaveLength(3);
+	});
+
+	it("reserves the notes block for the main model and blocks curator edits to it", () => {
+		const idNote = lineIdForContent("notes", "Remember to verify cache hits after compaction.");
+		const curatorTry = applyWorkingContextEdits({
+			state: emptyWorkingContext(),
+			author: "curator",
+			edits: [
+				{
+					kind: "add",
+					block: "notes",
+					lineId: idNote,
+					content: "Remember to verify cache hits after compaction.",
+					timestamp: "2026-12-12 13:00",
+				},
+			],
+		});
+		expect(curatorTry.accepted).toEqual([]);
+		expect(curatorTry.rejected[0].reason).toContain("reserved for the main model");
+
+		const modelTry = applyWorkingContextEdits({
+			state: emptyWorkingContext(),
+			author: "model",
+			edits: [
+				{
+					kind: "add",
+					block: "notes",
+					lineId: idNote,
+					content: "Remember to verify cache hits after compaction.",
+					timestamp: "2026-12-12 13:00",
+				},
+			],
+		});
+		expect(modelTry.accepted).toHaveLength(1);
+		expect(modelTry.state.blocks.notes.map((l) => l.content)).toEqual([
+			"Remember to verify cache hits after compaction.",
+		]);
 	});
 
 	it("blocks the curator from overwriting model-owned lines or re-adding model-retired facts", () => {
@@ -262,8 +308,9 @@ describe("working-context fold and model-wins precedence (D-27, D-28)", () => {
 
 describe("working-context rendering and recall counts (D-17, D-29, D-51)", () => {
 	it("renders only non-empty blocks in stable-first section order", () => {
-		const idRule = lineIdForContent("project_rules", "Zero AI attribution in commits.");
+		const idRule = lineIdForContent("project", "Zero AI attribution in commits.");
 		const idTask = lineIdForContent("task", "Implement M2 working context.");
+		const idNote = lineIdForContent("notes", "Check section diff behavior.");
 		const folded = foldWorkingContext([
 			wcEntry("wc-1", "curator", [
 				{
@@ -275,19 +322,33 @@ describe("working-context rendering and recall counts (D-17, D-29, D-51)", () =>
 				},
 				{
 					kind: "add",
-					block: "project_rules",
+					block: "project",
 					lineId: idRule,
 					content: "Zero AI attribution in commits.",
 					timestamp: "2026-12-12 13:00",
+				},
+			]),
+			wcEntry("wc-2", "model", [
+				{
+					kind: "add",
+					block: "notes",
+					lineId: idNote,
+					content: "Check section diff behavior.",
+					timestamp: "2026-12-12 13:01",
 				},
 			]),
 		]);
 
 		const sections = renderWorkingContextSections(folded);
 
-		expect(Object.keys(sections)).toEqual([BLOCK_SECTION_NAMES.project_rules, BLOCK_SECTION_NAMES.task]);
-		expect(sections[BLOCK_SECTION_NAMES.project_rules]).toContain(`[${idRule}] Zero AI attribution in commits.`);
-		expect(sections[BLOCK_SECTION_NAMES.project_rules]).toContain("/ 500 tokens");
+		expect(Object.keys(sections)).toEqual([
+			BLOCK_SECTION_NAMES.project,
+			BLOCK_SECTION_NAMES.task,
+			BLOCK_SECTION_NAMES.notes,
+		]);
+		expect(sections[BLOCK_SECTION_NAMES.project]).toContain(`[${idRule}] Zero AI attribution in commits.`);
+		expect(sections[BLOCK_SECTION_NAMES.project]).toContain("/ 500 tokens");
+		expect(sections[BLOCK_SECTION_NAMES.notes]).toContain(`[${idNote}] Check section diff behavior.`);
 		expect(sections[BLOCK_SECTION_NAMES.user]).toBeUndefined();
 
 		const inspection = formatWorkingContextForPrompt(folded);

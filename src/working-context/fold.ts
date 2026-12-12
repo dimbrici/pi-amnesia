@@ -3,6 +3,7 @@ import { estimateStringTokens } from "../tokens.js";
 import {
 	BLOCK_LIMITS_TOKENS,
 	type BlockName,
+	CURATOR_MANAGED_BLOCKS,
 	isWorkingContextUpdatedEntry,
 	type WorkingContextAuthor,
 	type WorkingContextEdit,
@@ -64,7 +65,7 @@ export function blockTokenCount(lines: readonly WorkingContextLine[]): number {
 
 export function emptyWorkingContext(): FoldedWorkingContext {
 	return {
-		blocks: { project_rules: [], user: [], task: [] },
+		blocks: { project: [], user: [], task: [], notes: [] },
 		history: [],
 		modelOwnedLineIds: new Set<string>(),
 		modelRejectedContents: new Set<string>(),
@@ -74,9 +75,10 @@ export function emptyWorkingContext(): FoldedWorkingContext {
 function cloneWorkingContext(state: FoldedWorkingContext): FoldedWorkingContext {
 	return {
 		blocks: {
-			project_rules: state.blocks.project_rules.map((line) => ({ ...line })),
+			project: state.blocks.project.map((line) => ({ ...line })),
 			user: state.blocks.user.map((line) => ({ ...line })),
 			task: state.blocks.task.map((line) => ({ ...line })),
+			notes: state.blocks.notes.map((line) => ({ ...line })),
 		},
 		history: state.history.map((item) => ({ ...item })),
 		modelOwnedLineIds: new Set(state.modelOwnedLineIds),
@@ -162,6 +164,9 @@ export function foldWorkingContext(entries: readonly Entry[]): FoldedWorkingCont
 }
 
 function checkCuratorPermissions(state: FoldedWorkingContext, edit: WorkingContextEdit): string | undefined {
+	if (!(CURATOR_MANAGED_BLOCKS as readonly string[]).includes(edit.block)) {
+		return `block ${edit.block} is reserved for the main model's free use`;
+	}
 	if (state.modelOwnedLineIds.has(edit.lineId)) {
 		return `line ${edit.lineId} is owned by the main model (D-28)`;
 	}
