@@ -25,8 +25,8 @@ export function renderBlockSection(
 
 /**
  * Render non-empty working-context blocks keyed by Pi 1.8 system-prompt
- * section name (`amnesia_project_rules`, `amnesia_user`, `amnesia_task`) in
- * stable-first order (D-17, D-51).
+ * section name (`amnesia_project`, `amnesia_user`, `amnesia_task`,
+ * `amnesia_notes`) in stable-first order (D-17, D-51).
  */
 export function renderWorkingContextSections(
 	folded: FoldedWorkingContext,
@@ -69,11 +69,16 @@ function formatBlockForInspection(
  */
 export function formatWorkingContextForPrompt(
 	folded: FoldedWorkingContext,
-	options: { limits?: Readonly<Record<BlockName, number>>; maxHistory?: number } = {},
+	options: {
+		limits?: Readonly<Record<BlockName, number>>;
+		maxHistory?: number;
+		blocks?: readonly BlockName[];
+	} = {},
 ): string {
 	const limits = options.limits ?? BLOCK_LIMITS_TOKENS;
 	const maxHistory = options.maxHistory ?? DEFAULT_HISTORY_LIMIT;
-	const blockSections = WORKING_CONTEXT_BLOCKS.map((block) => formatBlockForInspection(block, folded, limits));
+	const blocks = options.blocks ?? WORKING_CONTEXT_BLOCKS;
+	const blockSections = blocks.map((block) => formatBlockForInspection(block, folded, limits));
 	const recentHistory = maxHistory > 0 ? folded.history.slice(-maxHistory) : [];
 	if (recentHistory.length === 0) return blockSections.join("\n\n");
 	const historySection = `### Recent working-context edit history\n${recentHistory.map(formatHistoryLine).join("\n")}`;

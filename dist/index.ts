@@ -5790,6 +5790,7 @@ var Runtime = class {
   lastObserverError;
   lastReflectorError;
   lastDropperError;
+  lastCuratorError;
   /** provider -> epoch ms of the last availability re-check (see `recheckProviderCredential`). */
   availabilityRecheckedAt = /* @__PURE__ */ new Map();
   /** Deliberate-empty backoff (#23): skip observer re-fires over the same span until enough new tokens arrive. */
@@ -5983,6 +5984,7 @@ var Runtime = class {
     this.lastObserverError = void 0;
     this.lastReflectorError = void 0;
     this.lastDropperError = void 0;
+    this.lastCuratorError = void 0;
     const controller = new AbortController();
     this.consolidationAbortController = controller;
     const promise = this.launchTrackedTask(ctx, "consolidation", work, () => {
@@ -6006,6 +6008,7 @@ var Runtime = class {
     if (phase === "observer") this.lastObserverError = message;
     if (phase === "reflector") this.lastReflectorError = message;
     if (phase === "dropper") this.lastDropperError = message;
+    if (phase === "curator") this.lastCuratorError = message;
     if (ctx.hasUI && ctx.ui) ctx.ui.notify(`Amnesia: ${phase} failed: ${formatNotifyError(message)}`, "warning");
     return message;
   }

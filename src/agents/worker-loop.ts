@@ -4,7 +4,7 @@ import { AGENT_LOOP_MAX_TOKENS, boundedMaxTokens } from "../model-budget.js";
 import { logAgentStreamError } from "./stream-errors.js";
 import { resolveWorkerStreamSimple, type StreamableModelRegistry, type WorkerStreamSimple } from "./worker-stream.js";
 
-export type WorkerAgentName = "observer" | "reflector" | "dropper";
+export type WorkerAgentName = "observer" | "reflector" | "dropper" | "curator";
 
 export interface WorkerRunBaseArgs {
 	model: Model<any>;
