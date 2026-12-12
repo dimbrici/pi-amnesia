@@ -4,6 +4,7 @@ const mockAgents = vi.hoisted(() => ({
 	runObserver: vi.fn(),
 	runReflector: vi.fn(),
 	runDropper: vi.fn(),
+	runCurator: vi.fn(),
 }));
 
 vi.mock("../src/agents/observer/agent.js", async (importOriginal) => ({
@@ -12,15 +13,17 @@ vi.mock("../src/agents/observer/agent.js", async (importOriginal) => ({
 }));
 vi.mock("../src/agents/reflector/agent.js", () => ({ runReflector: mockAgents.runReflector }));
 vi.mock("../src/agents/dropper/agent.js", () => ({ runDropper: mockAgents.runDropper }));
+vi.mock("../src/agents/curator/agent.js", () => ({ runCurator: mockAgents.runCurator }));
 
 import { ObserverStreamError } from "../src/agents/observer/agent.js";
-import { registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
+import { persistCuratorEdits, registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
 import {
 	AMNESIA_OBSERVATIONS_DROPPED,
 	AMNESIA_OBSERVATIONS_RECORDED,
 	AMNESIA_REFLECTIONS_RECORDED,
 	AMNESIA_REFLECTIONS_SUPERSEDED,
 } from "../src/session-ledger/index.js";
+import { AMNESIA_WORKING_CONTEXT_UPDATED, lineIdForContent } from "../src/working-context/index.js";
 import {
 	compactionEntry,
 	observation,
@@ -38,9 +41,11 @@ beforeEach(() => {
 	mockAgents.runObserver.mockReset();
 	mockAgents.runReflector.mockReset();
 	mockAgents.runDropper.mockReset();
+	mockAgents.runCurator.mockReset();
 	mockAgents.runObserver.mockResolvedValue(undefined);
 	mockAgents.runReflector.mockResolvedValue(undefined);
 	mockAgents.runDropper.mockResolvedValue(undefined);
+	mockAgents.runCurator.mockResolvedValue(undefined);
 });
 
 function setup(args: {
@@ -494,6 +499,7 @@ describe("V3 consolidation trigger", () => {
 			[expect.stringMatching(/^Amnesia: observer running on ~\d+-token chunk$/), "info"],
 			["Amnesia: 1 observation recorded", "info"],
 			["Amnesia: reflector running (~2 tokens)", "info"],
+			["Amnesia: curator updating working context", "info"],
 			["Amnesia: dropper running after reflection — active observation pool ~19 / 5 target tokens (380%)", "info"],
 		]);
 	});
@@ -1536,5 +1542,147 @@ describe("bounded worker memory in consolidation", () => {
 			supersessions: [{ supersededId: "222222222222", replacedById: "333333333333", reason: "migrated" }],
 			coversUpToId: "raw-2",
 		});
+	});
+});
+
+describe("working-context curator stage in consolidation (D-30, D-46, D-28)", () => {
+	it("runs curator after reflector persists reflections, passing recall counts and appending validated edits", async () => {
+		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], content: "Tests run via npm test." });
+		const refA = reflection("111111111111", ["aaaaaaaaaaaa"], { content: "Tests run via npm test." });
+		const lineId = lineIdForContent("project", "Tests run via npm test.");
+		const entries: TestEntry[] = [
+			textCustomMessage("raw-1", "a".repeat(200)),
+			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
+			{
+				type: "message",
+				id: "recall-1",
+				message: {
+					role: "toolResult",
+					toolName: "recall",
+					content: [{ type: "text", text: "[111111111111] Tests run via npm test." }],
+					details: { status: "found", memoryId: "111111111111" },
+				},
+			},
+		];
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [refA], supersessions: [] });
+		mockAgents.runCurator.mockResolvedValueOnce([
+			{
+				kind: "add",
+				block: "project",
+				lineId,
+				content: "Tests run via npm test.",
+				timestamp: "2026-12-12 14:00",
+				sourceReflectionId: "111111111111",
+			},
+		]);
+
+		const { fire, runLaunchedWork, pi } = setup({ entries, observeAfterTokens: 999, reflectAfterTokens: 1 });
+		fire();
+		await runLaunchedWork();
+
+		expect(mockAgents.runCurator).toHaveBeenCalledTimes(1);
+		const curatorArgs = mockAgents.runCurator.mock.calls[0][0];
+		expect(curatorArgs.activeReflections).toEqual([refA]);
+		expect(curatorArgs.recallCounts.get("111111111111")).toBe(1);
+		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_WORKING_CONTEXT_UPDATED, {
+			author: "curator",
+			edits: [
+				{
+					kind: "add",
+					block: "project",
+					lineId,
+					content: "Tests run via npm test.",
+					timestamp: "2026-12-12 14:00",
+					sourceReflectionId: "111111111111",
+				},
+			],
+			coversUpToId: "raw-1",
+		});
+	});
+
+	it("skips curator when reflector records no reflections or supersessions", async () => {
+		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
+		const entries: TestEntry[] = [
+			textCustomMessage("raw-1", "a".repeat(200)),
+			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
+		];
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [], supersessions: [] });
+
+		const { fire, runLaunchedWork } = setup({ entries, observeAfterTokens: 999, reflectAfterTokens: 1 });
+		fire();
+		await runLaunchedWork();
+
+		expect(mockAgents.runCurator).not.toHaveBeenCalled();
+	});
+
+	it("records curator failure without blocking the dropper stage", async () => {
+		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], content: "x".repeat(200) });
+		const refA = reflection("111111111111", ["aaaaaaaaaaaa"]);
+		const entries: TestEntry[] = [
+			textCustomMessage("raw-1", "a".repeat(200)),
+			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
+		];
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [refA], supersessions: [] });
+		mockAgents.runCurator.mockRejectedValueOnce(new Error("curator boom"));
+		mockAgents.runDropper.mockResolvedValueOnce(["aaaaaaaaaaaa"]);
+
+		const { fire, runLaunchedWork, runtime } = setup({
+			entries,
+			observeAfterTokens: 999,
+			reflectAfterTokens: 1,
+			observationsPoolTargetTokens: 10,
+		});
+		fire();
+		await runLaunchedWork();
+
+		expect(runtime.recordConsolidationStageError).toHaveBeenCalledWith(expect.anything(), "curator", expect.any(Error));
+		expect(mockAgents.runDropper).toHaveBeenCalledTimes(1);
+	});
+
+	it("re-validates curator edits against concurrent main-model edits before persisting (D-28)", () => {
+		const lineId = lineIdForContent("project", "Keep PRs narrow.");
+		const appended: Array<{ customType: string; data: unknown }> = [];
+		const pi = {
+			appendEntry: vi.fn((customType: string, data: unknown) => {
+				appended.push({ customType, data });
+			}),
+		};
+		const latestEntries: TestEntry[] = [
+			{
+				type: "custom",
+				id: "wc-model-1",
+				customType: AMNESIA_WORKING_CONTEXT_UPDATED,
+				data: {
+					author: "model",
+					edits: [
+						{
+							kind: "add",
+							block: "project",
+							lineId,
+							content: "Keep PRs narrow.",
+							timestamp: "2026-12-12 14:00",
+						},
+					],
+				},
+			},
+		];
+
+		const persisted = persistCuratorEdits(
+			pi as never,
+			latestEntries,
+			[
+				{
+					kind: "update",
+					block: "project",
+					lineId,
+					content: "Curator trying to overwrite concurrent model line.",
+					timestamp: "2026-12-12 14:01",
+				},
+			],
+			"raw-1",
+		);
+
+		expect(persisted).toEqual([]);
+		expect(appended).toEqual([]);
 	});
 });

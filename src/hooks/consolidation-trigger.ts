@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { runCurator } from "../agents/curator/agent.js";
 import { runDropper } from "../agents/dropper/agent.js";
 import { observationPoolMetrics } from "../agents/dropper/pool.js";
 import { ObserverStreamError, runObserver } from "../agents/observer/agent.js";
@@ -34,6 +35,16 @@ import {
 	realTokensSinceAnchor,
 	reflectionToSummaryLine,
 } from "../session-ledger/index.js";
+import {
+	AMNESIA_WORKING_CONTEXT_UPDATED,
+	applyWorkingContextEdits,
+	buildWorkingContextUpdatedData,
+	CURATOR_MANAGED_BLOCKS,
+	countRecallsByMemoryId,
+	type FoldedWorkingContext,
+	foldWorkingContext,
+	type WorkingContextEdit,
+} from "../working-context/index.js";
 
 type ResolvedModel = Extract<ResolveResult, { ok: true }>;
 
@@ -487,6 +498,11 @@ export async function runConsolidationPipeline(
 		runReflectorStage(pi, runtime, ctx, resolver),
 	);
 	if (!reflector.ok || reflector.value.outcome === "abort") return;
+
+	const curator = await runGuardedStage(runtime, ctx, "curator", () =>
+		runCuratorStage(pi, runtime, ctx, resolver, reflector.value.effectiveReflectionCoverageId),
+	);
+	if (wasAborted(runtime) || (curator.ok && curator.value === "abort")) return;
 
 	await runGuardedStage(runtime, ctx, "dropper", () =>
 		runDropperStage(
@@ -1036,5 +1052,129 @@ async function runDropperStage(
 		return "abort";
 	}
 	appendDropperOutcome(pi, entries, observationCoverageId, prepared.sameRunReflectionCoverageId, droppedIds);
+	return "continue";
+}
+
+function hasCuratorManagedLines(workingContext: FoldedWorkingContext): boolean {
+	return CURATOR_MANAGED_BLOCKS.some((block) => workingContext.blocks[block].length > 0);
+}
+
+function invokeCuratorWorker(
+	runtime: Runtime,
+	ctx: ConsolidationCtx,
+	resolved: ResolvedModel,
+	resolver: ModelResolver,
+	workingContext: FoldedWorkingContext,
+	activeReflections: Reflection[],
+	recallCounts: ReadonlyMap<string, number>,
+): Promise<WorkingContextEdit[] | undefined> {
+	return runStageWithFallback(
+		ctx,
+		"curator",
+		resolved,
+		resolver,
+		(worker) => {
+			const bounded = boundWorkerMemory(
+				activeReflections,
+				[],
+				resolveWorkerMemoryMaxTokens(runtime.config, (worker.model as { contextWindow?: number }).contextWindow),
+			);
+			return runCurator({
+				model: worker.model as any,
+				apiKey: worker.apiKey,
+				headers: worker.headers,
+				env: worker.env,
+				workingContext,
+				activeReflections: bounded.reflections,
+				recallCounts,
+				maxTurns: runtime.config.agentMaxTurns,
+				maxOutputTokens: runtime.config.agentMaxTokens,
+				signal: consolidationSignal(runtime),
+				thinkingLevel: workerThinkingLevel(runtime, worker),
+				modelRegistry: ctx.modelRegistry,
+			});
+		},
+		consolidationSignal(runtime),
+	);
+}
+
+/**
+ * Re-validate curator edits against the latest branch state right before
+ * appending so concurrent main-model `working_context` edits always win (D-28).
+ */
+export function persistCuratorEdits(
+	pi: ExtensionAPI,
+	latestEntries: readonly Entry[],
+	edits: readonly WorkingContextEdit[] | undefined,
+	coversUpToId: string,
+): WorkingContextEdit[] {
+	if (!edits || edits.length === 0) return [];
+	const latestWorkingContext = foldWorkingContext(latestEntries);
+	const revalidated = applyWorkingContextEdits({
+		state: latestWorkingContext,
+		edits,
+		author: "curator",
+	});
+	const data = buildWorkingContextUpdatedData({
+		author: "curator",
+		edits: revalidated.accepted,
+		coversUpToId,
+	});
+	debugLog("curator.append", {
+		proposedCount: edits.length,
+		acceptedCount: revalidated.accepted.length,
+		rejectedCount: revalidated.rejected.length,
+		coversUpToId,
+		appended: data !== undefined,
+	});
+	if (data) appendEntry(pi, AMNESIA_WORKING_CONTEXT_UPDATED, data);
+	return revalidated.accepted;
+}
+
+async function runCuratorStage(
+	pi: ExtensionAPI,
+	runtime: Runtime,
+	ctx: ConsolidationCtx,
+	resolver: ModelResolver,
+	sameRunReflectionCoverageId: string | undefined,
+): Promise<StageOutcome> {
+	if (!sameRunReflectionCoverageId) {
+		debugLog("curator.waiting_for_reflection", {});
+		return "continue";
+	}
+	const entries = ctx.sessionManager.getBranch() as Entry[];
+	const folded = foldLedger(entries);
+	const workingContext = foldWorkingContext(entries);
+	if (folded.activeReflections.length === 0 && !hasCuratorManagedLines(workingContext)) {
+		return "continue";
+	}
+	const recallCounts = countRecallsByMemoryId(entries);
+
+	notifyWorker(runtime, ctx, "Amnesia: curator updating working context");
+	const resolved = await resolveStageModel(runtime, resolver, "curator");
+	if (!resolved) return "abort";
+
+	const edits = await invokeCuratorWorker(
+		runtime,
+		ctx,
+		resolved,
+		resolver,
+		workingContext,
+		folded.activeReflections,
+		recallCounts,
+	);
+	if (wasAborted(runtime)) {
+		debugLog("curator.aborted", {});
+		return "abort";
+	}
+	const latestEntries = ctx.sessionManager.getBranch() as Entry[];
+	const persisted = persistCuratorEdits(pi, latestEntries, edits, sameRunReflectionCoverageId);
+	if (persisted.length > 0) {
+		notifyWorker(
+			runtime,
+			ctx,
+			`Amnesia: curator applied ${persisted.length} working-context ${persisted.length === 1 ? "edit" : "edits"}`,
+		);
+	}
 	return "continue";
 }

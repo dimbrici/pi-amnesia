@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { registerStatusCommand } from "../src/commands/status.js";
+import { AMNESIA_WORKING_CONTEXT_UPDATED, lineIdForContent } from "../src/working-context/index.js";
 import {
 	compactionEntry,
 	memoryDetails,
@@ -216,6 +217,38 @@ describe("V3 /amnesia:status", () => {
 		expect(output).toContain("Observer: observer failed");
 		expect(output).toContain("Reflector: reflect failed");
 		expect(output).toContain("Dropper: drop failed");
+	});
+
+	it("reports working-context line count, block token usage, and curator errors", async () => {
+		const lineId = lineIdForContent("project", "Run npm test.");
+		const noteId = lineIdForContent("notes", "Check cache key.");
+		const output = await setup({
+			entries: [
+				{
+					type: "custom",
+					id: "wc-1",
+					customType: AMNESIA_WORKING_CONTEXT_UPDATED,
+					data: {
+						author: "model",
+						edits: [
+							{ kind: "add", block: "project", lineId, content: "Run npm test.", timestamp: "2026-12-12 14:00" },
+							{
+								kind: "add",
+								block: "notes",
+								lineId: noteId,
+								content: "Check cache key.",
+								timestamp: "2026-12-12 14:00",
+							},
+						],
+					},
+				},
+			],
+			runtime: { lastCuratorError: "curator timeout" },
+		}).run();
+
+		expect(output).toContain("Working context: 2 lines (project ~");
+		expect(output).toContain("/500, notes ~");
+		expect(output).toContain("Curator: curator timeout");
 	});
 
 	it("shows consolidation in flight without phase when phase is unavailable", async () => {

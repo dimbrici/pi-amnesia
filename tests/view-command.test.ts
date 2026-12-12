@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { registerViewCommand } from "../src/commands/view.js";
+import { AMNESIA_WORKING_CONTEXT_UPDATED, lineIdForContent } from "../src/working-context/index.js";
 import {
 	compactionEntry,
 	memoryDetails,
@@ -167,6 +168,44 @@ describe("V3 /amnesia:view", () => {
 		expect(copyToClipboard).not.toHaveBeenCalled();
 		expect(clipboardText).toBeUndefined();
 		expect(output).toBe("Usage: /amnesia:view [full]");
+	});
+
+	it("renders non-empty working-context blocks as content-only without diagnostics", async () => {
+		const projectId = lineIdForContent("project", "Keep PRs narrow.");
+		const noteId = lineIdForContent("notes", "Re-check curator budget.");
+		const entries: TestEntry[] = [
+			{
+				type: "custom",
+				id: "wc-1",
+				customType: AMNESIA_WORKING_CONTEXT_UPDATED,
+				data: {
+					author: "model",
+					edits: [
+						{
+							kind: "add",
+							block: "project",
+							lineId: projectId,
+							content: "Keep PRs narrow.",
+							timestamp: "2026-12-12 14:00",
+						},
+						{
+							kind: "add",
+							block: "notes",
+							lineId: noteId,
+							content: "Re-check curator budget.",
+							timestamp: "2026-12-12 14:00",
+						},
+					],
+				},
+			},
+		];
+
+		const { output, clipboardText } = await setup(entries).run();
+
+		expect(clipboardText).toContain("── Working context ──");
+		expect(clipboardText).toContain(`[project]\n[${projectId}] Keep PRs narrow.`);
+		expect(clipboardText).toContain(`[notes]\n[${noteId}] Re-check curator budget.`);
+		expectNoDiagnostics(output);
 	});
 });
 
