@@ -16,6 +16,8 @@ Production Pi installs omit dev dependencies and skip contributor hooks.
 Flowtils owns branch naming, commit attribution, and PR text checks. This repository
 pins the same commit in `.pre-commit-config.yaml` and `.github/workflows/pr-text.yml`.
 Update both pins together. Shared scripts and their tests belong in Flowtils.
+Dependabot checks both GitHub Actions and pre-commit revisions weekly. Its updates
+may arrive as separate PRs; keep the two Flowtils pins aligned when merging them.
 
 Create a branch with `npm run branch -- feat/session-search`. The optional second
 argument selects a base instead of origin/main. The wrapper delegates validation

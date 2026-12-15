@@ -14,6 +14,6 @@ jobs:
   pr-text:
     permissions:
       pull-requests: write
-    uses: dimbrici/flowtils/.github/workflows/pr-text.yml@178d42abef9fe79019358cb63cc5d671d1921034
+    uses: dimbrici/flowtils/.github/workflows/pr-text.yml@7a77606427459fec1c9a2f6c57fa4ee7f31f15d1
     with:
       clean-body: true
