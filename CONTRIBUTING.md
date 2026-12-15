@@ -9,22 +9,48 @@ npm install      # also installs the git hooks (lefthook)
 
 ## Hooks
 
-| Hook       | Checks                                                                                              |
-| ---------- | --------------------------------------------------------------------------------------------------- |
-| pre-commit | Biome format and lint on staged files (fixes are re-staged), secretlint, typecheck, `dist/` rebuild |
-| commit-msg | Conventional Commits (commitlint), no AI attribution                                                |
-| pre-push   | `npm test`                                                                                          |
+| Hook       | Checks                                                                                                    |
+| ---------- | --------------------------------------------------------------------------------------------------------- |
+| pre-commit | Conventional branch name, Biome format and lint, secretlint, typecheck, `dist/` rebuild                   |
+| commit-msg | Conventional branch name (also for empty commits), Conventional Commits, message and identity attribution |
+| pre-push   | Conventional names for every remote branch being updated, then `npm test`                                 |
 
 CI runs the same checks on every pull request, so `--no-verify` only moves the failure to CI.
+
+## Branch creation
+
+Create a working branch with `npm run branch -- feat/session-search`. The command validates its name
+before creating it from `origin/main`. Pass a second argument to choose a different base.
+
+Use the Conventional Commit type for the change followed by a lowercase slug, for example
+`feat/session-search`, `fix/idle-teardown`, or `chore/repository-checks`. The allowed types are
+`build`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`, `refactor`, `revert`, `style`, and `test`.
+Nested slugs are supported. The default `main` branch, Dependabot, and release-please have explicit
+exceptions.
+
+The local pre-commit and pre-push checks run through Lefthook. The push check validates each remote
+destination, including an explicit refspec such as `HEAD:other-name`. Git has no branch-creation hook,
+so use the checked creation command locally. GitHub enforces permitted prefixes when a new remote
+branch is created, and CI checks the complete slug.
+
+The server ruleset is recorded in `.github/rulesets/branch-names.json`. GitHub requires an admin to
+apply that file through the rulesets API after changes.
+
+```sh
+gh api -X POST repos/dimbrici/pi-amnesia/rulesets --input .github/rulesets/branch-names.json
+```
+
+For an existing ruleset, find its id with `gh api repos/dimbrici/pi-amnesia/rulesets` and update it
+with `PUT repos/dimbrici/pi-amnesia/rulesets/<id>`.
 
 ## Commits
 
 - [Conventional Commits](https://www.conventionalcommits.org): `feat(ledger): …`, `fix(guard): …`, `chore: …`.
   release-please turns them into versions and `CHANGELOG.md`.
 - Each commit says why, what changed, and how it was proven.
-- No AI attribution: no `Co-authored-by`, `Signed-off-by` or `Generated with` lines naming an AI tool, and no AI
-  session links. `scripts/check-ai-attribution.mjs` enforces this in the commit-msg hook and in CI. The same rule holds
-  for pull request descriptions: the `PR description` workflow removes such lines after every write.
+- The attribution guard from Black Museum rejects co-author trailers, AI credit, and AI author,
+  committer, or signer identities. It runs locally on new commits and over each PR's commit range in CI.
+  The PR text workflow also cleans tool footers and session links before checking the title and current body.
 
 ## Quality gates
 

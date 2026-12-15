@@ -34,12 +34,14 @@
 	"scripts": {
 		"build": "node scripts/build.js",
 		"typecheck": "tsc --noEmit",
-		"test": "vitest run",
+		"test": "vitest run && npm run test:repo",
+		"test:repo": "node --test .github/tests/*.test.mjs",
+		"branch": "sh scripts/new-branch.sh",
 		"check": "biome check .",
 		"check:changed": "biome check --changed --since=main --no-errors-on-unmatched",
 		"format": "biome format --write .",
 		"lint": "biome lint .",
-		"check:commits": "node scripts/check-ai-attribution.mjs --range main..HEAD && commitlint --from main --to HEAD",
+		"check:commits": ".github/scripts/check-commit-message.sh --range origin/main..HEAD && commitlint --from origin/main --to HEAD",
 		"prepare": "node scripts/install-hooks.mjs"
 	},
 	"peerDependencies": {

@@ -1,0 +1,66 @@
+name: PR text
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to clean and check
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-text-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  commits:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Read current PR metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+        run: |
+          [[ "$PR" =~ ^[0-9]+$ ]] || exit 1
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" > pr.json
+          jq -r '.head.ref' pr.json > branch.txt
+          jq -r '.title' pr.json > title.txt
+          jq -r '.base.sha' pr.json > base.txt
+          jq -r '.head.sha' pr.json > head.txt
+      - name: Clean attribution from the PR body
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          (github.event.pull_request.head.repo.full_name == github.repository &&
+           github.event.pull_request.user.login != 'dependabot[bot]')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+        run: .github/scripts/clean-pr-body.sh "$GITHUB_REPOSITORY" "$PR"
+      - name: Check conventional branch and commit names
+        run: |
+          .github/scripts/check-branch-name.sh "$(cat branch.txt)"
+          npx commitlint --from "$(cat base.txt)" --to "$(cat head.txt)"
+          npx commitlint --edit title.txt
+      - name: Check PR text and commit identities for attribution
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.body // ""' > body.txt
+          .github/scripts/check-commit-message.sh --text "$(cat title.txt)"
+          .github/scripts/check-commit-message.sh --stdin < body.txt
+          .github/scripts/check-commit-message.sh --range "$(cat base.txt)..$(cat head.txt)"

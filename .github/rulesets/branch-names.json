@@ -1,0 +1,32 @@
+{
+	"name": "branch-names",
+	"target": "branch",
+	"enforcement": "active",
+	"conditions": {
+		"ref_name": {
+			"include": ["~ALL"],
+			"exclude": [
+				"~DEFAULT_BRANCH",
+				"refs/heads/build/**",
+				"refs/heads/chore/**",
+				"refs/heads/ci/**",
+				"refs/heads/docs/**",
+				"refs/heads/feat/**",
+				"refs/heads/fix/**",
+				"refs/heads/perf/**",
+				"refs/heads/refactor/**",
+				"refs/heads/revert/**",
+				"refs/heads/style/**",
+				"refs/heads/test/**",
+				"refs/heads/dependabot/**",
+				"refs/heads/release-please--**"
+			]
+		}
+	},
+	"rules": [
+		{
+			"type": "creation"
+		}
+	],
+	"bypass_actors": []
+}
