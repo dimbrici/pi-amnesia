@@ -37,10 +37,11 @@ function captureHandler(
 			piAutoCompactionEnabled: args.piAutoCompactionEnabled ?? true,
 		},
 		compactInFlight: args.compactInFlight ?? false,
+		sessionClosed: false,
 		observerPromise: new Promise(() => {}),
 		reflectDropPromise: new Promise(() => {}),
 	};
-	registerCompactionTrigger(pi as any, runtime as any);
+	registerCompactionTrigger(pi as never, runtime as never);
 	if (!handler) throw new Error("agent_settled handler was not registered");
 	return { handler, runtime };
 }
@@ -163,6 +164,32 @@ describe("V3 compaction trigger", () => {
 			"Amnesia: compaction deferred — agent became busy before compaction",
 			"info",
 		);
+	});
+
+	it.each(["shutdown", "SDK disposal"])("drops a deferred compaction after %s", async (ending) => {
+		const { handler, runtime } = captureHandler();
+		const ctx = fakeCtx([dueBranch]);
+		handler(agentSettled(), ctx);
+		expect(runtime.compactInFlight).toBe(true);
+
+		if (ending === "shutdown") {
+			runtime.sessionClosed = true;
+		} else {
+			Object.defineProperty(ctx, "cwd", {
+				get: () => {
+					throw new Error("This extension ctx is stale after session replacement or reload.");
+				},
+			});
+			ctx.isIdle.mockImplementation(() => {
+				throw new Error("stale Pi context");
+			});
+		}
+		await vi.runAllTimersAsync();
+
+		expect(runtime.compactInFlight).toBe(false);
+		expect(ctx.isIdle).not.toHaveBeenCalled();
+		expect(ctx.compact).not.toHaveBeenCalled();
+		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.anything(), "error");
 	});
 
 	it("re-checks threshold after deferral and skips if another compaction already reduced pressure", async () => {

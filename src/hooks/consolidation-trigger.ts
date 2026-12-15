@@ -47,6 +47,7 @@ import {
 	hasCuratorEditableLines,
 	type WorkingContextEdit,
 } from "../working-context/index.js";
+import { isSessionContextActive } from "./session-context.js";
 
 type ResolvedModel = Extract<ResolveResult, { ok: true }>;
 
@@ -57,6 +58,7 @@ export type ConsolidationCtx = {
 	model: unknown;
 	modelRegistry: ResolveCtx["modelRegistry"];
 	getContextUsage?: () => { tokens?: number | null; contextWindow?: number } | undefined;
+	isSessionActive?: () => boolean;
 	sessionManager: {
 		getBranch: () => unknown;
 		getSessionId?: () => string;
@@ -221,6 +223,7 @@ function toResolveCtx(ctx: ConsolidationCtx): ResolveCtx {
 		modelRegistry: ctx.modelRegistry,
 		hasUI: ctx.hasUI,
 		ui: ctx.ui,
+		isSessionActive: ctx.isSessionActive,
 	};
 }
 
@@ -272,6 +275,7 @@ export function makeModelResolver(runtime: Runtime, ctx: ConsolidationCtx): Mode
 			return fallbackActive;
 		}
 		cached ??= await runtime.resolveModel(toResolveCtx(ctx));
+		if (ctx.isSessionActive?.() === false) return undefined;
 		if (cached.ok) {
 			runtime.resolveFailureNotified = false;
 			return workerHeadersFor(ctx, cached);
@@ -306,6 +310,10 @@ function notifyFallbackRetry(
 	}
 }
 
+function workerStopped(ctx: ConsolidationCtx, signal?: AbortSignal): boolean {
+	return signal?.aborted === true || ctx.isSessionActive?.() === false;
+}
+
 /**
  * Run one worker stage against the resolved primary model, retrying once with the
  * configured fallback model when the call throws. A stage that already resolved
@@ -326,9 +334,9 @@ export async function runStageWithFallback<T>(
 	} catch (primaryError) {
 		// An aborted run (consolidateWhenIdle yielding to the session) is not a
 		// model failure: retrying with the fallback would defeat the abort.
-		if (signal?.aborted || resolved.fallbackUsed === true) throw primaryError;
+		if (workerStopped(ctx, signal) || resolved.fallbackUsed === true) throw primaryError;
 		const fallback = await resolver.resolveFallback(stage);
-		if (!fallback) throw primaryError;
+		if (!fallback || workerStopped(ctx, signal)) throw primaryError;
 		notifyFallbackRetry(ctx, stage, fallback, primaryError);
 		return await work(fallback);
 	}
@@ -368,14 +376,23 @@ function handleAgentSettled(
 	ctx: ConsolidationCtx,
 	hooks: ConsolidationTriggerHooks,
 ): void {
-	if (!isIdleMode(runtime, ctx)) return;
+	if (runtime.sessionClosed || !isIdleMode(runtime, ctx)) return;
 	const launched = maybeLaunchConsolidation(pi, runtime, ctx);
-	if (!hooks.afterIdleConsolidation) return;
+	const afterIdleConsolidation = hooks.afterIdleConsolidation;
+	if (!afterIdleConsolidation) return;
 	if (!launched) {
-		hooks.afterIdleConsolidation(ctx);
+		afterIdleConsolidation(ctx);
 		return;
 	}
-	void launched.finally(() => hooks.afterIdleConsolidation?.(ctx));
+	const logContext = { enabled: runtime.config.debugLog === true, cwd: ctx.cwd, ...debugSessionMetadata(ctx) };
+	void launched
+		.finally(() => {
+			if (!runtime.sessionClosed && isSessionContextActive(ctx)) afterIdleConsolidation(ctx);
+		})
+		.catch((error: unknown) => {
+			const errorMessage = error instanceof Error ? error.message : String(error);
+			withDebugLogContext(logContext, () => debugLog("consolidation.after_idle_error", { errorMessage }));
+		});
 }
 
 export function registerConsolidationTrigger(
@@ -388,6 +405,10 @@ export function registerConsolidationTrigger(
 		if (!isIdleMode(runtime, ctx)) maybeLaunchConsolidation(pi, runtime, ctx);
 	});
 	pi.on("agent_settled", (_event: unknown, ctx: ConsolidationCtx) => handleAgentSettled(pi, runtime, ctx, hooks));
+	pi.on("session_shutdown", () => {
+		runtime.sessionClosed = true;
+		runtime.abortConsolidation();
+	});
 }
 
 function debugSessionMetadata(ctx: ConsolidationCtx): { sessionId?: string; sessionFile?: string } {
@@ -407,6 +428,7 @@ function maybeLaunchConsolidation(
 	runtime: Runtime,
 	ctx: ConsolidationCtx,
 ): Promise<void> | undefined {
+	if (runtime.sessionClosed) return undefined;
 	runtime.ensureConfig(ctx.cwd);
 	if (runtime.config.passive === true) return undefined;
 	if (runtime.consolidationInFlight) return undefined;
@@ -422,6 +444,7 @@ function maybeLaunchConsolidation(
 		model: ctx.model,
 		modelRegistry: ctx.modelRegistry,
 		getContextUsage: ctx.getContextUsage,
+		isSessionActive: () => !runtime.sessionClosed && isSessionContextActive(ctx),
 		sessionManager: ctx.sessionManager,
 	};
 
@@ -445,8 +468,8 @@ function consolidationSignal(runtime: Runtime): AbortSignal | undefined {
 	return runtime.consolidationAbortController?.signal;
 }
 
-function wasAborted(runtime: Runtime): boolean {
-	return consolidationSignal(runtime)?.aborted === true;
+function wasAborted(runtime: Runtime, ctx: ConsolidationCtx): boolean {
+	return workerStopped(ctx, consolidationSignal(runtime));
 }
 
 async function runGuardedStage<T>(
@@ -455,12 +478,13 @@ async function runGuardedStage<T>(
 	phase: ConsolidationPhase,
 	work: () => Promise<T>,
 ): Promise<{ ok: true; value: T } | { ok: false }> {
+	if (wasAborted(runtime, ctx)) return { ok: false };
 	runtime.consolidationPhase = phase;
 	try {
 		const value = await work();
-		return wasAborted(runtime) ? { ok: false } : { ok: true, value };
+		return wasAborted(runtime, ctx) ? { ok: false } : { ok: true, value };
 	} catch (error) {
-		if (wasAborted(runtime)) return { ok: false };
+		if (wasAborted(runtime, ctx)) return { ok: false };
 		debugLog(`${phase}.error`, { errorMessage: runtime.recordConsolidationStageError(ctx, phase, error) });
 		return { ok: false };
 	}
@@ -487,12 +511,13 @@ export async function runConsolidationPipeline(
 
 async function resolveStageModel(
 	runtime: Runtime,
+	ctx: ConsolidationCtx,
 	resolver: ModelResolver,
 	stage: ConsolidationPhase,
 ): Promise<ResolvedModel | undefined> {
 	const resolved = await resolver.resolve(stage);
 	if (!resolved) return undefined;
-	if (wasAborted(runtime)) {
+	if (wasAborted(runtime, ctx)) {
 		debugLog(`${stage}.aborted`, {});
 		return undefined;
 	}
@@ -608,7 +633,7 @@ function handleObserverError(options: {
 	coversUpToId: string;
 }): StageOutcome {
 	const { pi, runtime, ctx, error, coversUpToId } = options;
-	if (wasAborted(runtime)) {
+	if (wasAborted(runtime, ctx)) {
 		debugLog("observer.aborted", { coversUpToId });
 		return "abort";
 	}
@@ -688,7 +713,7 @@ async function runObserverStage(
 
 	// Resolve the model before building the chunk: the default chunk cap
 	// derives from the resolved model's context window.
-	const resolved = await resolveStageModel(runtime, resolver, "observer");
+	const resolved = await resolveStageModel(runtime, ctx, resolver, "observer");
 	if (!resolved) return "abort";
 
 	const prepared = prepareObserverChunk(runtime, entries, observerChunkContextWindow(runtime, ctx, resolved), tokens);
@@ -745,7 +770,7 @@ async function runObserverStage(
 	} catch (error) {
 		return handleObserverError({ pi, runtime, ctx, error, coversUpToId });
 	}
-	if (wasAborted(runtime)) {
+	if (wasAborted(runtime, ctx)) {
 		debugLog("observer.aborted", { coversUpToId });
 		return "abort";
 	}
@@ -934,7 +959,7 @@ async function runReflectorStage(
 	if (!observationCoverageId) return undefined;
 
 	notifyWorker(runtime, ctx, `Amnesia: reflector running (~${reflectionTokens.toLocaleString()} tokens)`);
-	const resolved = await resolveStageModel(runtime, resolver, "reflector");
+	const resolved = await resolveStageModel(runtime, ctx, resolver, "reflector");
 	if (!resolved) return undefined;
 
 	const folded = foldLedger(entries);
@@ -942,7 +967,7 @@ async function runReflectorStage(
 	const targetTokens = runtime.config.observationsPoolTargetTokens;
 	const { maxDropsAllowed } = observationPoolMetrics(folded.activeObservations, targetTokens);
 	const result = await invokeReflectorWorker(runtime, ctx, resolved, resolver, folded, maxDropsAllowed);
-	if (wasAborted(runtime)) {
+	if (wasAborted(runtime, ctx)) {
 		debugLog("reflector.aborted", {});
 		return undefined;
 	}
@@ -1066,7 +1091,7 @@ async function runCuratorStage(
 	if (!prepared) return "continue";
 
 	notifyWorker(runtime, ctx, "Amnesia: curator updating working context");
-	const resolved = await resolveStageModel(runtime, resolver, "curator");
+	const resolved = await resolveStageModel(runtime, ctx, resolver, "curator");
 	if (!resolved) return "abort";
 
 	const edits = await invokeCuratorWorker(
@@ -1078,7 +1103,7 @@ async function runCuratorStage(
 		prepared.activeReflections,
 		prepared.recallCounts,
 	);
-	if (wasAborted(runtime)) {
+	if (wasAborted(runtime, ctx)) {
 		debugLog("curator.aborted", {});
 		return "abort";
 	}

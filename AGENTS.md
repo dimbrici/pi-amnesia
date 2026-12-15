@@ -43,6 +43,12 @@ and supersessions before tombstones. Each proposed drop needs an active covering
 visible through the drop's `coversUpToId` and still active at the branch tip. A partial stream may
 record reflections but never drops. The pre-compaction correction gate runs without pruning.
 
+## Pi session teardown
+
+Pi's runtime emits `session_shutdown` before invalidation, but Pi 1.8's SDK `AgentSession.dispose()` can
+invalidate the context directly. Guard detached consolidation continuations and deferred compaction
+with the live context check in `src/hooks/session-context.ts`. Shutdown also aborts the active worker.
+
 ## Commits and hooks
 
 Conventional Commits, enforced by commitlint in the commit-msg hook and in CI. Never add AI attribution

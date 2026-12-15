@@ -1501,6 +1501,15 @@ function observedContextTokensSinceLastCompaction(entries) {
   return total;
 }
 
+// src/hooks/session-context.ts
+function isSessionContextActive(ctx) {
+  try {
+    return typeof ctx.cwd === "string";
+  } catch {
+    return false;
+  }
+}
+
 // src/hooks/compaction-trigger.ts
 function compactionProgress(runtime, entries) {
   if (runtime.config.piAutoCompactionEnabled === false) return rawTokensSinceLastCompaction(entries);
@@ -1512,11 +1521,11 @@ function progressLabel(runtime) {
 function registerCompactionTrigger(pi, runtime) {
   pi.on("agent_settled", (_event, ctx) => maybeTriggerCompaction(runtime, ctx));
 }
-function createNotifier(ctx) {
+function createNotifier(runtime, ctx) {
   const hasUI = ctx.hasUI;
   const ui = ctx.ui;
   return (message, level) => {
-    if (hasUI && ui) ui.notify(message, level);
+    if (hasUI && !runtime.sessionClosed && isSessionContextActive(ctx)) ui.notify(message, level);
   };
 }
 function branchEntries(ctx) {
@@ -1551,6 +1560,10 @@ function shouldRunDeferredCompaction(runtime, ctx, threshold, notify) {
   return true;
 }
 function runDeferredCompaction(runtime, ctx, threshold, notify) {
+  if (runtime.sessionClosed || !isSessionContextActive(ctx)) {
+    runtime.compactInFlight = false;
+    return;
+  }
   try {
     if (!shouldRunDeferredCompaction(runtime, ctx, threshold, notify)) {
       runtime.compactInFlight = false;
@@ -1564,6 +1577,7 @@ function runDeferredCompaction(runtime, ctx, threshold, notify) {
   }
 }
 function maybeTriggerCompaction(runtime, ctx) {
+  if (runtime.sessionClosed || !isSessionContextActive(ctx)) return;
   runtime.ensureConfig(ctx.cwd);
   if (runtime.config.passive === true || runtime.compactInFlight) return;
   const entries = branchEntries(ctx);
@@ -1572,7 +1586,7 @@ function maybeTriggerCompaction(runtime, ctx) {
   const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : void 0;
   const threshold = resolveCompactAfterTokens(runtime.config, contextWindow);
   if (progress < threshold) return;
-  const notify = createNotifier(ctx);
+  const notify = createNotifier(runtime, ctx);
   notify(
     `Amnesia: compaction threshold reached (~${progress.toLocaleString()} ${progressLabel(runtime)} source tokens); triggering compaction`,
     "info"
@@ -3842,7 +3856,8 @@ function toResolveCtx(ctx) {
     model: ctx.model,
     modelRegistry: ctx.modelRegistry,
     hasUI: ctx.hasUI,
-    ui: ctx.ui
+    ui: ctx.ui,
+    isSessionActive: ctx.isSessionActive
   };
 }
 function notifyModelUnavailable(runtime, ctx, stage, reason) {
@@ -3879,6 +3894,7 @@ function makeModelResolver(runtime, ctx) {
       return fallbackActive;
     }
     cached ??= await runtime.resolveModel(toResolveCtx(ctx));
+    if (ctx.isSessionActive?.() === false) return void 0;
     if (cached.ok) {
       runtime.resolveFailureNotified = false;
       return workerHeadersFor(ctx, cached);
@@ -3904,13 +3920,16 @@ function notifyFallbackRetry(ctx, stage, fallback, primaryError) {
     ctx.ui.notify(`Amnesia: ${stage} failed (${message}); retrying with fallback model`, "warning");
   }
 }
+function workerStopped(ctx, signal) {
+  return signal?.aborted === true || ctx.isSessionActive?.() === false;
+}
 async function runStageWithFallback(ctx, stage, resolved, resolver, work, signal) {
   try {
     return await work(resolved);
   } catch (primaryError) {
-    if (signal?.aborted || resolved.fallbackUsed === true) throw primaryError;
+    if (workerStopped(ctx, signal) || resolved.fallbackUsed === true) throw primaryError;
     const fallback = await resolver.resolveFallback(stage);
-    if (!fallback) throw primaryError;
+    if (!fallback || workerStopped(ctx, signal)) throw primaryError;
     notifyFallbackRetry(ctx, stage, fallback, primaryError);
     return await work(fallback);
   }
@@ -3930,14 +3949,21 @@ function handleAgentStart(pi, runtime, ctx) {
   }
 }
 function handleAgentSettled(pi, runtime, ctx, hooks) {
-  if (!isIdleMode(runtime, ctx)) return;
+  if (runtime.sessionClosed || !isIdleMode(runtime, ctx)) return;
   const launched = maybeLaunchConsolidation(pi, runtime, ctx);
-  if (!hooks.afterIdleConsolidation) return;
+  const afterIdleConsolidation = hooks.afterIdleConsolidation;
+  if (!afterIdleConsolidation) return;
   if (!launched) {
-    hooks.afterIdleConsolidation(ctx);
+    afterIdleConsolidation(ctx);
     return;
   }
-  void launched.finally(() => hooks.afterIdleConsolidation?.(ctx));
+  const logContext = { enabled: runtime.config.debugLog === true, cwd: ctx.cwd, ...debugSessionMetadata(ctx) };
+  void launched.finally(() => {
+    if (!runtime.sessionClosed && isSessionContextActive(ctx)) afterIdleConsolidation(ctx);
+  }).catch((error) => {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    withDebugLogContext(logContext, () => debugLog("consolidation.after_idle_error", { errorMessage }));
+  });
 }
 function registerConsolidationTrigger(pi, runtime, hooks = {}) {
   pi.on("agent_start", (_event, ctx) => handleAgentStart(pi, runtime, ctx));
@@ -3945,6 +3971,10 @@ function registerConsolidationTrigger(pi, runtime, hooks = {}) {
     if (!isIdleMode(runtime, ctx)) maybeLaunchConsolidation(pi, runtime, ctx);
   });
   pi.on("agent_settled", (_event, ctx) => handleAgentSettled(pi, runtime, ctx, hooks));
+  pi.on("session_shutdown", () => {
+    runtime.sessionClosed = true;
+    runtime.abortConsolidation();
+  });
 }
 function debugSessionMetadata(ctx) {
   try {
@@ -3957,6 +3987,7 @@ function debugSessionMetadata(ctx) {
   }
 }
 function maybeLaunchConsolidation(pi, runtime, ctx) {
+  if (runtime.sessionClosed) return void 0;
   runtime.ensureConfig(ctx.cwd);
   if (runtime.config.passive === true) return void 0;
   if (runtime.consolidationInFlight) return void 0;
@@ -3970,6 +4001,7 @@ function maybeLaunchConsolidation(pi, runtime, ctx) {
     model: ctx.model,
     modelRegistry: ctx.modelRegistry,
     getContextUsage: ctx.getContextUsage,
+    isSessionActive: () => !runtime.sessionClosed && isSessionContextActive(ctx),
     sessionManager: ctx.sessionManager
   };
   const sessionMetadata = debugSessionMetadata(ctx);
@@ -3991,16 +4023,17 @@ function maybeLaunchConsolidation(pi, runtime, ctx) {
 function consolidationSignal(runtime) {
   return runtime.consolidationAbortController?.signal;
 }
-function wasAborted(runtime) {
-  return consolidationSignal(runtime)?.aborted === true;
+function wasAborted(runtime, ctx) {
+  return workerStopped(ctx, consolidationSignal(runtime));
 }
 async function runGuardedStage(runtime, ctx, phase, work) {
+  if (wasAborted(runtime, ctx)) return { ok: false };
   runtime.consolidationPhase = phase;
   try {
     const value = await work();
-    return wasAborted(runtime) ? { ok: false } : { ok: true, value };
+    return wasAborted(runtime, ctx) ? { ok: false } : { ok: true, value };
   } catch (error) {
-    if (wasAborted(runtime)) return { ok: false };
+    if (wasAborted(runtime, ctx)) return { ok: false };
     debugLog(`${phase}.error`, { errorMessage: runtime.recordConsolidationStageError(ctx, phase, error) });
     return { ok: false };
   }
@@ -4019,10 +4052,10 @@ async function runConsolidationPipeline(pi, runtime, ctx) {
   const coversUpToId = reflector.value;
   await runGuardedStage(runtime, ctx, "curator", () => runCuratorStage(pi, runtime, ctx, resolver, coversUpToId));
 }
-async function resolveStageModel(runtime, resolver, stage) {
+async function resolveStageModel(runtime, ctx, resolver, stage) {
   const resolved = await resolver.resolve(stage);
   if (!resolved) return void 0;
-  if (wasAborted(runtime)) {
+  if (wasAborted(runtime, ctx)) {
     debugLog(`${stage}.aborted`, {});
     return void 0;
   }
@@ -4092,7 +4125,7 @@ function persistPartialObserverBatch(pi, runtime, error, chunkCoversUpToId) {
 }
 function handleObserverError(options) {
   const { pi, runtime, ctx, error, coversUpToId } = options;
-  if (wasAborted(runtime)) {
+  if (wasAborted(runtime, ctx)) {
     debugLog("observer.aborted", { coversUpToId });
     return "abort";
   }
@@ -4145,7 +4178,7 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
   const sessionIdentity = sessionMetadata.sessionId ?? sessionMetadata.sessionFile;
   const coverageId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
   if (shouldBackoffObserverEmpty(runtime, sessionIdentity, coverageId, tokens)) return "continue";
-  const resolved = await resolveStageModel(runtime, resolver, "observer");
+  const resolved = await resolveStageModel(runtime, ctx, resolver, "observer");
   if (!resolved) return "abort";
   const prepared = prepareObserverChunk(runtime, entries, observerChunkContextWindow(runtime, ctx, resolved), tokens);
   if (!prepared) return "continue";
@@ -4198,7 +4231,7 @@ async function runObserverStage(pi, runtime, ctx, resolver) {
   } catch (error) {
     return handleObserverError({ pi, runtime, ctx, error, coversUpToId });
   }
-  if (wasAborted(runtime)) {
+  if (wasAborted(runtime, ctx)) {
     debugLog("observer.aborted", { coversUpToId });
     return "abort";
   }
@@ -4339,14 +4372,14 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
   const observationCoverageId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
   if (!observationCoverageId) return void 0;
   notifyWorker(runtime, ctx, `Amnesia: reflector running (~${reflectionTokens.toLocaleString()} tokens)`);
-  const resolved = await resolveStageModel(runtime, resolver, "reflector");
+  const resolved = await resolveStageModel(runtime, ctx, resolver, "reflector");
   if (!resolved) return void 0;
   const folded = foldLedger(entries);
   const originalTipId = entries.at(-1)?.id;
   const targetTokens = runtime.config.observationsPoolTargetTokens;
   const { maxDropsAllowed } = observationPoolMetrics(folded.activeObservations, targetTokens);
   const result = await invokeReflectorWorker(runtime, ctx, resolved, resolver, folded, maxDropsAllowed);
-  if (wasAborted(runtime)) {
+  if (wasAborted(runtime, ctx)) {
     debugLog("reflector.aborted", {});
     return void 0;
   }
@@ -4435,7 +4468,7 @@ async function runCuratorStage(pi, runtime, ctx, resolver, coversUpToId) {
   const prepared = prepareCuratorRun(ctx);
   if (!prepared) return "continue";
   notifyWorker(runtime, ctx, "Amnesia: curator updating working context");
-  const resolved = await resolveStageModel(runtime, resolver, "curator");
+  const resolved = await resolveStageModel(runtime, ctx, resolver, "curator");
   if (!resolved) return "abort";
   const edits = await invokeCuratorWorker(
     runtime,
@@ -4446,7 +4479,7 @@ async function runCuratorStage(pi, runtime, ctx, resolver, coversUpToId) {
     prepared.activeReflections,
     prepared.recallCounts
   );
-  if (wasAborted(runtime)) {
+  if (wasAborted(runtime, ctx)) {
     debugLog("curator.aborted", {});
     return "abort";
   }
@@ -6286,6 +6319,8 @@ function inspectCandidateModel(ctx, model) {
 var Runtime = class {
   config = { ...DEFAULTS };
   configLoaded = false;
+  /** The host emitted shutdown for this extension instance. */
+  sessionClosed = false;
   consolidationInFlight = false;
   consolidationPromise = null;
   consolidationPhase;
@@ -6329,8 +6364,9 @@ var Runtime = class {
    */
   async resolveModel(ctx) {
     const primary = await this.resolvePrimaryModel(ctx);
-    if (primary.ok) return primary;
+    if (primary.ok || ctx.isSessionActive?.() === false) return primary;
     const fallback = await this.resolveFallbackModel(ctx);
+    if (ctx.isSessionActive?.() === false) return primary;
     if (!fallback.ok) {
       return this.config.fallbackModel ? { ok: false, reason: `${primary.reason}; ${fallback.reason}` } : primary;
     }

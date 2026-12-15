@@ -301,6 +301,37 @@ describe("Runtime V3 behavior", () => {
 			expect(registry.find).not.toHaveBeenCalled();
 		});
 
+		it.each(["primary", "fallback"])("stops model resolution when the session closes during %s auth", async (stage) => {
+			const runtime = new Runtime();
+			runtime.config = { ...runtime.config, fallbackModel: { ...FALLBACK } };
+			const registry = fallbackRegistry({ ok: false }, { ok: true, apiKey: "fallback-key" });
+			const enteredAuth = Promise.withResolvers<void>();
+			const auth = Promise.withResolvers<unknown>();
+			const notify = vi.fn();
+			let active = true;
+			registry.getApiKeyAndHeaders.mockImplementation(async (model) => {
+				const modelStage = model.provider === FALLBACK.provider ? "fallback" : "primary";
+				if (modelStage !== stage) return { ok: false };
+				enteredAuth.resolve();
+				return auth.promise;
+			});
+
+			const result = runtime.resolveModel({
+				model: { provider: "anthropic", id: "haiku" },
+				modelRegistry: registry,
+				hasUI: true,
+				ui: { notify },
+				isSessionActive: () => active,
+			});
+			await enteredAuth.promise;
+			active = false;
+			auth.resolve(stage === "primary" ? { ok: false } : { ok: true, apiKey: "fallback-key" });
+
+			await expect(result).resolves.toMatchObject({ ok: false });
+			expect(registry.getApiKeyAndHeaders).toHaveBeenCalledTimes(stage === "primary" ? 1 : 2);
+			expect(notify).not.toHaveBeenCalled();
+		});
+
 		it("reports both reasons when the primary and the fallback both fail", async () => {
 			const runtime = new Runtime();
 			runtime.config = { ...runtime.config, fallbackModel: { ...FALLBACK } };
