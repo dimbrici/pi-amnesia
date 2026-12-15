@@ -1211,7 +1211,7 @@ var CONTEXT_USAGE_INSTRUCTIONS = `These are condensed memories from earlier in t
 
 Treat these as past records. When entries conflict, the most recent observation reflects the latest known state. Work that prior observations describe as completed should not be redone unless the user explicitly asks to revisit it.
 
-When exact source context is needed for precision or traceability, use the recall tool with the relevant observation or reflection id. This is especially useful when a reflection materially affects a decision or is too compressed to continue confidently. Do not use recall as broad search or inject raw source unless it is needed.`;
+When exact source context is needed for precision or traceability, use the recall tool with the relevant observation or reflection id. If you have no id, use a distinctive literal query such as a path, command, or error to find the original session entry. Check the surrounding context before acting on a historical search hit.`;
 function observationToSummaryLine(observation) {
   return `[${observation.id}] ${observation.timestamp} [${observation.relevance}] ${observation.content}`;
 }
@@ -6677,6 +6677,10 @@ function selectText(original, { lines, grep, offset } = {}) {
 // src/tools/recall-text.ts
 var ENTRY_ID_PATTERN = /^[a-f0-9]{8}$/;
 var GUARD_ID_PATTERN = /^[a-f0-9]{10}$/;
+var RECALL_TOOL_NAME = "recall";
+var MAX_RECALL_QUERY_LENGTH = 200;
+var MAX_SEARCH_RESULTS = 10;
+var MAX_EXCERPT_LENGTH = 240;
 function* stringsIn(value) {
   if (typeof value === "string") yield value;
   else if (Array.isArray(value)) for (const v of value) yield* stringsIn(v);
@@ -6723,9 +6727,47 @@ function recallText(params, entries, store) {
   if (original === void 0 || original.length === 0) return `recall: entry ${id} has no text to return`;
   return selectText(original, params);
 }
+function searchableText(entry) {
+  if (!ENTRY_ID_PATTERN.test(entry.id)) return void 0;
+  const message = entry.message;
+  if (message?.role === "system" || message?.toolName === RECALL_TOOL_NAME) return void 0;
+  return originalTextOf(entry);
+}
+function matchingLine(text, matchIndex) {
+  const lineStart = text.lastIndexOf("\n", matchIndex) + 1;
+  const newline = text.indexOf("\n", matchIndex);
+  const lineEnd = newline === -1 ? text.length : newline;
+  const excerptStart = Math.max(lineStart, matchIndex - 40);
+  const excerptEnd = Math.min(lineEnd, excerptStart + MAX_EXCERPT_LENGTH);
+  const lineNumber = text.slice(0, lineStart).split("\n").length;
+  const before = excerptStart > lineStart ? "\u2026" : "";
+  const after = excerptEnd === lineEnd ? "" : "\u2026";
+  return `L${lineNumber}: ${before}${text.slice(excerptStart, excerptEnd).trimEnd()}${after}`;
+}
+function searchRecallText(query, entries) {
+  const term = query.trim();
+  if (!term || term.length > MAX_RECALL_QUERY_LENGTH || /[\r\n\u2028\u2029]/u.test(term)) {
+    return `recall: query must be a non-empty single line of at most ${MAX_RECALL_QUERY_LENGTH} characters`;
+  }
+  const pattern = new RegExp(escapeRegExp2(term), "iu");
+  const rows = [];
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    const text = searchableText(entry);
+    if (!text) continue;
+    const match = pattern.exec(text);
+    if (!match) continue;
+    if (rows.length === MAX_SEARCH_RESULTS) {
+      rows.push("More entries matched. Narrow the query to find older results.");
+      break;
+    }
+    rows.push(`[${entry.id}] ${matchingLine(text, match.index)}`);
+  }
+  if (rows.length === 0) return "recall: no matching text on the current branch";
+  return ["Session matches (newest entries first). Use recall with an id and lines to read more.", ...rows].join("\n");
+}
 
 // src/tools/recall.ts
-var RECALL_TOOL_NAME = "recall";
 var MEMORY_ID_PATTERN2 = /^[a-f0-9]{12}$/;
 function textContentBlocks(content) {
   return Array.isArray(content) ? content.filter((block) => !!block && typeof block === "object") : [];
@@ -7139,8 +7181,8 @@ function formatRecallResultForTui(result, expanded) {
   if (!expanded && sources.some((source) => source.content)) lines.push("", "(Ctrl+O to expand)");
   return lines.join("\n").trimEnd();
 }
-function formatRecallCallForTui(id) {
-  return `recall ${id ?? "..."}`;
+function formatRecallCallForTui(id, query) {
+  return `recall ${query === void 0 ? id ?? "..." : JSON.stringify(query)}`;
 }
 function formatRecallRenderedResultForTui(result, expanded) {
   const body = formatRecallResultForTui(result, expanded);
@@ -7158,8 +7200,8 @@ function createRecallTool(store) {
   return defineTool({
     name: RECALL_TOOL_NAME,
     label: "Recall memory evidence",
-    description: 'Recover what memory or context trimming hid, by id. A 12-character id (observation or reflection in compacted memory) returns its evidence and sources. An 8-character id from an [amnesia \u2026] marker returns that tool output in full; a 10-character id from a [compressed \u2026], [old \u2026 output \u2026] or [\u2026 hidden \u2026] marker returns the text that was cut. For the 8- and 10-character ids, pass lines ("120-200", "120-") or grep to fetch only the part you need; a long text comes back in pages of about 20000 chars, and a page ending with "offset=N" is continued by calling again with that offset.',
-    promptSnippet: "Use recall(<id>) to recover exact source context behind compacted memory, evicted tool output, or trimmed text when precision matters.",
+    description: 'Recover evidence by id or search original session text with query. Search takes a literal, case-insensitive phrase and returns up to ten matching entry ids and line numbers. A 12-character memory id returns an observation or reflection with its evidence. An 8-character session entry id returns original text. A 10-character context-guard id returns text that was hidden. For 8- and 10-character ids, use lines ("120-200", "120-") or grep to select text. Continue a paged result by repeating the call with its offset.',
+    promptSnippet: "Use recall with an id to recover exact evidence, or query to find original text on this session branch.",
     promptGuidelines: [
       "Use recall before making an important decision that depends on a compacted observation or reflection whose details are unclear.",
       "Use recall when you need exact wording, rationale, file paths, commands, errors, commits, user constraints, or provenance behind a remembered claim.",
@@ -7167,12 +7209,21 @@ function createRecallTool(store) {
       "Use recall when the user asks why you believe something, what supports a memory, or what was decided earlier.",
       "An [amnesia \u2026] marker already lists what the evicted output showed; recall its id only when you need the exact output, and prefer grep or lines over the whole text.",
       "If a summary or marker says text is hidden and the user asks about something you don't see, search it with recall (grep) before answering that you don't know.",
-      "Do not use recall as semantic search or transcript browsing; you must already have a specific id from memory or a marker."
+      "When you lack an id, use query with a distinctive literal phrase, path, command, or error. Search hits are historical evidence. Check their context before acting."
     ],
     parameters: Type4.Object({
-      id: Type4.String({
-        description: "An id shown in compacted memory, /amnesia:view, an [amnesia \u2026] marker, a trimming marker, or a previous recall result. Must be a specific id; this tool does not search by topic."
-      }),
+      id: Type4.Optional(
+        Type4.String({
+          description: "An id from memory, an eviction or guard marker, or a previous recall result. Supply either id or query."
+        })
+      ),
+      query: Type4.Optional(
+        Type4.String({
+          minLength: 1,
+          maxLength: MAX_RECALL_QUERY_LENGTH,
+          description: "A literal, case-insensitive word or phrase to find on the current session branch. Supply either query or id."
+        })
+      ),
       lines: Type4.Optional(
         Type4.String({
           description: 'Line range of an evicted or trimmed text, e.g. "120-200" or "120-". Not used for memory ids.'
@@ -7188,24 +7239,25 @@ function createRecallTool(store) {
       )
     }),
     renderCall(args) {
-      return new Text(formatRecallCallForTui(args.id), 0, 0);
+      return new Text(formatRecallCallForTui(args.id, args.query), 0, 0);
     },
     renderResult(result, options) {
-      return new Text(
-        formatRecallRenderedResultForTui(result, options.expanded),
-        0,
-        0
-      );
+      return new Text(formatRecallRenderedResultForTui(result, options.expanded), 0, 0);
     },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const memoryId = normalizeId(params.id);
+      const { id, query, lines, grep, offset } = params;
+      if (query !== void 0) {
+        if (id !== void 0) return textResult("recall: pass either id or query");
+        if (lines !== void 0 || grep !== void 0 || offset !== void 0) {
+          return textResult("recall: lines, grep and offset require an id");
+        }
+        return textResult(searchRecallText(query, ctx.sessionManager.getBranch()));
+      }
+      if (id === void 0) return textResult("recall: pass either id or query");
+      const memoryId = normalizeId(id);
       const branchEntries2 = ctx.sessionManager.getBranch();
       if (!MEMORY_ID_PATTERN2.test(memoryId)) {
-        const text = recallText({ ...params, id: memoryId }, branchEntries2, store);
-        return {
-          content: [{ type: "text", text }],
-          details: void 0
-        };
+        return textResult(recallText({ id: memoryId, lines, grep, offset }, branchEntries2, store));
       }
       const result = recallMemorySources(branchEntries2, memoryId);
       if (result.status === "not_found") {

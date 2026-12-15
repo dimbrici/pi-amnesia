@@ -15,9 +15,9 @@ import {
 	recallMemorySources,
 } from "../session-ledger/recall.js";
 import { estimateEntryTokens } from "../tokens.js";
-import { recallText } from "./recall-text.js";
+import { MAX_RECALL_QUERY_LENGTH, RECALL_TOOL_NAME, recallText, searchRecallText } from "./recall-text.js";
 
-export const RECALL_TOOL_NAME = "recall";
+export { RECALL_TOOL_NAME };
 
 const MEMORY_ID_PATTERN = /^[a-f0-9]{12}$/;
 
@@ -186,7 +186,7 @@ function observationMatchDetails(match: RecalledObservation, includeSourceConten
 	};
 }
 
-function textResult(text: string, details: RecallToolDetails) {
+function textResult(text: string, details?: RecallToolDetails): AgentToolResult<RecallToolDetails | undefined> {
 	return { content: [{ type: "text" as const, text }], details };
 }
 
@@ -557,7 +557,10 @@ function appendSection(lines: string[], section: string[]): void {
 	lines.push(...section);
 }
 
-export function formatRecallResultForTui(result: AgentToolResult<RecallToolDetails>, expanded: boolean): string {
+export function formatRecallResultForTui(
+	result: AgentToolResult<RecallToolDetails | undefined>,
+	expanded: boolean,
+): string {
 	const details = result.details;
 	if (!details) return fallbackResultText(result.content);
 	const sources = sourceEntriesFromDetails(details);
@@ -570,12 +573,12 @@ export function formatRecallResultForTui(result: AgentToolResult<RecallToolDetai
 	return lines.join("\n").trimEnd();
 }
 
-export function formatRecallCallForTui(id: string | undefined): string {
-	return `recall ${id ?? "..."}`;
+export function formatRecallCallForTui(id: string | undefined, query?: string): string {
+	return `recall ${query === undefined ? (id ?? "...") : JSON.stringify(query)}`;
 }
 
 export function formatRecallRenderedResultForTui(
-	result: AgentToolResult<RecallToolDetails>,
+	result: AgentToolResult<RecallToolDetails | undefined>,
 	expanded: boolean,
 ): string {
 	const body = formatRecallResultForTui(result, expanded);
@@ -589,18 +592,19 @@ export function formatRecallRenderedResultForTui(
  * The one recall tool. A 12-char id is a memory id (observation or reflection) and returns its
  * evidence as before. An 8-char id is a session entry named by an eviction marker and a 10-char id
  * is a context-guard cut: both return the original text, with lines, grep and offset to read it in
- * parts. `store` is the guard's store, shared with the request-time hook.
+ * parts. A query searches original text on the current session branch. `store` is the guard's
+ * store, shared with the request-time hook.
  */
 export function createRecallTool(store: Store) {
 	return defineTool({
 		name: RECALL_TOOL_NAME,
 		label: "Recall memory evidence",
 		description:
-			"Recover what memory or context trimming hid, by id. A 12-character id (observation or reflection in compacted memory) returns its evidence and sources. " +
-			"An 8-character id from an [amnesia …] marker returns that tool output in full; a 10-character id from a [compressed …], [old … output …] or [… hidden …] marker returns the text that was cut. " +
-			'For the 8- and 10-character ids, pass lines ("120-200", "120-") or grep to fetch only the part you need; a long text comes back in pages of about 20000 chars, and a page ending with "offset=N" is continued by calling again with that offset.',
+			"Recover evidence by id or search original session text with query. Search takes a literal, case-insensitive phrase and returns up to ten matching entry ids and line numbers. " +
+			"A 12-character memory id returns an observation or reflection with its evidence. An 8-character session entry id returns original text. A 10-character context-guard id returns text that was hidden. " +
+			'For 8- and 10-character ids, use lines ("120-200", "120-") or grep to select text. Continue a paged result by repeating the call with its offset.',
 		promptSnippet:
-			"Use recall(<id>) to recover exact source context behind compacted memory, evicted tool output, or trimmed text when precision matters.",
+			"Use recall with an id to recover exact evidence, or query to find original text on this session branch.",
 		promptGuidelines: [
 			"Use recall before making an important decision that depends on a compacted observation or reflection whose details are unclear.",
 			"Use recall when you need exact wording, rationale, file paths, commands, errors, commits, user constraints, or provenance behind a remembered claim.",
@@ -608,13 +612,23 @@ export function createRecallTool(store: Store) {
 			"Use recall when the user asks why you believe something, what supports a memory, or what was decided earlier.",
 			"An [amnesia …] marker already lists what the evicted output showed; recall its id only when you need the exact output, and prefer grep or lines over the whole text.",
 			"If a summary or marker says text is hidden and the user asks about something you don't see, search it with recall (grep) before answering that you don't know.",
-			"Do not use recall as semantic search or transcript browsing; you must already have a specific id from memory or a marker.",
+			"When you lack an id, use query with a distinctive literal phrase, path, command, or error. Search hits are historical evidence. Check their context before acting.",
 		],
 		parameters: Type.Object({
-			id: Type.String({
-				description:
-					"An id shown in compacted memory, /amnesia:view, an [amnesia …] marker, a trimming marker, or a previous recall result. Must be a specific id; this tool does not search by topic.",
-			}),
+			id: Type.Optional(
+				Type.String({
+					description:
+						"An id from memory, an eviction or guard marker, or a previous recall result. Supply either id or query.",
+				}),
+			),
+			query: Type.Optional(
+				Type.String({
+					minLength: 1,
+					maxLength: MAX_RECALL_QUERY_LENGTH,
+					description:
+						"A literal, case-insensitive word or phrase to find on the current session branch. Supply either query or id.",
+				}),
+			),
 			lines: Type.Optional(
 				Type.String({
 					description: 'Line range of an evicted or trimmed text, e.g. "120-200" or "120-". Not used for memory ids.',
@@ -631,25 +645,25 @@ export function createRecallTool(store: Store) {
 			),
 		}),
 		renderCall(args) {
-			return new Text(formatRecallCallForTui(args.id), 0, 0);
+			return new Text(formatRecallCallForTui(args.id, args.query), 0, 0);
 		},
-		renderResult(result, options) {
-			return new Text(
-				formatRecallRenderedResultForTui(result as AgentToolResult<RecallToolDetails>, options.expanded),
-				0,
-				0,
-			);
+		renderResult(result: AgentToolResult<RecallToolDetails | undefined>, options) {
+			return new Text(formatRecallRenderedResultForTui(result, options.expanded), 0, 0);
 		},
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const memoryId = normalizeId(params.id);
+			const { id, query, lines, grep, offset } = params;
+			if (query !== undefined) {
+				if (id !== undefined) return textResult("recall: pass either id or query");
+				if (lines !== undefined || grep !== undefined || offset !== undefined) {
+					return textResult("recall: lines, grep and offset require an id");
+				}
+				return textResult(searchRecallText(query, ctx.sessionManager.getBranch() as Entry[]));
+			}
+			if (id === undefined) return textResult("recall: pass either id or query");
+			const memoryId = normalizeId(id);
 			const branchEntries = ctx.sessionManager.getBranch() as Entry[];
 			if (!MEMORY_ID_PATTERN.test(memoryId)) {
-				// Text ids carry no memory details: the TUI then shows the text itself.
-				const text = recallText({ ...params, id: memoryId }, branchEntries, store);
-				return {
-					content: [{ type: "text" as const, text }],
-					details: undefined as unknown as RecallToolDetails,
-				};
+				return textResult(recallText({ id: memoryId, lines, grep, offset }, branchEntries, store));
 			}
 			const result = recallMemorySources(branchEntries, memoryId);
 			if (result.status === "not_found") {
