@@ -75,22 +75,6 @@ export function latestCoverageMarkerId(entries: Entry[], customType: AmnesiaLedg
 	return latestMarkerId;
 }
 
-export function earlierCoverageMarkerId(
-	entries: Entry[],
-	firstId: string | undefined,
-	secondId: string | undefined,
-): string | undefined {
-	if (!firstId) return secondId;
-	if (!secondId) return firstId;
-
-	const idToIndex = entryIndexById(entries);
-	const firstIndex = idToIndex.get(firstId);
-	const secondIndex = idToIndex.get(secondId);
-	if (firstIndex === undefined) return secondIndex === undefined ? undefined : secondId;
-	if (secondIndex === undefined) return firstId;
-	return firstIndex <= secondIndex ? firstId : secondId;
-}
-
 export function rawTokensAfterIndex(entries: Entry[], index: number): number {
 	let total = 0;
 	for (let i = Math.max(0, index + 1); i < entries.length; i++) {

@@ -1,15 +1,14 @@
 import { describe, expect, it } from "vitest";
 
 import {
-	observationToDropperLine,
 	reflectionCoverageMap,
 	reflectionCoverageTierForCount,
 	summarizeCoverageByRelevance,
 	summarizeCoverageTransitionsByRelevance,
-} from "../src/agents/dropper/agent.js";
+} from "../src/agents/reflector/coverage.js";
 import { observation, reflection } from "./fixtures/session.js";
 
-describe("V3 dropper reflection coverage helpers", () => {
+describe("Reflector coverage helpers", () => {
 	it("maps support counts to deterministic coverage tiers", () => {
 		expect(reflectionCoverageTierForCount(0)).toBe("none");
 		expect(reflectionCoverageTierForCount(1)).toBe("partial");
@@ -21,10 +20,13 @@ describe("V3 dropper reflection coverage helpers", () => {
 		const none = observation("aaaaaaaaaaaa");
 		const partial = observation("bbbbbbbbbbbb");
 		const strong = observation("cccccccccccc");
-		const coverage = reflectionCoverageMap([none, partial, strong], [
-			reflection("rrrrrrrrrrr1", ["bbbbbbbbbbbb", "cccccccccccc"]),
-			reflection("rrrrrrrrrrr2", ["cccccccccccc", "cccccccccccc"]),
-		]);
+		const coverage = reflectionCoverageMap(
+			[none, partial, strong],
+			[
+				reflection("rrrrrrrrrrr1", ["bbbbbbbbbbbb", "cccccccccccc"]),
+				reflection("rrrrrrrrrrr2", ["cccccccccccc", "cccccccccccc"]),
+			],
+		);
 
 		expect(coverage.get("aaaaaaaaaaaa")).toBe("none");
 		expect(coverage.get("bbbbbbbbbbbb")).toBe("partial");
@@ -57,9 +59,7 @@ describe("V3 dropper reflection coverage helpers", () => {
 			observation("bbbbbbbbbbbb", { relevance: "critical", tokenCount: 5 }),
 			observation("cccccccccccc", { relevance: "critical", tokenCount: 7 }),
 		];
-		const before = reflectionCoverageMap(observations, [
-			reflection("rrrrrrrrrrr1", ["bbbbbbbbbbbb"]),
-		]);
+		const before = reflectionCoverageMap(observations, [reflection("rrrrrrrrrrr1", ["bbbbbbbbbbbb"])]);
 		const after = reflectionCoverageMap(observations, [
 			reflection("rrrrrrrrrrr1", ["bbbbbbbbbbbb"]),
 			reflection("rrrrrrrrrrr2", ["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"]),
@@ -75,19 +75,5 @@ describe("V3 dropper reflection coverage helpers", () => {
 				"none->strong": { count: 1, tokens: 7 },
 			},
 		});
-	});
-
-	it("renders model-facing observation lines with coverage evidence only", () => {
-		const line = observationToDropperLine(
-			observation("aaaaaaaaaaaa", { relevance: "critical", content: "Important fact" }),
-			"strong",
-		);
-
-		expect(line).toContain("[aaaaaaaaaaaa]");
-		expect(line).toContain("[critical]");
-		expect(line).toContain("[coverage: strong]");
-		expect(line).toContain("Important fact");
-		expect(line).not.toContain("drop-priority");
-		expect(line).not.toContain("drop-resistance");
 	});
 });

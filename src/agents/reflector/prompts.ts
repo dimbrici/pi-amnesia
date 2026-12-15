@@ -43,9 +43,9 @@ Focus on:
 Support ids and coverage stewardship:
 - Every reflection must include supportingObservationIds from the current observations list.
 - First decide whether the reflection content passes the durable-value bar. Then audit support ids for that already-worthy reflection.
-- supportingObservationIds are a coverage/provenance set and downstream dropper coverage evidence: include all current observation ids whose durable meaning is preserved by the reflection with equivalent fidelity and can later be treated as redundant active-memory detail.
-- supportingObservationIds are not a checklist to cover every observation. Do not add ids merely to improve coverage counts, maximize support ids, maximize strong coverage, or unlock the dropper.
-- False or inflated support ids can cause unsafe downstream dropper pruning, including removal of high-resistance active observations whose meaning was not actually preserved.
+- supportingObservationIds are a coverage/provenance set and pruning evidence: include all current observation ids whose durable meaning is preserved by the reflection with equivalent fidelity and can later be treated as redundant active-memory detail.
+- supportingObservationIds are not a checklist to cover every observation. Do not add ids merely to improve coverage counts, maximize support ids, maximize strong coverage, or enable pruning.
+- False or inflated support ids can cause unsafe pruning, including removal of high-resistance active observations whose meaning was not actually preserved.
 - Include additional observation ids only when the reflection preserves their durable meaning with equivalent fidelity.
 - Leave observations unsupported when their details are still active working state, too specific to compress safely, or not yet durable enough.
 - Do not include observations whose unique exact detail, current task state, user correction, user constraint, or concrete completion is not captured by the reflection.
@@ -79,3 +79,11 @@ Examples:
 - GOOD: User prefers short answers without generic summaries.
 - ZERO REFLECTIONS: The only new observations are files inspected, commands run, failed attempts, partial implementation, transient debugging, or current working state with no durable conclusion yet.
 - ZERO REFLECTIONS: The only new observations are routine command outputs, transient debugging attempts, or partial work with no durable conclusion yet.`;
+
+export const REFLECTOR_PRUNING_SYSTEM = `
+
+Observation pruning:
+- When the user message gives a maximum drop count, you may propose dropObservationIds in record_reflections alongside new reflections. The maximum is a hard limit. Omit the list if nothing is clearly safe to remove.
+- Propose only ids shown in CURRENT OBSERVATIONS whose durable meaning is preserved with equivalent fidelity by a current reflection that will remain active or a new reflection you record. Do not rely on a reflection you are replacing or retracting.
+- Prefer older redundant observations. Keep recent working evidence and observations with unique user assertions, decisions, exact commands, identifiers, errors, dates, unresolved work, or rationale. A support id alone is insufficient if those details would be lost.
+- Keep any observation you are unsure about. The ledger retains the original observation for recall, but it will disappear from active memory after a drop.`;

@@ -1,10 +1,11 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { runCurator } from "../agents/curator/agent.js";
-import { runDropper } from "../agents/dropper/agent.js";
-import { observationPoolMetrics } from "../agents/dropper/pool.js";
 import { ObserverStreamError, runObserver } from "../agents/observer/agent.js";
 import { type ReflectorResult, runReflector } from "../agents/reflector/agent.js";
+import { reflectionSupportCounts } from "../agents/reflector/coverage.js";
+import { observationPoolMetrics } from "../agents/reflector/pool.js";
+import { selectDropCandidates } from "../agents/reflector/pruning.js";
 import type { StreamableModelRegistry } from "../agents/worker-stream.js";
 import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens } from "../config.js";
 import { debugLog, withDebugLogContext } from "../debug-log.js";
@@ -22,7 +23,6 @@ import {
 	buildReflectionsRecordedData,
 	buildReflectionsSupersededData,
 	type Entry,
-	earlierCoverageMarkerId,
 	foldLedger,
 	fullProjection,
 	isSourceEntry,
@@ -66,29 +66,12 @@ export type ConsolidationCtx = {
 
 type StageOutcome = "continue" | "abort";
 
-type ReflectorStageResult = {
-	outcome: StageOutcome;
-	sameRunReflections: Reflection[];
-	effectiveReflectionCoverageId?: string;
-};
-
 function sourceEntriesAfter(entries: Entry[], index: number): Entry[] {
 	return entries.slice(index + 1).filter(isSourceEntry);
 }
 
 function appendEntry(pi: ExtensionAPI, customType: string, data: unknown): void {
 	pi.appendEntry(customType, data);
-}
-
-function mergeReflections(existing: Reflection[], additional: Reflection[]): Reflection[] {
-	const seen = new Set(existing.map((reflection) => reflection.id));
-	const merged = [...existing];
-	for (const reflection of additional) {
-		if (seen.has(reflection.id)) continue;
-		seen.add(reflection.id);
-		merged.push(reflection);
-	}
-	return merged;
 }
 
 /**
@@ -496,23 +479,10 @@ export async function runConsolidationPipeline(
 	const reflector = await runGuardedStage(runtime, ctx, "reflector", () =>
 		runReflectorStage(pi, runtime, ctx, resolver),
 	);
-	if (!reflector.ok || reflector.value.outcome === "abort") return;
+	if (!reflector.ok || !reflector.value) return;
 
-	const curator = await runGuardedStage(runtime, ctx, "curator", () =>
-		runCuratorStage(pi, runtime, ctx, resolver, reflector.value.effectiveReflectionCoverageId),
-	);
-	if (wasAborted(runtime) || (curator.ok && curator.value === "abort")) return;
-
-	await runGuardedStage(runtime, ctx, "dropper", () =>
-		runDropperStage(
-			pi,
-			runtime,
-			ctx,
-			resolver,
-			reflector.value.sameRunReflections,
-			reflector.value.effectiveReflectionCoverageId,
-		),
-	);
+	const coversUpToId = reflector.value;
+	await runGuardedStage(runtime, ctx, "curator", () => runCuratorStage(pi, runtime, ctx, resolver, coversUpToId));
 }
 
 async function resolveStageModel(
@@ -821,27 +791,24 @@ export function persistReflectorResult(
 	return { recordedReflections, supersededCount, coversUpToId };
 }
 
-function unreflectedObservations(folded: ReturnType<typeof foldLedger>): Observation[] {
-	const cited = new Set<string>();
-	for (const reflection of folded.activeReflections) {
-		for (const id of reflection.supportingObservationIds) cited.add(id);
-	}
-	const unreflected = folded.activeObservations.filter((observation) => !cited.has(observation.id));
-	return unreflected.length > 0 ? unreflected : folded.activeObservations;
-}
-
 export function selectReflectorMemory(
 	runtime: Runtime,
 	folded: ReturnType<typeof foldLedger>,
 	contextWindow: number | undefined,
+	includePruningCandidates = false,
 ) {
-	const related = rankRelatedReflections(folded.activeReflections, unreflectedObservations(folded));
+	const cited = reflectionSupportCounts(folded.activeReflections);
+	const unreflected = folded.activeObservations.filter((observation) => !cited.has(observation.id));
+	const related = rankRelatedReflections(
+		folded.activeReflections,
+		unreflected.length > 0 ? unreflected : folded.activeObservations,
+	);
 	const priorityReflectionIds = related.map((reflection) => reflection.id);
 	return boundWorkerMemory(
 		folded.activeReflections,
 		folded.activeObservations,
 		resolveWorkerMemoryMaxTokens(runtime.config, contextWindow),
-		{ priorityReflectionIds },
+		{ priorityReflectionIds, pruningCandidateIds: includePruningCandidates ? new Set(cited.keys()) : undefined },
 	);
 }
 
@@ -851,6 +818,7 @@ function invokeReflectorWorker(
 	resolved: ResolvedModel,
 	resolver: ModelResolver,
 	folded: ReturnType<typeof foldLedger>,
+	maxObservationDrops: number,
 ): Promise<ReflectorResult | undefined> {
 	return runStageWithFallback(
 		ctx,
@@ -862,6 +830,7 @@ function invokeReflectorWorker(
 				runtime,
 				folded,
 				(worker.model as { contextWindow?: number }).contextWindow,
+				maxObservationDrops > 0,
 			);
 			return runReflector({
 				model: worker.model as Model<Api>,
@@ -870,6 +839,7 @@ function invokeReflectorWorker(
 				env: worker.env,
 				reflections: reflectorMemory.reflections,
 				observations: reflectorMemory.observations,
+				maxObservationDrops,
 				maxTurns: runtime.config.agentMaxTurns,
 				maxOutputTokens: runtime.config.agentMaxTokens,
 				signal: consolidationSignal(runtime),
@@ -879,6 +849,70 @@ function invokeReflectorWorker(
 		},
 		consolidationSignal(runtime),
 	);
+}
+
+function persistReflectorDrops(
+	pi: ExtensionAPI,
+	entries: Entry[],
+	proposedIds: readonly string[],
+	coversUpToId: string,
+	targetTokens: number,
+	maxProposedDrops: number,
+): void {
+	const ledger = foldLedger(entries);
+	const projection = fullProjection(entries, coversUpToId);
+	// A compaction through the drop's coverage marker must see the same
+	// covering reflection record that is still active at the branch tip.
+	const activeReflections = new Set(ledger.activeReflections);
+	const eligibleReflections = projection.reflections.filter((reflection) => activeReflections.has(reflection));
+	const eligibleObservations = projection.observations.filter(
+		(observation) => !ledger.droppedObservationIds.has(observation.id),
+	);
+	const { maxDropsAllowed } = observationPoolMetrics(ledger.activeObservations, targetTokens);
+	const droppedIds = selectDropCandidates(
+		proposedIds,
+		eligibleObservations,
+		Math.min(maxDropsAllowed, maxProposedDrops),
+		eligibleReflections,
+	);
+	const data = buildObservationsDroppedData(droppedIds, coversUpToId);
+	if (data) appendEntry(pi, AMNESIA_OBSERVATIONS_DROPPED, data);
+	debugLog("reflector.drops", {
+		proposedCount: proposedIds.length,
+		appendedCount: droppedIds.length,
+		coversUpToId,
+	});
+}
+
+function persistBackgroundReflection(options: {
+	pi: ExtensionAPI;
+	ctx: ConsolidationCtx;
+	result: ReflectorResult;
+	originalTipId: string | undefined;
+	observationCoverageId: string;
+	targetTokens: number;
+	maxDropsAllowed: number;
+}): string | undefined {
+	const { pi, ctx, result, originalTipId, observationCoverageId, targetTokens, maxDropsAllowed } = options;
+	const latestEntries = ctx.sessionManager.getBranch() as Entry[];
+	if (!latestEntries.some((entry) => entry.id === originalTipId)) {
+		debugLog("reflector.branch_changed", { originalTipId });
+		return undefined;
+	}
+
+	const persisted = persistReflectorResult(pi, result, observationCoverageId);
+	const proposedIds = result.proposedObservationDropIds;
+	if (maxDropsAllowed > 0 && persisted.recordedReflections.length > 0 && proposedIds?.length) {
+		persistReflectorDrops(
+			pi,
+			ctx.sessionManager.getBranch() as Entry[],
+			proposedIds,
+			observationCoverageId,
+			targetTokens,
+			maxDropsAllowed,
+		);
+	}
+	return persisted.coversUpToId;
 }
 
 async function runReflectorStage(
@@ -886,7 +920,7 @@ async function runReflectorStage(
 	runtime: Runtime,
 	ctx: ConsolidationCtx,
 	resolver: ModelResolver,
-): Promise<ReflectorStageResult> {
+): Promise<string | undefined> {
 	const entries = ctx.sessionManager.getBranch() as Entry[];
 	const reflectionTokens = stageTokens(
 		entries,
@@ -894,181 +928,43 @@ async function runReflectorStage(
 		realContextTokens(ctx),
 		observedTokensSinceReflectionCoverage,
 	);
-	if (reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
+	if (reflectionTokens < runtime.config.reflectAfterTokens) return undefined;
 
-	const observationCoverageId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
-	if (!observationCoverageId) return { outcome: "continue", sameRunReflections: [] };
-
-	notifyWorker(runtime, ctx, `Amnesia: reflector running (~${reflectionTokens.toLocaleString()} tokens)`);
-	const resolved = await resolveStageModel(runtime, resolver, "reflector");
-	if (!resolved) return { outcome: "abort", sameRunReflections: [] };
-
-	const result = await invokeReflectorWorker(runtime, ctx, resolved, resolver, foldLedger(entries));
-	if (wasAborted(runtime)) {
-		debugLog("reflector.aborted", {});
-		return { outcome: "abort", sameRunReflections: [] };
-	}
-	const persisted = persistReflectorResult(pi, result, observationCoverageId);
-	return {
-		outcome: "continue",
-		sameRunReflections: persisted.recordedReflections,
-		effectiveReflectionCoverageId: persisted.coversUpToId,
-	};
-}
-
-type PreparedDropperRun = {
-	entries: Entry[];
-	observationCoverageId: string;
-	sameRunReflectionCoverageId: string;
-	folded: ReturnType<typeof foldLedger>;
-	metrics: ReturnType<typeof observationPoolMetrics>;
-};
-
-function prepareDropperRun(
-	runtime: Runtime,
-	ctx: ConsolidationCtx,
-	sameRunReflections: Reflection[],
-	sameRunReflectionCoverageId: string | undefined,
-): PreparedDropperRun | undefined {
-	if (!sameRunReflectionCoverageId || sameRunReflections.length === 0) {
-		debugLog("dropper.waiting_for_reflection", { sameRunReflections: sameRunReflections.length });
-		return undefined;
-	}
-	const entries = ctx.sessionManager.getBranch() as Entry[];
 	const observationCoverageId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
 	if (!observationCoverageId) return undefined;
 
+	notifyWorker(runtime, ctx, `Amnesia: reflector running (~${reflectionTokens.toLocaleString()} tokens)`);
+	const resolved = await resolveStageModel(runtime, resolver, "reflector");
+	if (!resolved) return undefined;
+
 	const folded = foldLedger(entries);
-	const metrics = observationPoolMetrics(folded.activeObservations, runtime.config.observationsPoolTargetTokens);
-	if (!metrics.ready) {
-		debugLog("dropper.not_ready", {
-			observationTokens: metrics.observationTokens,
-			targetTokens: metrics.targetTokens,
-			tokensOverTarget: metrics.tokensOverTarget,
-			fullness: metrics.fullness,
-			activeObservationCount: metrics.activeObservationCount,
-			droppableCount: metrics.droppableCount,
-			maxDropsAllowed: metrics.maxDropsAllowed,
-		});
+	const originalTipId = entries.at(-1)?.id;
+	const targetTokens = runtime.config.observationsPoolTargetTokens;
+	const { maxDropsAllowed } = observationPoolMetrics(folded.activeObservations, targetTokens);
+	const result = await invokeReflectorWorker(runtime, ctx, resolved, resolver, folded, maxDropsAllowed);
+	if (wasAborted(runtime)) {
+		debugLog("reflector.aborted", {});
 		return undefined;
 	}
-	debugLog("dropper.stage_start", {
+	if (!result) return undefined;
+	return persistBackgroundReflection({
+		pi,
+		ctx,
+		result,
+		originalTipId,
 		observationCoverageId,
-		sameRunReflectionCoverageId,
-		sameRunReflectionCount: sameRunReflections.length,
-		activeObservationCount: metrics.activeObservationCount,
-		observationTokens: metrics.observationTokens,
-		targetTokens: metrics.targetTokens,
-		tokensOverTarget: metrics.tokensOverTarget,
-		fullness: metrics.fullness,
-		maxDropsAllowed: metrics.maxDropsAllowed,
+		targetTokens,
+		maxDropsAllowed,
 	});
-	return { entries, observationCoverageId, sameRunReflectionCoverageId, folded, metrics };
-}
-
-function invokeDropperWorker(
-	runtime: Runtime,
-	ctx: ConsolidationCtx,
-	resolved: ResolvedModel,
-	resolver: ModelResolver,
-	folded: ReturnType<typeof foldLedger>,
-	sameRunReflections: Reflection[],
-): Promise<string[] | undefined> {
-	const reflectionsForDropper = mergeReflections(folded.activeReflections, sameRunReflections);
-	return runStageWithFallback(
-		ctx,
-		"dropper",
-		resolved,
-		resolver,
-		(worker) => {
-			// The dropper prunes old observations, so it sees the oldest ones that fit.
-			const dropperMemory = boundWorkerMemory(
-				reflectionsForDropper,
-				folded.activeObservations,
-				resolveWorkerMemoryMaxTokens(runtime.config, (worker.model as { contextWindow?: number }).contextWindow),
-				{ observationsFrom: "oldest" },
-			);
-			return runDropper({
-				model: worker.model as Model<Api>,
-				apiKey: worker.apiKey,
-				headers: worker.headers,
-				env: worker.env,
-				reflections: dropperMemory.reflections,
-				observations: dropperMemory.observations,
-				targetTokens: runtime.config.observationsPoolTargetTokens,
-				maxTurns: runtime.config.agentMaxTurns,
-				maxOutputTokens: runtime.config.agentMaxTokens,
-				signal: consolidationSignal(runtime),
-				thinkingLevel: workerThinkingLevel(runtime, worker),
-				modelRegistry: ctx.modelRegistry as StreamableModelRegistry,
-			});
-		},
-		consolidationSignal(runtime),
-	);
-}
-
-function appendDropperOutcome(
-	pi: ExtensionAPI,
-	entries: Entry[],
-	observationCoverageId: string,
-	sameRunReflectionCoverageId: string,
-	droppedIds: string[] | undefined,
-): void {
-	const coversUpToId = earlierCoverageMarkerId(entries, observationCoverageId, sameRunReflectionCoverageId);
-	const data = coversUpToId && droppedIds ? buildObservationsDroppedData(droppedIds, coversUpToId) : undefined;
-	debugLog("dropper.append", {
-		droppedIdsCount: droppedIds?.length ?? 0,
-		coversUpToId,
-		dataBuilt: data !== undefined,
-		appended: data !== undefined,
-	});
-	if (data) appendEntry(pi, AMNESIA_OBSERVATIONS_DROPPED, data);
-}
-
-async function runDropperStage(
-	pi: ExtensionAPI,
-	runtime: Runtime,
-	ctx: ConsolidationCtx,
-	resolver: ModelResolver,
-	sameRunReflections: Reflection[],
-	sameRunReflectionCoverageId: string | undefined,
-): Promise<StageOutcome> {
-	const prepared = prepareDropperRun(runtime, ctx, sameRunReflections, sameRunReflectionCoverageId);
-	if (!prepared) return "continue";
-	const { entries, observationCoverageId, folded, metrics } = prepared;
-
-	notifyWorker(
-		runtime,
-		ctx,
-		`Amnesia: dropper running after reflection — active observation pool ~${metrics.observationTokens.toLocaleString()} / ${metrics.targetTokens.toLocaleString()} target tokens (${Math.round(metrics.fullness * 100).toLocaleString()}%)`,
-	);
-	const resolved = await resolveStageModel(runtime, resolver, "dropper");
-	if (!resolved) return "abort";
-
-	const droppedIds = await invokeDropperWorker(runtime, ctx, resolved, resolver, folded, sameRunReflections);
-	if (wasAborted(runtime)) {
-		debugLog("dropper.aborted", {});
-		return "abort";
-	}
-	appendDropperOutcome(pi, entries, observationCoverageId, prepared.sameRunReflectionCoverageId, droppedIds);
-	return "continue";
 }
 
 type PreparedCuratorRun = {
-	sameRunReflectionCoverageId: string;
 	workingContext: FoldedWorkingContext;
 	activeReflections: Reflection[];
 	recallCounts: Map<string, number>;
 };
 
-function prepareCuratorRun(
-	ctx: ConsolidationCtx,
-	sameRunReflectionCoverageId: string | undefined,
-): PreparedCuratorRun | undefined {
-	if (!sameRunReflectionCoverageId) {
-		debugLog("curator.waiting_for_reflection", {});
-		return undefined;
-	}
+function prepareCuratorRun(ctx: ConsolidationCtx): PreparedCuratorRun | undefined {
 	const entries = ctx.sessionManager.getBranch() as Entry[];
 	const folded = foldLedger(entries);
 	const workingContext = foldWorkingContext(entries);
@@ -1076,7 +972,6 @@ function prepareCuratorRun(
 		return undefined;
 	}
 	return {
-		sameRunReflectionCoverageId,
 		workingContext,
 		activeReflections: folded.activeReflections,
 		recallCounts: countRecallsByMemoryId(entries),
@@ -1165,9 +1060,9 @@ async function runCuratorStage(
 	runtime: Runtime,
 	ctx: ConsolidationCtx,
 	resolver: ModelResolver,
-	sameRunReflectionCoverageId: string | undefined,
+	coversUpToId: string,
 ): Promise<StageOutcome> {
-	const prepared = prepareCuratorRun(ctx, sameRunReflectionCoverageId);
+	const prepared = prepareCuratorRun(ctx);
 	if (!prepared) return "continue";
 
 	notifyWorker(runtime, ctx, "Amnesia: curator updating working context");
@@ -1187,12 +1082,7 @@ async function runCuratorStage(
 		debugLog("curator.aborted", {});
 		return "abort";
 	}
-	const persisted = persistCuratorEdits(
-		pi,
-		ctx.sessionManager.getBranch() as Entry[],
-		edits,
-		prepared.sameRunReflectionCoverageId,
-	);
+	const persisted = persistCuratorEdits(pi, ctx.sessionManager.getBranch() as Entry[], edits, coversUpToId);
 	if (persisted.length > 0) {
 		notifyWorker(
 			runtime,

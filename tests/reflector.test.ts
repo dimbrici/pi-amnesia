@@ -142,7 +142,7 @@ describe("V3 reflector agent", () => {
 		expect(systemPrompt).toContain("include all current observation ids whose durable meaning is preserved");
 		expect(systemPrompt).toContain("supportingObservationIds are not a checklist");
 		expect(systemPrompt).toContain("Do not add ids merely to improve coverage counts");
-		expect(systemPrompt).toContain("False or inflated support ids can cause unsafe downstream dropper pruning");
+		expect(systemPrompt).toContain("False or inflated support ids can cause unsafe pruning");
 		expect(systemPrompt).toContain("emit zero reflections even when observations have coverage: none");
 		expect(systemPrompt).toContain("BAD: completed: edited src/hooks/reflect-drop-trigger.ts");
 		expect(systemPrompt).toContain("GOOD: completed: V3 reflect/drop coverage now uses raw progress watermarks");
@@ -262,6 +262,30 @@ describe("V3 reflector agent", () => {
 			],
 			supersessions: [],
 		});
+	});
+
+	it.each([0, 1])("only returns visible drop proposals when the maximum is %i and allows pruning", async (maximum) => {
+		const loop = fakeAgentLoop(async ([prompt], context) => {
+			const text = prompt.content[0].text;
+			if (maximum > 0) expect(text).toContain("Maximum drops allowed this run: 1");
+			else expect(text).not.toContain("Maximum drops allowed");
+			await context.tools[0].execute("tool-1", {
+				reflections: [{ content: "The project uses Postgres.", supportingObservationIds: [obsA.id] }],
+				dropObservationIds: [obsA.id, "missing", obsA.id],
+			});
+		});
+
+		const result = await runReflector({ ...baseArgs, maxObservationDrops: maximum, agentLoop: loop });
+		expect(result?.reflections).toHaveLength(1);
+		expect(result?.proposedObservationDropIds).toEqual(maximum > 0 ? [obsA.id] : undefined);
+	});
+
+	it("keeps observations when the reflector only proposes drops", async () => {
+		const loop = fakeAgentLoop(async (_prompts, context) => {
+			await context.tools[0].execute("tool-1", { dropObservationIds: [obsA.id] });
+		});
+
+		await expect(runReflector({ ...baseArgs, maxObservationDrops: 1, agentLoop: loop })).resolves.toBeUndefined();
 	});
 
 	it("dates a recorded reflection with the newest supporting observation timestamp", async () => {
@@ -393,13 +417,14 @@ describe("V3 reflector agent", () => {
 		}
 	});
 
-	it("keeps accepted reflections when a later stream turn fails", async () => {
+	it("keeps accepted reflections and withholds proposed drops when a later stream turn fails", async () => {
 		const content = "User prefers source-backed memory.";
 		const loop = ((prompts: any[], context: any) => ({
 			async *[Symbol.asyncIterator]() {
 				yield { type: "message_end", message: { role: "assistant", stopReason: "toolUse" } };
 				await context.tools[0].execute("tool-1", {
 					reflections: [{ content, supportingObservationIds: ["aaaaaaaaaaaa"] }],
+					dropObservationIds: [obsA.id],
 				});
 				yield {
 					type: "message_end",
@@ -408,9 +433,11 @@ describe("V3 reflector agent", () => {
 			},
 			result: async () => ({}),
 		})) as any;
-		await expect(runReflector({ ...baseArgs, agentLoop: loop })).resolves.toMatchObject({
+		const result = await runReflector({ ...baseArgs, maxObservationDrops: 1, agentLoop: loop });
+		expect(result).toMatchObject({
 			reflections: [{ content }],
 			supersessions: [],
 		});
+		expect(result?.proposedObservationDropIds).toBeUndefined();
 	});
 });

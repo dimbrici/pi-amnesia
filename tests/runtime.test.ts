@@ -200,16 +200,16 @@ describe("Runtime V3 behavior", () => {
 		expect(
 			runtime.recordConsolidationStageError({ hasUI: true, ui: { notify } }, "reflector", new Error("reflect failed")),
 		).toBe("reflect failed");
-		expect(runtime.recordConsolidationStageError({ hasUI: true, ui: { notify } }, "dropper", "drop failed")).toBe(
-			"drop failed",
+		expect(runtime.recordConsolidationStageError({ hasUI: true, ui: { notify } }, "curator", "curation failed")).toBe(
+			"curation failed",
 		);
 
 		expect(runtime.lastObserverError).toBe("observe failed");
 		expect(runtime.lastReflectorError).toBe("reflect failed");
-		expect(runtime.lastDropperError).toBe("drop failed");
+		expect(runtime.lastCuratorError).toBe("curation failed");
 		expect(notify).toHaveBeenCalledWith("Amnesia: observer failed: observe failed", "warning");
 		expect(notify).toHaveBeenCalledWith("Amnesia: reflector failed: reflect failed", "warning");
-		expect(notify).toHaveBeenCalledWith("Amnesia: dropper failed: drop failed", "warning");
+		expect(notify).toHaveBeenCalledWith("Amnesia: curator failed: curation failed", "warning");
 	});
 
 	it("keeps compaction flags independent", () => {

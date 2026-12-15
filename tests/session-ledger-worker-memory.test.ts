@@ -29,11 +29,17 @@ describe("bounded worker memory", () => {
 		expect(slice.omittedReflections).toBe(2);
 	});
 
-	it("serves the oldest observations to the dropper", () => {
-		const slice = boundWorkerMemory(reflections, observations, 200, { observationsFrom: "oldest" });
+	it("reserves bounded space for old pruning candidates and their supporting reflections", () => {
+		const oldest = observation(observations[0].id);
+		const supporting = { ...reflections[0], supportingObservationIds: [oldest.id] };
+		const slice = boundWorkerMemory([supporting, ...reflections.slice(1)], [oldest, ...observations.slice(1)], 200, {
+			pruningCandidateIds: new Set([oldest.id]),
+		});
 
-		expect(slice.observations.map((obs) => obs.id)).toEqual(["a1aaaaaaaaaa", "a2aaaaaaaaaa"]);
-		expect(slice.reflections.map((ref) => ref.id)).toEqual(["e3eeeeeeeeee", "e4eeeeeeeeee"]);
+		expect(slice.observations).toContain(oldest);
+		expect(slice.observations).toContain(observations[3]);
+		expect(slice.reflections).toContain(supporting);
+		expect(slice.omittedObservations).toBeGreaterThan(0);
 	});
 
 	it("lets reflections reclaim budget observations do not use", () => {

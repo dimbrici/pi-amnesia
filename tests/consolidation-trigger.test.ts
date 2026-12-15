@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mockAgents = vi.hoisted(() => ({
 	runObserver: vi.fn(),
 	runReflector: vi.fn(),
-	runDropper: vi.fn(),
 	runCurator: vi.fn(),
 }));
 
@@ -12,7 +11,6 @@ vi.mock("../src/agents/observer/agent.js", async (importOriginal) => ({
 	runObserver: mockAgents.runObserver,
 }));
 vi.mock("../src/agents/reflector/agent.js", () => ({ runReflector: mockAgents.runReflector }));
-vi.mock("../src/agents/dropper/agent.js", () => ({ runDropper: mockAgents.runDropper }));
 vi.mock("../src/agents/curator/agent.js", () => ({ runCurator: mockAgents.runCurator }));
 
 import { ObserverStreamError } from "../src/agents/observer/agent.js";
@@ -40,11 +38,9 @@ import {
 beforeEach(() => {
 	mockAgents.runObserver.mockReset();
 	mockAgents.runReflector.mockReset();
-	mockAgents.runDropper.mockReset();
 	mockAgents.runCurator.mockReset();
 	mockAgents.runObserver.mockResolvedValue(undefined);
 	mockAgents.runReflector.mockResolvedValue(undefined);
-	mockAgents.runDropper.mockResolvedValue(undefined);
 	mockAgents.runCurator.mockResolvedValue(undefined);
 });
 
@@ -113,11 +109,11 @@ function setup(args: {
 			runtime.consolidationAbortController.abort();
 			return true;
 		}),
-		consolidationPhase: undefined as "observer" | "reflector" | "dropper" | undefined,
+		consolidationPhase: undefined as "observer" | "reflector" | "curator" | undefined,
 		resolveFailureNotified: false,
 		lastObserverError: undefined as string | undefined,
 		lastReflectorError: undefined as string | undefined,
-		lastDropperError: undefined as string | undefined,
+		lastCuratorError: undefined as string | undefined,
 		ensureConfig: vi.fn(),
 		resolveModel: vi.fn(async () => ({ ok: true, model: { reasoning: true }, apiKey: "key", headers: { h: "v" } })),
 		resolveFallbackModel: vi.fn(async () => ({ ok: false, reason: "no fallback model configured" })),
@@ -133,11 +129,11 @@ function setup(args: {
 				};
 			});
 		}),
-		recordConsolidationStageError: vi.fn((ctx, phase: "observer" | "reflector" | "dropper", error: unknown) => {
+		recordConsolidationStageError: vi.fn((ctx, phase: "observer" | "reflector" | "curator", error: unknown) => {
 			const message = error instanceof Error ? error.message : String(error);
 			if (phase === "observer") runtime.lastObserverError = message;
 			if (phase === "reflector") runtime.lastReflectorError = message;
-			if (phase === "dropper") runtime.lastDropperError = message;
+			if (phase === "curator") runtime.lastCuratorError = message;
 			ctx.ui?.notify(`Amnesia: ${phase} failed: ${message}`, "warning");
 			return message;
 		}),
@@ -486,14 +482,12 @@ describe("V3 consolidation trigger", () => {
 
 		expect(pi.appendEntry).not.toHaveBeenCalled();
 		expect(mockAgents.runReflector).not.toHaveBeenCalled();
-		expect(mockAgents.runDropper).not.toHaveBeenCalled();
 	});
 
 	it("shows routine worker notifications by default", async () => {
 		const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
 		mockAgents.runObserver.mockResolvedValueOnce([obsA]);
 		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
-		mockAgents.runDropper.mockResolvedValueOnce(["aaaaaaaaaaaa"]);
 		const entries = [textCustomMessage("raw-1", "aaaaaaaa")];
 		const { fire, runLaunchedWork, ctx } = setup({ entries, observationsPoolTargetTokens: 5 });
 
@@ -505,7 +499,6 @@ describe("V3 consolidation trigger", () => {
 			["Amnesia: 1 observation recorded", "info"],
 			["Amnesia: reflector running (~2 tokens)", "info"],
 			["Amnesia: curator updating working context", "info"],
-			["Amnesia: dropper running after reflection — active observation pool ~19 / 5 target tokens (380%)", "info"],
 		]);
 	});
 
@@ -513,7 +506,6 @@ describe("V3 consolidation trigger", () => {
 		const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
 		mockAgents.runObserver.mockResolvedValueOnce([obsA]);
 		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
-		mockAgents.runDropper.mockResolvedValueOnce(["aaaaaaaaaaaa"]);
 		const entries = [textCustomMessage("raw-1", "aaaaaaaa")];
 		const quiet = setup({ entries, observationsPoolTargetTokens: 5, showWorkerNotifications: false });
 
@@ -522,7 +514,6 @@ describe("V3 consolidation trigger", () => {
 
 		expect(mockAgents.runObserver).toHaveBeenCalledOnce();
 		expect(mockAgents.runReflector).toHaveBeenCalledOnce();
-		expect(mockAgents.runDropper).toHaveBeenCalledOnce();
 		expect(quiet.ctx.ui.notify).not.toHaveBeenCalled();
 
 		// Deliberate empty is routine info: also hidden when quiet.
@@ -691,17 +682,19 @@ describe("V3 consolidation trigger", () => {
 		expect(mockAgents.runReflector).toHaveBeenCalledWith(
 			expect.objectContaining({ observations: [obsA], maxTurns: 9, thinkingLevel: "minimal" }),
 		);
-		expect(mockAgents.runDropper).not.toHaveBeenCalled();
 		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_REFLECTIONS_RECORDED, {
 			reflections: [newRef],
 			coversUpToId: "raw-1",
 		});
 	});
 
-	it("runs dropper after same-run non-empty reflector output and appends non-empty drops", async () => {
+	it("records reflections before appending covered drops from the same worker call", async () => {
 		const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
-		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
-		mockAgents.runDropper.mockResolvedValueOnce(["aaaaaaaaaaaa"]);
+		mockAgents.runReflector.mockResolvedValueOnce({
+			reflections: [newRef],
+			supersessions: [],
+			proposedObservationDropIds: ["aaaaaaaaaaaa"],
+		});
 		const entries = [
 			textCustomMessage("raw-1", "aaaaaaaa"),
 			observationsRecordedEntry("om-obs", { observations: [obsA], coversUpToId: "raw-1" }),
@@ -712,9 +705,8 @@ describe("V3 consolidation trigger", () => {
 		fire();
 		await runLaunchedWork();
 
-		expect(mockAgents.runReflector).toHaveBeenCalled();
-		expect(mockAgents.runDropper).toHaveBeenCalledWith(
-			expect.objectContaining({ reflections: [newRef], observations: [obsA] }),
+		expect(mockAgents.runReflector).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ observations: [obsA], maxObservationDrops: 1 }),
 		);
 		expect(pi.appendEntry.mock.calls[0]).toEqual([
 			AMNESIA_REFLECTIONS_RECORDED,
@@ -726,7 +718,120 @@ describe("V3 consolidation trigger", () => {
 		]);
 	});
 
-	it("does not launch dropper-only work when active pool is over target", () => {
+	it("checks drop proposals against surviving reflections at the recorded coverage boundary", async () => {
+		const oldRef = reflection("111111111111", [obsA.id]);
+		const newRef = reflection("ffffffffffff", [obsB.id]);
+		const afterCoverageRef = reflection("eeeeeeeeeeee", [obsA.id]);
+		const entries = [
+			textCustomMessage("raw-0", "previous"),
+			reflectionsRecordedEntry("old-ref", { reflections: [oldRef], coversUpToId: "raw-0" }),
+			textCustomMessage("raw-1", "aaaaaaaa"),
+			observationsRecordedEntry("obs-1", { observations: [obsA, obsB], coversUpToId: "raw-1" }),
+			textCustomMessage("raw-2", "bbbbbbbb"),
+		];
+		const { fire, runLaunchedWork, pi, addEntries } = setup({
+			entries,
+			observeAfterTokens: 999,
+			observationsPoolTargetTokens: 5,
+		});
+		mockAgents.runReflector.mockImplementationOnce(async () => {
+			addEntries(reflectionsRecordedEntry("later-ref", { reflections: [afterCoverageRef], coversUpToId: "raw-2" }));
+			return {
+				reflections: [newRef],
+				supersessions: [{ supersededId: oldRef.id }],
+				proposedObservationDropIds: [obsA.id, obsB.id, "missing"],
+			};
+		});
+
+		fire();
+		await runLaunchedWork();
+
+		expect(pi.appendEntry.mock.calls).toEqual([
+			[AMNESIA_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1" }],
+			[AMNESIA_REFLECTIONS_SUPERSEDED, { supersessions: [{ supersededId: oldRef.id }], coversUpToId: "raw-1" }],
+			[AMNESIA_OBSERVATIONS_DROPPED, { observationIds: [obsB.id], coversUpToId: "raw-1" }],
+		]);
+	});
+
+	it("keeps observations under the pool target even if the worker proposes drops", async () => {
+		const newRef = reflection("ffffffffffff", [obsA.id]);
+		mockAgents.runReflector.mockResolvedValueOnce({
+			reflections: [newRef],
+			supersessions: [],
+			proposedObservationDropIds: [obsA.id],
+		});
+		const entries = [
+			textCustomMessage("raw-1", "aaaaaaaa"),
+			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
+		];
+		const { fire, runLaunchedWork, pi } = setup({
+			entries,
+			observeAfterTokens: 999,
+			observationsPoolTargetTokens: 100,
+		});
+
+		fire();
+		await runLaunchedWork();
+
+		expect(mockAgents.runReflector).toHaveBeenCalledWith(expect.objectContaining({ maxObservationDrops: 0 }));
+		expect(pi.appendEntry.mock.calls).toEqual([
+			[AMNESIA_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1" }],
+		]);
+	});
+
+	it("caps drops for an over-target pool even when all proposals have coverage", async () => {
+		const newRef = reflection("ffffffffffff", [obsA.id, obsB.id]);
+		mockAgents.runReflector.mockResolvedValueOnce({
+			reflections: [newRef],
+			supersessions: [],
+			proposedObservationDropIds: [obsA.id, obsB.id],
+		});
+		const entries = [
+			textCustomMessage("raw-1", "aaaaaaaa"),
+			observationsRecordedEntry("obs-1", { observations: [obsA, obsB], coversUpToId: "raw-1" }),
+		];
+		const { fire, runLaunchedWork, pi } = setup({
+			entries,
+			observeAfterTokens: 999,
+			observationsPoolTargetTokens: 30,
+		});
+
+		fire();
+		await runLaunchedWork();
+
+		expect(mockAgents.runReflector).toHaveBeenCalledWith(expect.objectContaining({ maxObservationDrops: 1 }));
+		expect(pi.appendEntry.mock.calls).toEqual([
+			[AMNESIA_REFLECTIONS_RECORDED, { reflections: [newRef], coversUpToId: "raw-1" }],
+			[AMNESIA_OBSERVATIONS_DROPPED, { observationIds: [obsA.id], coversUpToId: "raw-1" }],
+		]);
+	});
+
+	it("discards reflector results when the active branch changes after a shared coverage marker", async () => {
+		const shared = textCustomMessage("raw-1", "aaaaaaaa");
+		const observed = observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" });
+		const { fire, runLaunchedWork, pi, ctx } = setup({
+			entries: [shared, observed, textCustomMessage("branch-a", "aaa")],
+			observeAfterTokens: 999,
+			observationsPoolTargetTokens: 5,
+		});
+		mockAgents.runReflector.mockImplementationOnce(async () => {
+			ctx.sessionManager.getBranch = () => [shared, observed, textCustomMessage("branch-b", "bbb")];
+			return {
+				reflections: [reflection("ffffffffffff", [obsA.id])],
+				supersessions: [],
+				proposedObservationDropIds: [obsA.id],
+			};
+		});
+
+		fire();
+		await runLaunchedWork();
+
+		expect(mockAgents.runReflector).toHaveBeenCalledOnce();
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(mockAgents.runCurator).not.toHaveBeenCalled();
+	});
+
+	it("does not launch pruning-only work when active pool is over target", () => {
 		const entries = [
 			textCustomMessage("raw-1", "aaaaaaaa"),
 			observationsRecordedEntry("om-obs", { observations: [obsA], coversUpToId: "raw-1" }),
@@ -750,7 +855,7 @@ describe("V3 consolidation trigger", () => {
 			observationsRecordedEntry("om-obs", { observations: [obsA], coversUpToId: "raw-1" }),
 			textCustomMessage("raw-2", "bbbbbbbb"),
 		];
-		const { fire, runLaunchedWork, runtime } = setup({
+		const { fire, runLaunchedWork, runtime, pi } = setup({
 			entries,
 			observeAfterTokens: 999,
 			reflectAfterTokens: 1,
@@ -761,11 +866,11 @@ describe("V3 consolidation trigger", () => {
 		await runLaunchedWork();
 
 		expect(runtime.launchConsolidationTask).toHaveBeenCalledTimes(1);
-		expect(mockAgents.runReflector).toHaveBeenCalled();
-		expect(mockAgents.runDropper).not.toHaveBeenCalled();
+		expect(mockAgents.runReflector).toHaveBeenCalledOnce();
+		expect(pi.appendEntry).not.toHaveBeenCalled();
 	});
 
-	it("does not launch dropper-only work when dropped tombstones reduce active pool below budget", () => {
+	it("does not launch pruning-only work when dropped tombstones reduce active pool below budget", () => {
 		const heavy = observation("cccccccccccc", { sourceEntryIds: ["raw-1"], tokenCount: 100 });
 		const entries = [
 			textCustomMessage("raw-1", "aaaaaaaa"),
@@ -788,8 +893,11 @@ describe("V3 consolidation trigger", () => {
 
 	it("uses same-run reflection coverage for drop coverage", async () => {
 		const newRef = reflection("ffffffffffff", ["bbbbbbbbbbbb"]);
-		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
-		mockAgents.runDropper.mockResolvedValueOnce(["bbbbbbbbbbbb"]);
+		mockAgents.runReflector.mockResolvedValueOnce({
+			reflections: [newRef],
+			supersessions: [],
+			proposedObservationDropIds: ["bbbbbbbbbbbb"],
+		});
 		const entries = [
 			textCustomMessage("raw-1", "aaaaaaaa"),
 			observationsRecordedEntry("om-obs-a", { observations: [obsA], coversUpToId: "raw-1" }),
@@ -811,8 +919,12 @@ describe("V3 consolidation trigger", () => {
 		]);
 	});
 
-	it("does not bootstrap dropper without same-run reflection output", async () => {
-		mockAgents.runDropper.mockResolvedValueOnce(["aaaaaaaaaaaa"]);
+	it("ignores drop proposals without a new reflection", async () => {
+		mockAgents.runReflector.mockResolvedValueOnce({
+			reflections: [],
+			supersessions: [],
+			proposedObservationDropIds: [obsA.id],
+		});
 		const entries = [
 			textCustomMessage("raw-1", "aaaaaaaa"),
 			observationsRecordedEntry("om-obs", { observations: [obsA], coversUpToId: "raw-1" }),
@@ -824,7 +936,6 @@ describe("V3 consolidation trigger", () => {
 		await runLaunchedWork();
 
 		expect(mockAgents.runReflector).toHaveBeenCalled();
-		expect(mockAgents.runDropper).not.toHaveBeenCalled();
 		expect(pi.appendEntry).not.toHaveBeenCalled();
 	});
 
@@ -833,7 +944,6 @@ describe("V3 consolidation trigger", () => {
 			reflections: [reflection("ffffffffffff", ["aaaaaaaaaaaa"])],
 			supersessions: [],
 		});
-		mockAgents.runDropper.mockResolvedValueOnce(["aaaaaaaaaaaa"]);
 		const entries = [textCustomMessage("raw-1", "aaaaaaaa")];
 		const { fire, runLaunchedWork, pi } = setup({ entries, observeAfterTokens: 999 });
 
@@ -841,40 +951,16 @@ describe("V3 consolidation trigger", () => {
 		await runLaunchedWork();
 
 		expect(mockAgents.runReflector).not.toHaveBeenCalled();
-		expect(mockAgents.runDropper).not.toHaveBeenCalled();
 		expect(pi.appendEntry).not.toHaveBeenCalled();
-	});
-
-	it("runs reflector before dropper and covers drops through same-run reflection coverage", async () => {
-		const newRef = reflection("ffffffffffff", ["bbbbbbbbbbbb"]);
-		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
-		mockAgents.runDropper.mockResolvedValueOnce(["bbbbbbbbbbbb"]);
-		const entries = [
-			textCustomMessage("raw-1", "aaaaaaaa"),
-			observationsRecordedEntry("om-obs-a", { observations: [obsA], coversUpToId: "raw-1" }),
-			textCustomMessage("raw-2", "bbbbbbbb"),
-			observationsRecordedEntry("om-obs-b", { observations: [obsB], coversUpToId: "raw-2" }),
-		];
-		const { fire, runLaunchedWork, pi } = setup({ entries, observeAfterTokens: 999, observationsPoolMaxTokens: 10 });
-
-		fire();
-		await runLaunchedWork();
-
-		expect(mockAgents.runDropper).toHaveBeenCalledWith(expect.objectContaining({ reflections: [newRef] }));
-		expect(pi.appendEntry.mock.calls[0]).toEqual([
-			AMNESIA_REFLECTIONS_RECORDED,
-			{ reflections: [newRef], coversUpToId: "raw-2" },
-		]);
-		expect(pi.appendEntry.mock.calls[1]).toEqual([
-			AMNESIA_OBSERVATIONS_DROPPED,
-			{ observationIds: ["bbbbbbbbbbbb"], coversUpToId: "raw-2" },
-		]);
 	});
 
 	it("does not use appended reflection entry id for drop coverage when appendEntry returns no id", async () => {
 		const newRef = reflection("ffffffffffff", ["bbbbbbbbbbbb"]);
-		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
-		mockAgents.runDropper.mockResolvedValueOnce(["bbbbbbbbbbbb"]);
+		mockAgents.runReflector.mockResolvedValueOnce({
+			reflections: [newRef],
+			supersessions: [],
+			proposedObservationDropIds: ["bbbbbbbbbbbb"],
+		});
 		const entries = [
 			textCustomMessage("raw-1", "aaaaaaaa"),
 			observationsRecordedEntry("om-obs-a", { observations: [obsA], coversUpToId: "raw-1" }),
@@ -902,14 +988,12 @@ describe("V3 consolidation trigger", () => {
 			textCustomMessage("raw-1", "aaaaaaaa"),
 			observationsRecordedEntry("om-obs", { observations: [obsA], coversUpToId: "raw-1" }),
 		];
-		const { fire, runLaunchedWork, pi, ctx } = setup({ entries, observeAfterTokens: 999 });
+		const { fire, runLaunchedWork, pi } = setup({ entries, observeAfterTokens: 999 });
 
 		fire();
 		await runLaunchedWork();
 
 		expect(pi.appendEntry).not.toHaveBeenCalled();
-		expect(mockAgents.runDropper).not.toHaveBeenCalled();
-		expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining("dropper running"), "info");
 	});
 
 	it("preserves stage failure boundaries", async () => {
@@ -919,7 +1003,6 @@ describe("V3 consolidation trigger", () => {
 		await observerFailure.runLaunchedWork();
 		expect(observerFailure.runtime.lastObserverError).toBe("observe failed");
 		expect(mockAgents.runReflector).not.toHaveBeenCalled();
-		expect(mockAgents.runDropper).not.toHaveBeenCalled();
 
 		mockAgents.runObserver.mockReset();
 		mockAgents.runObserver.mockResolvedValue(undefined);
@@ -935,30 +1018,7 @@ describe("V3 consolidation trigger", () => {
 		reflectorFailure.fire();
 		await reflectorFailure.runLaunchedWork();
 		expect(reflectorFailure.runtime.lastReflectorError).toBe("reflect failed");
-		expect(mockAgents.runDropper).not.toHaveBeenCalled();
 		expect(reflectorFailure.pi.appendEntry).not.toHaveBeenCalled();
-
-		mockAgents.runReflector.mockReset();
-		const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
-		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
-		mockAgents.runDropper.mockReset();
-		mockAgents.runDropper.mockRejectedValueOnce(new Error("drop failed"));
-		const dropperFailure = setup({
-			entries: [
-				textCustomMessage("raw-1", "aaaaaaaa"),
-				observationsRecordedEntry("om-obs", { observations: [obsA], coversUpToId: "raw-1" }),
-			],
-			observeAfterTokens: 999,
-			observationsPoolMaxTokens: 10,
-		});
-		dropperFailure.fire();
-		await dropperFailure.runLaunchedWork();
-		expect(dropperFailure.runtime.lastDropperError).toBe("drop failed");
-		expect(dropperFailure.pi.appendEntry).toHaveBeenCalledTimes(1);
-		expect(dropperFailure.pi.appendEntry).toHaveBeenCalledWith(AMNESIA_REFLECTIONS_RECORDED, {
-			reflections: [newRef],
-			coversUpToId: "raw-1",
-		});
 	});
 
 	describe("fallback model retry", () => {
@@ -1102,10 +1162,13 @@ describe("V3 consolidation trigger", () => {
 			});
 		});
 
-		it("retries the dropper once with the fallback model after a primary error", async () => {
+		it("retries combined reflection and pruning once with the fallback model", async () => {
 			const newRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"]);
-			mockAgents.runReflector.mockResolvedValueOnce({ reflections: [newRef], supersessions: [] });
-			mockAgents.runDropper.mockRejectedValueOnce(new Error("primary down")).mockResolvedValueOnce(["aaaaaaaaaaaa"]);
+			mockAgents.runReflector.mockRejectedValueOnce(new Error("primary down")).mockResolvedValueOnce({
+				reflections: [newRef],
+				supersessions: [],
+				proposedObservationDropIds: ["aaaaaaaaaaaa"],
+			});
 			const entries = [
 				textCustomMessage("raw-1", "aaaaaaaa"),
 				observationsRecordedEntry("om-obs", { observations: [obsA], coversUpToId: "raw-1" }),
@@ -1121,19 +1184,19 @@ describe("V3 consolidation trigger", () => {
 			fire();
 			await runLaunchedWork();
 
-			expect(mockAgents.runDropper).toHaveBeenCalledTimes(2);
-			expect(mockAgents.runDropper).toHaveBeenNthCalledWith(
+			expect(mockAgents.runReflector).toHaveBeenCalledTimes(2);
+			expect(mockAgents.runReflector).toHaveBeenNthCalledWith(
 				1,
 				expect.objectContaining({ apiKey: "key", headers: { h: "v" } }),
 			);
-			expect(mockAgents.runDropper).toHaveBeenNthCalledWith(
+			expect(mockAgents.runReflector).toHaveBeenNthCalledWith(
 				2,
 				expect.objectContaining({ model: fallback, apiKey: "go-key" }),
 			);
 			expect(runtime.resolveFallbackModel).toHaveBeenCalledTimes(1);
-			expect(runtime.lastDropperError).toBeUndefined();
+			expect(runtime.lastReflectorError).toBeUndefined();
 			expect(ctx.ui.notify).toHaveBeenCalledWith(
-				expect.stringContaining("dropper failed (primary down); retrying with fallback model"),
+				expect.stringContaining("reflector failed (primary down); retrying with fallback model"),
 				"warning",
 			);
 			expect(pi.appendEntry.mock.calls).toEqual([
@@ -1631,18 +1694,21 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 		expect(mockAgents.runCurator).not.toHaveBeenCalled();
 	});
 
-	it("records curator failure without blocking the dropper stage", async () => {
+	it("preserves the reflector's drops if the curator fails", async () => {
 		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], content: "x".repeat(200) });
 		const refA = reflection("111111111111", ["aaaaaaaaaaaa"]);
 		const entries: TestEntry[] = [
 			textCustomMessage("raw-1", "a".repeat(200)),
 			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
 		];
-		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [refA], supersessions: [] });
+		mockAgents.runReflector.mockResolvedValueOnce({
+			reflections: [refA],
+			supersessions: [],
+			proposedObservationDropIds: [obsA.id],
+		});
 		mockAgents.runCurator.mockRejectedValueOnce(new Error("curator boom"));
-		mockAgents.runDropper.mockResolvedValueOnce(["aaaaaaaaaaaa"]);
 
-		const { fire, runLaunchedWork, runtime } = setup({
+		const { fire, runLaunchedWork, runtime, pi } = setup({
 			entries,
 			observeAfterTokens: 999,
 			reflectAfterTokens: 1,
@@ -1652,7 +1718,10 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 		await runLaunchedWork();
 
 		expect(runtime.recordConsolidationStageError).toHaveBeenCalledWith(expect.anything(), "curator", expect.any(Error));
-		expect(mockAgents.runDropper).toHaveBeenCalledTimes(1);
+		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_OBSERVATIONS_DROPPED, {
+			observationIds: [obsA.id],
+			coversUpToId: "raw-1",
+		});
 	});
 
 	it("re-validates curator edits against concurrent main-model edits before persisting (D-28)", () => {
@@ -1751,6 +1820,5 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 		await runLaunchedWork();
 
 		expect(pi.appendEntry).not.toHaveBeenCalledWith(AMNESIA_WORKING_CONTEXT_UPDATED, expect.anything());
-		expect(mockAgents.runDropper).not.toHaveBeenCalled();
 	});
 });

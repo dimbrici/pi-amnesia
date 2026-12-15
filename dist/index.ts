@@ -45,7 +45,7 @@ function estimateEntryTokens(entry) {
   return 0;
 }
 
-// src/agents/dropper/pool.ts
+// src/agents/reflector/pool.ts
 function observationTokenSum(observations) {
   return observations.reduce((sum, observation) => sum + observationLineTokenCount(observation), 0);
 }
@@ -735,16 +735,6 @@ function latestCoverageMarkerId(entries, customType) {
   }
   return latestMarkerId;
 }
-function earlierCoverageMarkerId(entries, firstId, secondId) {
-  if (!firstId) return secondId;
-  if (!secondId) return firstId;
-  const idToIndex = entryIndexById(entries);
-  const firstIndex = idToIndex.get(firstId);
-  const secondIndex = idToIndex.get(secondId);
-  if (firstIndex === void 0) return secondIndex === void 0 ? void 0 : secondId;
-  if (secondIndex === void 0) return firstId;
-  return firstIndex <= secondIndex ? firstId : secondId;
-}
 function rawTokensAfterIndex(entries, index) {
   let total = 0;
   for (let i = Math.max(0, index + 1); i < entries.length; i++) {
@@ -1385,10 +1375,10 @@ function pick(records, line, budget, from, priorityIndices) {
   indexes.sort((a, b) => a - b);
   return { kept: indexes.map((i) => records[i]), tokens };
 }
-function reflectionPriorityIndices(reflections, priorityIds) {
+function priorityIndicesById(records, priorityIds) {
   if (!priorityIds || priorityIds.length === 0) return void 0;
   const indexById = /* @__PURE__ */ new Map();
-  for (let i = 0; i < reflections.length; i++) indexById.set(reflections[i].id, i);
+  for (let i = 0; i < records.length; i++) indexById.set(records[i].id, i);
   const indices = [];
   const seen = /* @__PURE__ */ new Set();
   for (const id of priorityIds) {
@@ -1399,21 +1389,50 @@ function reflectionPriorityIndices(reflections, priorityIds) {
   }
   return indices;
 }
+function pruningPriorityIndices(observations, maxTokens, candidateIds) {
+  if (!candidateIds?.size) return void 0;
+  const covered = observations.filter((observation) => candidateIds.has(observation.id));
+  const oldest = pick(covered, observationToSummaryLine, Math.floor(maxTokens / 8), "oldest");
+  return priorityIndicesById(
+    observations,
+    oldest.kept.map((observation) => observation.id)
+  );
+}
+function pruningReflectionIds(reflections, observations, observationPriority) {
+  if (!observationPriority) return [];
+  const ids = new Set(observationPriority.map((index) => observations[index].id));
+  return reflections.filter((reflection) => reflection.supportingObservationIds.some((id) => ids.has(id))).map((reflection) => reflection.id);
+}
 function boundWorkerMemory(reflections, observations, maxTokens, options = {}) {
   if (!Number.isFinite(maxTokens) || maxTokens <= 0) {
     return { reflections, observations, omittedReflections: 0, omittedObservations: 0 };
   }
-  const from = options.observationsFrom ?? "newest";
-  const priorityIndices = reflectionPriorityIndices(reflections, options.priorityReflectionIds);
-  const reserved = pick(observations, observationToSummaryLine, Math.floor(maxTokens / 2), from);
+  const observationPriority = pruningPriorityIndices(observations, maxTokens, options.pruningCandidateIds);
+  const reflectionPriority = priorityIndicesById(reflections, [
+    ...options.priorityReflectionIds ?? [],
+    ...pruningReflectionIds(reflections, observations, observationPriority)
+  ]);
+  const reserved = pick(
+    observations,
+    observationToSummaryLine,
+    Math.floor(maxTokens / 2),
+    "newest",
+    observationPriority
+  );
   const keptReflections = pick(
     reflections,
     reflectionToSummaryLine,
     maxTokens - reserved.tokens,
     "newest",
-    priorityIndices
+    reflectionPriority
   );
-  const keptObservations = pick(observations, observationToSummaryLine, maxTokens - keptReflections.tokens, from);
+  const keptObservations = pick(
+    observations,
+    observationToSummaryLine,
+    maxTokens - keptReflections.tokens,
+    "newest",
+    observationPriority
+  );
   return {
     reflections: keptReflections.kept,
     observations: keptObservations.kept,
@@ -2265,7 +2284,6 @@ function formatLastErrorLines(runtime) {
   if (runtime.lastObserverError) items.push(`Observer: ${runtime.lastObserverError}`);
   if (runtime.lastReflectorError) items.push(`Reflector: ${runtime.lastReflectorError}`);
   if (runtime.lastCuratorError) items.push(`Curator: ${runtime.lastCuratorError}`);
-  if (runtime.lastDropperError) items.push(`Dropper: ${runtime.lastDropperError}`);
   return formatTitledSection("Last error", items);
 }
 function formatWorkingContextStatusLine(entries) {
@@ -2830,7 +2848,7 @@ Relevance levels (pick one per observation; this field drives future dropping):
 - critical: user assertions about identity, role, or persistent preferences; explicit corrections ("no, don't do X"); concrete completions that future runs MUST NOT redo. These are highest-resistance, load-bearing observations and require the strongest evidence before leaving active memory. Why this matters: if a "critical" item is lost, the assistant may redo finished work, contradict a correction, or misrepresent who the user is.
 - high: non-trivial technical decisions, architectural direction, unresolved blockers, key constraints. Worth keeping across many compactions.
 - medium: task-level context that helps within the current work but isn't durable. The default when you are unsure between medium and high.
-- low: routine tool-call acks, repetitive status updates, content trivially re-derivable from recent messages. The dropper will drop these first.
+- low: routine tool-call acks, repetitive status updates, content trivially re-derivable from recent messages. These are the lowest priority to keep.
 
 Do NOT default to "critical" or "high". Most observations are medium or low. Reserve "critical" for things that would cause real damage if forgotten.
 
@@ -3231,15 +3249,10 @@ async function runCurator(args) {
   return acceptedEdits.length > 0 ? acceptedEdits : void 0;
 }
 
-// src/agents/dropper/agent.ts
+// src/agents/reflector/agent.ts
 import { Type as Type3 } from "typebox";
 
-// src/agents/dropper/coverage.ts
-var REFLECTION_COVERAGE_DROP_RANK = {
-  strong: 0,
-  partial: 1,
-  none: 2
-};
+// src/agents/reflector/coverage.ts
 function reflectionSupportCounts(reflections) {
   const counts = /* @__PURE__ */ new Map();
   for (const reflection of reflections) {
@@ -3255,10 +3268,12 @@ function reflectionCoverageTierForCount(count) {
 }
 function reflectionCoverageMap(observations, reflections) {
   const counts = reflectionSupportCounts(reflections);
-  return new Map(observations.map((observation) => [
-    observation.id,
-    reflectionCoverageTierForCount(counts.get(observation.id) ?? 0)
-  ]));
+  return new Map(
+    observations.map((observation) => [
+      observation.id,
+      reflectionCoverageTierForCount(counts.get(observation.id) ?? 0)
+    ])
+  );
 }
 function emptyCoverageBucket() {
   return {
@@ -3285,14 +3300,6 @@ function summarizeCoverageByRelevance(observations, coverageById) {
   }
   return summary;
 }
-function summarizeCoverageByRelevanceForIds(ids, observations, coverageById) {
-  const byId = new Map(observations.map((observation) => [observation.id, observation]));
-  const selected = ids.flatMap((id) => {
-    const observation = byId.get(id);
-    return observation ? [observation] : [];
-  });
-  return summarizeCoverageByRelevance(selected, coverageById);
-}
 function emptyCoverageTransitionSummaryByRelevance() {
   return {
     low: {},
@@ -3315,291 +3322,9 @@ function summarizeCoverageTransitionsByRelevance(observations, beforeCoverageByI
   }
   return summary;
 }
-function observationToDropperLine(observation, coverage) {
-  return `[${observation.id}] ${observation.timestamp} [${observation.relevance}] [coverage: ${coverage}] ${observation.content}`;
-}
 function coverageTierForObservation(observation, coverageById) {
   return coverageById.get(observation.id) ?? "none";
 }
-
-// src/agents/dropper/prompts.ts
-var DROPPER_SYSTEM = `You are the dropper agent for a coding assistant.
-
-These records are the ONLY information the assistant will have about past interactions once the raw conversation is compacted out of context. Dropping the wrong observation can make future work repeat, contradict, or misremember the user. Take this seriously.
-
-Your job is to identify only the safest active observations to remove from compacted memory by calling drop_observations with their ids. Default action is KEEP. When uncertain, keep the observation.
-
-Active-memory framing. Dropping an observation removes it from active compacted memory; it does not erase the ledger history or source evidence. Still, future compressed context will no longer show the observation, so only drop it when its durable meaning is safely captured elsewhere or it is genuinely low-signal and carries no unique future value.
-
-The user message includes the active observation pool target and "Maximum drops allowed this run". The maximum is a hard upper bound sized to move the pool toward the target if every proposed drop is clearly safe. It is not a target. Do not try to fill it. Drop fewer or none when fewer observations are safely removable. When the active pool is far over target, make a thorough pass over safe candidates rather than stopping after a few obvious examples.
-
-What to drop, in priority order:
-- Redundant observations whose durable meaning is already captured by current reflections with equivalent fidelity.
-- Superseded observations where a later observation clearly replaces the older state.
-- Repeated routine tool acknowledgements or low-signal progress updates that do not carry decisions, constraints, exact errors, or user-specific facts.
-- Older observations that no longer carry working context and are covered by a reflection or a newer observation.
-
-Age-gradient rule. Recent observations carry working context the assistant may still need; older observations have usually been summarized elsewhere or are no longer load-bearing. Prefer older safe drops before newer working context, but age alone is not enough to drop important or uniquely load-bearing observations.
-
-Reflection coverage guidance. Each observation line includes [coverage: none|partial|strong]. Coverage is evidence, not an automatic decision:
-- none: no current reflection cites this observation id. Be cautious, especially for high or critical observations.
-- partial: one current reflection cites this observation id. Compare the observation to the reflection before dropping.
-- strong: two or more current reflections cite this observation id. This is stronger evidence that the durable meaning is preserved, but you must still keep uniquely load-bearing or uncertain observations.
-
-Relevance guidance. Relevance is importance/resistance, not an absolute keep/drop lock:
-- low: consider first, but drop only when it carries no unique detail, decision, state, error, identifier, or user-specific fact.
-- medium: drop when redundant with reflections or other observations, or when the work state is clearly obsolete.
-- high: drop only when clearly superseded or already captured by a reflection with equivalent fidelity.
-- critical: highest importance and strongest resistance. Do not drop fresh or uniquely load-bearing critical observations. Critical observations may be dropped only with strong semantic evidence such as age plus partial/strong reflection coverage, supersession by newer memory, redundancy, or clear obsolescence.
-
-User assertions and concrete completions must be preserved unless a current reflection or newer observation preserves the exact assertion/completion and its important details with equivalent fidelity.
-
-Preservation floor. Regardless of relevance label, budget pressure, coverage, or age, do not drop observations that uniquely carry any of the following:
-- User preferences, constraints, corrections, or identity/role facts.
-- Concrete completions that future runs must not redo.
-- Named identifiers, file paths, function names, package names, tickets, commit SHAs, handles, or exact commands.
-- Exact error messages, diagnostic output, or test failure names.
-- Architectural or technical decisions and their rationale.
-- Dates of specific events, deadlines, meetings, migrations, or incidents.
-- Current unresolved blockers, TODOs, partial work, or decisions waiting on the user.
-- Non-standard user terminology or unusual phrasing needed for future recognition.
-
-What you cannot do:
-- You cannot merge observations.
-- You cannot rewrite or edit observations.
-- You cannot add new observations or reflections.
-- You can only call drop_observations with ids from the current observations list.
-
-Do not force drops you do not believe in. If no observations are safe to drop, do not call the tool and reply briefly. Hitting the budget or maximum count is less important than preserving load-bearing memory.`;
-
-// src/agents/dropper/agent.ts
-var DropperStreamError = class extends WorkerStreamError {
-  constructor(stopReason, errorMessage) {
-    super("dropper", stopReason, errorMessage);
-    this.name = "DropperStreamError";
-  }
-};
-var RELEVANCE_DROP_RANK = {
-  low: 0,
-  medium: 1,
-  high: 2,
-  critical: 3
-};
-var DropObservationsSchema = Type3.Object({
-  ids: Type3.Array(Type3.String({ minLength: 1 }), { minItems: 1 }),
-  reason: Type3.Optional(Type3.String())
-});
-function relevanceCounts(observations) {
-  return observations.reduce(
-    (counts, observation) => {
-      counts[observation.relevance]++;
-      return counts;
-    },
-    { low: 0, medium: 0, high: 0, critical: 0 }
-  );
-}
-function timestampRank(timestamp) {
-  const parsed = Date.parse(timestamp);
-  return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
-}
-function selectDropCandidates(ids, observations, maxDrops, reflections = []) {
-  if (maxDrops <= 0 || ids.length === 0) return [];
-  const byId = new Map(observations.map((observation) => [observation.id, observation]));
-  const coverageById = reflectionCoverageMap(observations, reflections);
-  const firstProposalIndex = /* @__PURE__ */ new Map();
-  for (let i = 0; i < ids.length; i++) {
-    const id = ids[i];
-    if (!firstProposalIndex.has(id)) firstProposalIndex.set(id, i);
-  }
-  return Array.from(firstProposalIndex.entries()).map(([id, index]) => ({ id, index, observation: byId.get(id) })).filter(
-    (candidate) => candidate.observation !== void 0
-  ).sort((a, b) => {
-    const coverageDelta = REFLECTION_COVERAGE_DROP_RANK[coverageTierForObservation(a.observation, coverageById)] - REFLECTION_COVERAGE_DROP_RANK[coverageTierForObservation(b.observation, coverageById)];
-    const relevanceDelta = RELEVANCE_DROP_RANK[a.observation.relevance] - RELEVANCE_DROP_RANK[b.observation.relevance];
-    const ageDelta = timestampRank(a.observation.timestamp) - timestampRank(b.observation.timestamp);
-    return coverageDelta || relevanceDelta || ageDelta || a.index - b.index;
-  }).slice(0, maxDrops).map((candidate) => candidate.id);
-}
-function recordDropperBatch(options) {
-  const { ids, allowed, proposed, proposedDropIds } = options;
-  const seenInRequest = /* @__PURE__ */ new Set();
-  const counts = {
-    added: 0,
-    missingIdsCount: 0,
-    criticalCandidateIdsCount: 0,
-    duplicateInRequestCount: 0,
-    duplicateInRunCount: 0
-  };
-  for (const id of ids) {
-    const observation = allowed.get(id);
-    if (!observation) {
-      counts.missingIdsCount++;
-      continue;
-    }
-    if (seenInRequest.has(id)) {
-      counts.duplicateInRequestCount++;
-      continue;
-    }
-    seenInRequest.add(id);
-    if (proposed.has(id)) {
-      counts.duplicateInRunCount++;
-      continue;
-    }
-    proposed.add(id);
-    proposedDropIds.push(id);
-    if (observation.relevance === "critical") counts.criticalCandidateIdsCount++;
-    counts.added++;
-  }
-  return counts;
-}
-function buildDropObservationsTool(options) {
-  const { allowed, proposed, proposedDropIds, maxDropsAllowed, stats } = options;
-  return {
-    name: "drop_observations",
-    label: "Drop observations",
-    description: "Propose active observation ids that are safe to remove from compacted memory.",
-    parameters: DropObservationsSchema,
-    execute: async (_id, params) => {
-      stats.toolCallCount++;
-      stats.rawRequestedIdsCount += params.ids.length;
-      const batch = recordDropperBatch({ ids: params.ids, allowed, proposed, proposedDropIds });
-      stats.missingIdsCount += batch.missingIdsCount;
-      stats.criticalCandidateIdsCount += batch.criticalCandidateIdsCount;
-      stats.duplicateInRequestCount += batch.duplicateInRequestCount;
-      stats.duplicateInRunCount += batch.duplicateInRunCount;
-      agentLog("dropper.tool_call", {
-        toolCallCount: stats.toolCallCount,
-        rawRequestedIdsCount: params.ids.length,
-        acceptedIdsCount: batch.added,
-        missingIdsCount: batch.missingIdsCount,
-        criticalCandidateIdsCount: batch.criticalCandidateIdsCount,
-        duplicateInRequestCount: batch.duplicateInRequestCount,
-        duplicateInRunCount: batch.duplicateInRunCount,
-        totalCandidates: proposedDropIds.length,
-        maxDropsAllowed
-      });
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Queued ${batch.added} drop ${pluralize(batch.added, "candidate")}. Candidates this run: ${proposedDropIds.length}. Maximum drops allowed: ${maxDropsAllowed}.`
-          }
-        ],
-        details: { added: batch.added, totalCandidates: proposedDropIds.length, maxDropsAllowed }
-      };
-    }
-  };
-}
-function buildDropperUserPrompt(options) {
-  const {
-    reflections,
-    observations,
-    coverageById,
-    observationTokens,
-    targetTokens,
-    fullness,
-    tokensOverTarget,
-    maxDropsAllowed
-  } = options;
-  const fullnessPercent = Math.round(fullness * 100);
-  const reflectionLines = joinOrEmpty(reflections.map(reflectionToSummaryLine));
-  const observationLines = joinOrEmpty(
-    observations.map(
-      (observation) => observationToDropperLine(observation, coverageTierForObservation(observation, coverageById))
-    )
-  );
-  return `CURRENT REFLECTIONS:
-${reflectionLines}
-
-CURRENT OBSERVATIONS:
-${observationLines}
-
-Active observation pool: ~${observationTokens.toLocaleString()} tokens; target: ~${targetTokens.toLocaleString()} tokens; fullness against target: ~${fullnessPercent.toLocaleString()}%; over target by ~${tokensOverTarget.toLocaleString()} tokens.
-Maximum drops allowed this run: ${maxDropsAllowed.toLocaleString()} ${pluralize(maxDropsAllowed, "observation")}. This maximum is sized to move the active pool toward the target if every proposed drop is clearly safe.
-This maximum is a hard upper bound, not a target. Drop fewer or none if fewer observations are clearly safe.`;
-}
-function classifyDropperReason(droppedCount, toolCallCount, candidateCount) {
-  if (droppedCount > 0) return "selected_nonempty";
-  if (toolCallCount === 0) return "no_tool_call";
-  return candidateCount === 0 ? "all_filtered" : "selected_empty";
-}
-async function runDropper(args) {
-  const { reflections, observations, targetTokens } = args;
-  if (observations.length === 0) return void 0;
-  const metrics = observationPoolMetrics(observations, targetTokens);
-  const { observationTokens, fullness, tokensOverTarget, maxDropsAllowed } = metrics;
-  const coverageById = reflectionCoverageMap(observations, reflections);
-  agentLog("dropper.agent_start", {
-    activeObservationCount: observations.length,
-    reflectionCount: reflections.length,
-    observationTokens,
-    targetTokens,
-    tokensOverTarget,
-    fullness,
-    maxDropsAllowed,
-    relevanceCounts: relevanceCounts(observations),
-    coverageSummaryByRelevance: summarizeCoverageByRelevance(observations, coverageById)
-  });
-  if (maxDropsAllowed <= 0) {
-    agentLog("dropper.result", {
-      reason: "not_over_target",
-      toolCallCount: 0,
-      rawRequestedIdsCount: 0,
-      acceptedCandidateCount: 0,
-      selectedDropsCount: 0,
-      selectedDropTokens: 0,
-      selectedCoverageSummaryByRelevance: summarizeCoverageByRelevanceForIds([], observations, coverageById),
-      maxDropsAllowed
-    });
-    return void 0;
-  }
-  const proposedDropIds = [];
-  const proposed = /* @__PURE__ */ new Set();
-  const allowed = new Map(observations.map((observation) => [observation.id, observation]));
-  const stats = {
-    toolCallCount: 0,
-    rawRequestedIdsCount: 0,
-    missingIdsCount: 0,
-    criticalCandidateIdsCount: 0,
-    duplicateInRequestCount: 0,
-    duplicateInRunCount: 0
-  };
-  const tool = buildDropObservationsTool({ allowed, proposed, proposedDropIds, maxDropsAllowed, stats });
-  const { streamError } = await runWorkerLoop({
-    agentName: "dropper",
-    systemPrompt: DROPPER_SYSTEM,
-    userText: buildDropperUserPrompt({
-      reflections,
-      observations,
-      coverageById,
-      observationTokens,
-      targetTokens,
-      fullness,
-      tokensOverTarget,
-      maxDropsAllowed
-    }),
-    tool,
-    args
-  });
-  const droppedIds = selectDropCandidates(proposedDropIds, observations, maxDropsAllowed, reflections);
-  if (droppedIds.length === 0 && streamError) {
-    throw new DropperStreamError(streamError.stopReason, streamError.errorMessage);
-  }
-  const selectedDropTokens = droppedIds.reduce((sum, id) => sum + (allowed.get(id)?.tokenCount ?? 0), 0);
-  agentLog("dropper.result", {
-    reason: classifyDropperReason(droppedIds.length, stats.toolCallCount, proposedDropIds.length),
-    ...stats,
-    acceptedCandidateCount: proposedDropIds.length,
-    selectedDropsCount: droppedIds.length,
-    selectedDropTokens,
-    selectedCoverageSummaryByRelevance: summarizeCoverageByRelevanceForIds(droppedIds, observations, coverageById),
-    maxDropsAllowed
-  });
-  return droppedIds.length > 0 ? droppedIds : void 0;
-}
-
-// src/agents/reflector/agent.ts
-import { Type as Type4 } from "typebox";
 
 // src/agents/reflector/prompts.ts
 var REFLECTOR_SYSTEM = `You are the reflection agent for a coding assistant.
@@ -3647,9 +3372,9 @@ Focus on:
 Support ids and coverage stewardship:
 - Every reflection must include supportingObservationIds from the current observations list.
 - First decide whether the reflection content passes the durable-value bar. Then audit support ids for that already-worthy reflection.
-- supportingObservationIds are a coverage/provenance set and downstream dropper coverage evidence: include all current observation ids whose durable meaning is preserved by the reflection with equivalent fidelity and can later be treated as redundant active-memory detail.
-- supportingObservationIds are not a checklist to cover every observation. Do not add ids merely to improve coverage counts, maximize support ids, maximize strong coverage, or unlock the dropper.
-- False or inflated support ids can cause unsafe downstream dropper pruning, including removal of high-resistance active observations whose meaning was not actually preserved.
+- supportingObservationIds are a coverage/provenance set and pruning evidence: include all current observation ids whose durable meaning is preserved by the reflection with equivalent fidelity and can later be treated as redundant active-memory detail.
+- supportingObservationIds are not a checklist to cover every observation. Do not add ids merely to improve coverage counts, maximize support ids, maximize strong coverage, or enable pruning.
+- False or inflated support ids can cause unsafe pruning, including removal of high-resistance active observations whose meaning was not actually preserved.
 - Include additional observation ids only when the reflection preserves their durable meaning with equivalent fidelity.
 - Leave observations unsupported when their details are still active working state, too specific to compress safely, or not yet durable enough.
 - Do not include observations whose unique exact detail, current task state, user correction, user constraint, or concrete completion is not captured by the reflection.
@@ -3683,6 +3408,13 @@ Examples:
 - GOOD: User prefers short answers without generic summaries.
 - ZERO REFLECTIONS: The only new observations are files inspected, commands run, failed attempts, partial implementation, transient debugging, or current working state with no durable conclusion yet.
 - ZERO REFLECTIONS: The only new observations are routine command outputs, transient debugging attempts, or partial work with no durable conclusion yet.`;
+var REFLECTOR_PRUNING_SYSTEM = `
+
+Observation pruning:
+- When the user message gives a maximum drop count, you may propose dropObservationIds in record_reflections alongside new reflections. The maximum is a hard limit. Omit the list if nothing is clearly safe to remove.
+- Propose only ids shown in CURRENT OBSERVATIONS whose durable meaning is preserved with equivalent fidelity by a current reflection that will remain active or a new reflection you record. Do not rely on a reflection you are replacing or retracting.
+- Prefer older redundant observations. Keep recent working evidence and observations with unique user assertions, decisions, exact commands, identifiers, errors, dates, unresolved work, or rationale. A support id alone is insufficient if those details would be lost.
+- Keep any observation you are unsure about. The ledger retains the original observation for recall, but it will disappear from active memory after a drop.`;
 
 // src/agents/reflector/agent.ts
 var ReflectorStreamError = class extends WorkerStreamError {
@@ -3691,19 +3423,19 @@ var ReflectorStreamError = class extends WorkerStreamError {
     this.name = "ReflectorStreamError";
   }
 };
-var RecordReflectionsSchema = Type4.Object({
-  reflections: Type4.Optional(
-    Type4.Array(
-      Type4.Object({
-        content: Type4.String({ minLength: 1 }),
-        supportingObservationIds: Type4.Array(Type4.String({ minLength: 1 }), { minItems: 1 }),
-        supersedes: Type4.Optional(
-          Type4.Array(Type4.String({ minLength: 1 }), {
+var RecordReflectionsSchema = Type3.Object({
+  reflections: Type3.Optional(
+    Type3.Array(
+      Type3.Object({
+        content: Type3.String({ minLength: 1 }),
+        supportingObservationIds: Type3.Array(Type3.String({ minLength: 1 }), { minItems: 1 }),
+        supersedes: Type3.Optional(
+          Type3.Array(Type3.String({ minLength: 1 }), {
             description: "Existing reflection ids replaced or refined by this reflection. Use only ids from CURRENT REFLECTIONS."
           })
         ),
-        supersessionReason: Type4.Optional(
-          Type4.String({
+        supersessionReason: Type3.Optional(
+          Type3.String({
             minLength: 1,
             description: "Brief reason why the listed existing reflections are superseded."
           })
@@ -3711,16 +3443,21 @@ var RecordReflectionsSchema = Type4.Object({
       })
     )
   ),
-  retractions: Type4.Optional(
-    Type4.Array(
-      Type4.Object({
-        reflectionId: Type4.String({ minLength: 1 }),
-        reason: Type4.Optional(Type4.String({ minLength: 1 }))
+  retractions: Type3.Optional(
+    Type3.Array(
+      Type3.Object({
+        reflectionId: Type3.String({ minLength: 1 }),
+        reason: Type3.Optional(Type3.String({ minLength: 1 }))
       }),
       {
         description: "Existing reflection ids from CURRENT REFLECTIONS that are no longer true or no longer relevant and need no replacement."
       }
     )
+  ),
+  dropObservationIds: Type3.Optional(
+    Type3.Array(Type3.String({ minLength: 1 }), {
+      description: "When pruning is enabled, propose observation ids whose durable meaning is preserved by a surviving reflection."
+    })
   )
 });
 function observationToReflectorLine(observation, coverage) {
@@ -3843,7 +3580,15 @@ function recordReflectionBatch(options) {
   return { added, duplicates, rejected, superseded, rejectedSupersessions };
 }
 function buildRecordReflectionsTool(options) {
-  const { allowedObservationIds, existingReflectionIds, accumulated, supersessionsById, observationsById, stats } = options;
+  const {
+    allowedObservationIds,
+    existingReflectionIds,
+    accumulated,
+    supersessionsById,
+    observationsById,
+    proposedObservationDrops,
+    stats
+  } = options;
   return {
     name: "record_reflections",
     label: "Record reflections",
@@ -3865,6 +3610,9 @@ function buildRecordReflectionsTool(options) {
         existingReflectionIds,
         supersessionsById
       });
+      for (const id of params.dropObservationIds ?? []) {
+        if (observationsById.has(id)) proposedObservationDrops.add(id);
+      }
       stats.acceptedReflectionCount += batch.added;
       stats.duplicateReflectionCount += batch.duplicates;
       stats.rejectedReflectionCount += batch.rejected;
@@ -3890,27 +3638,37 @@ function buildRecordReflectionsTool(options) {
     }
   };
 }
-function buildReflectorUserPrompt(reflections, observations, coverageById) {
+function buildReflectorUserPrompt(reflections, observations, coverageById, maxObservationDrops) {
   const reflectionLines = joinOrEmpty(reflections.map(reflectionToSummaryLine));
   const observationLines = joinOrEmpty(
     observations.map(
       (observation) => observationToReflectorLine(observation, coverageTierForObservation(observation, coverageById))
     )
   );
+  const pruning = maxObservationDrops > 0 ? `
+The active observation pool is over target. Maximum drops allowed this run: ${maxObservationDrops}. Propose safe drops alongside new reflections.` : "";
   return `CURRENT REFLECTIONS:
 ${reflectionLines}
 
 CURRENT OBSERVATIONS:
 ${observationLines}
 
-Crystallize any missing durable facts or patterns into new reflections. If nothing is stable enough, do not call the tool.`;
+Crystallize any missing durable facts or patterns into new reflections. If nothing is stable enough, do not call the tool.${pruning}`;
 }
 function classifyReflectorReason(acceptedCount, toolCallCount) {
   if (acceptedCount > 0) return "accepted_nonempty";
   return toolCallCount === 0 ? "no_tool_call" : "all_filtered";
 }
+function completedReflectorResult(reflections, supersessions, proposedObservationDrops, allowPruning) {
+  if (reflections.length === 0 && supersessions.length === 0) return void 0;
+  const result = { reflections, supersessions };
+  if (allowPruning && reflections.length > 0 && proposedObservationDrops.size > 0) {
+    result.proposedObservationDropIds = [...proposedObservationDrops];
+  }
+  return result;
+}
 async function runReflector(args) {
-  const { reflections, observations } = args;
+  const { reflections, observations, maxObservationDrops = 0 } = args;
   if (observations.length === 0) return void 0;
   const coverageById = reflectionCoverageMap(observations, reflections);
   agentLog("reflector.agent_start", {
@@ -3921,6 +3679,7 @@ async function runReflector(args) {
   const accumulated = /* @__PURE__ */ new Map();
   const supersessionsById = /* @__PURE__ */ new Map();
   const observationsById = new Map(observations.map((observation) => [observation.id, observation]));
+  const proposedObservationDrops = /* @__PURE__ */ new Set();
   const stats = {
     toolCallCount: 0,
     rawProposedReflectionCount: 0,
@@ -3936,12 +3695,13 @@ async function runReflector(args) {
     accumulated,
     supersessionsById,
     observationsById,
+    proposedObservationDrops,
     stats
   });
   const { streamError } = await runWorkerLoop({
     agentName: "reflector",
-    systemPrompt: REFLECTOR_SYSTEM,
-    userText: buildReflectorUserPrompt(reflections, observations, coverageById),
+    systemPrompt: maxObservationDrops > 0 ? REFLECTOR_SYSTEM + REFLECTOR_PRUNING_SYSTEM : REFLECTOR_SYSTEM,
+    userText: buildReflectorUserPrompt(reflections, observations, coverageById, maxObservationDrops),
     tool,
     args
   });
@@ -3963,7 +3723,35 @@ async function runReflector(args) {
       afterCoverageById
     )
   });
-  return totalAccepted > 0 ? { reflections: acceptedReflections, supersessions: acceptedSupersessions } : void 0;
+  return completedReflectorResult(
+    acceptedReflections,
+    acceptedSupersessions,
+    proposedObservationDrops,
+    maxObservationDrops > 0 && !streamError
+  );
+}
+
+// src/agents/reflector/pruning.ts
+var RELEVANCE_RANK = {
+  low: 0,
+  medium: 1,
+  high: 2,
+  critical: 3
+};
+function timestampRank(timestamp) {
+  const parsed = Date.parse(timestamp);
+  return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+}
+function selectDropCandidates(proposedIds, observations, maxDrops, reflections) {
+  const byId = new Map(observations.map((observation) => [observation.id, observation]));
+  const supportCounts = reflectionSupportCounts(reflections);
+  return [...new Set(proposedIds)].flatMap((id) => {
+    const observation = byId.get(id);
+    const supportCount = supportCounts.get(id);
+    return observation && supportCount ? [{ observation, coverage: Math.min(supportCount, 2) }] : [];
+  }).sort(
+    (a, b) => b.coverage - a.coverage || RELEVANCE_RANK[a.observation.relevance] - RELEVANCE_RANK[b.observation.relevance] || timestampRank(a.observation.timestamp) - timestampRank(b.observation.timestamp)
+  ).slice(0, Math.max(0, maxDrops)).map(({ observation }) => observation.id);
 }
 
 // src/hooks/consolidation-trigger.ts
@@ -3972,16 +3760,6 @@ function sourceEntriesAfter(entries, index) {
 }
 function appendEntry(pi, customType, data) {
   pi.appendEntry(customType, data);
-}
-function mergeReflections(existing, additional) {
-  const seen = new Set(existing.map((reflection) => reflection.id));
-  const merged = [...existing];
-  for (const reflection of additional) {
-    if (seen.has(reflection.id)) continue;
-    seen.add(reflection.id);
-    merged.push(reflection);
-  }
-  return merged;
 }
 function realContextTokens(ctx) {
   const usage = typeof ctx.getContextUsage === "function" ? ctx.getContextUsage() : void 0;
@@ -4237,27 +4015,9 @@ async function runConsolidationPipeline(pi, runtime, ctx) {
     "reflector",
     () => runReflectorStage(pi, runtime, ctx, resolver)
   );
-  if (!reflector.ok || reflector.value.outcome === "abort") return;
-  const curator = await runGuardedStage(
-    runtime,
-    ctx,
-    "curator",
-    () => runCuratorStage(pi, runtime, ctx, resolver, reflector.value.effectiveReflectionCoverageId)
-  );
-  if (wasAborted(runtime) || curator.ok && curator.value === "abort") return;
-  await runGuardedStage(
-    runtime,
-    ctx,
-    "dropper",
-    () => runDropperStage(
-      pi,
-      runtime,
-      ctx,
-      resolver,
-      reflector.value.sameRunReflections,
-      reflector.value.effectiveReflectionCoverageId
-    )
-  );
+  if (!reflector.ok || !reflector.value) return;
+  const coversUpToId = reflector.value;
+  await runGuardedStage(runtime, ctx, "curator", () => runCuratorStage(pi, runtime, ctx, resolver, coversUpToId));
 }
 async function resolveStageModel(runtime, resolver, stage) {
   const resolved = await resolver.resolve(stage);
@@ -4477,25 +4237,22 @@ function persistReflectorResult(pi, result, coversUpToId) {
   }
   return { recordedReflections, supersededCount, coversUpToId };
 }
-function unreflectedObservations(folded) {
-  const cited = /* @__PURE__ */ new Set();
-  for (const reflection of folded.activeReflections) {
-    for (const id of reflection.supportingObservationIds) cited.add(id);
-  }
+function selectReflectorMemory(runtime, folded, contextWindow, includePruningCandidates = false) {
+  const cited = reflectionSupportCounts(folded.activeReflections);
   const unreflected = folded.activeObservations.filter((observation) => !cited.has(observation.id));
-  return unreflected.length > 0 ? unreflected : folded.activeObservations;
-}
-function selectReflectorMemory(runtime, folded, contextWindow) {
-  const related = rankRelatedReflections(folded.activeReflections, unreflectedObservations(folded));
+  const related = rankRelatedReflections(
+    folded.activeReflections,
+    unreflected.length > 0 ? unreflected : folded.activeObservations
+  );
   const priorityReflectionIds = related.map((reflection) => reflection.id);
   return boundWorkerMemory(
     folded.activeReflections,
     folded.activeObservations,
     resolveWorkerMemoryMaxTokens(runtime.config, contextWindow),
-    { priorityReflectionIds }
+    { priorityReflectionIds, pruningCandidateIds: includePruningCandidates ? new Set(cited.keys()) : void 0 }
   );
 }
-function invokeReflectorWorker(runtime, ctx, resolved, resolver, folded) {
+function invokeReflectorWorker(runtime, ctx, resolved, resolver, folded, maxObservationDrops) {
   return runStageWithFallback(
     ctx,
     "reflector",
@@ -4505,7 +4262,8 @@ function invokeReflectorWorker(runtime, ctx, resolved, resolver, folded) {
       const reflectorMemory = selectReflectorMemory(
         runtime,
         folded,
-        worker.model.contextWindow
+        worker.model.contextWindow,
+        maxObservationDrops > 0
       );
       return runReflector({
         model: worker.model,
@@ -4514,6 +4272,7 @@ function invokeReflectorWorker(runtime, ctx, resolved, resolver, folded) {
         env: worker.env,
         reflections: reflectorMemory.reflections,
         observations: reflectorMemory.observations,
+        maxObservationDrops,
         maxTurns: runtime.config.agentMaxTurns,
         maxOutputTokens: runtime.config.agentMaxTokens,
         signal: consolidationSignal(runtime),
@@ -4523,6 +4282,50 @@ function invokeReflectorWorker(runtime, ctx, resolved, resolver, folded) {
     },
     consolidationSignal(runtime)
   );
+}
+function persistReflectorDrops(pi, entries, proposedIds, coversUpToId, targetTokens, maxProposedDrops) {
+  const ledger = foldLedger(entries);
+  const projection = fullProjection(entries, coversUpToId);
+  const activeReflections = new Set(ledger.activeReflections);
+  const eligibleReflections = projection.reflections.filter((reflection) => activeReflections.has(reflection));
+  const eligibleObservations = projection.observations.filter(
+    (observation) => !ledger.droppedObservationIds.has(observation.id)
+  );
+  const { maxDropsAllowed } = observationPoolMetrics(ledger.activeObservations, targetTokens);
+  const droppedIds = selectDropCandidates(
+    proposedIds,
+    eligibleObservations,
+    Math.min(maxDropsAllowed, maxProposedDrops),
+    eligibleReflections
+  );
+  const data = buildObservationsDroppedData(droppedIds, coversUpToId);
+  if (data) appendEntry(pi, AMNESIA_OBSERVATIONS_DROPPED, data);
+  debugLog("reflector.drops", {
+    proposedCount: proposedIds.length,
+    appendedCount: droppedIds.length,
+    coversUpToId
+  });
+}
+function persistBackgroundReflection(options) {
+  const { pi, ctx, result, originalTipId, observationCoverageId, targetTokens, maxDropsAllowed } = options;
+  const latestEntries = ctx.sessionManager.getBranch();
+  if (!latestEntries.some((entry) => entry.id === originalTipId)) {
+    debugLog("reflector.branch_changed", { originalTipId });
+    return void 0;
+  }
+  const persisted = persistReflectorResult(pi, result, observationCoverageId);
+  const proposedIds = result.proposedObservationDropIds;
+  if (maxDropsAllowed > 0 && persisted.recordedReflections.length > 0 && proposedIds?.length) {
+    persistReflectorDrops(
+      pi,
+      ctx.sessionManager.getBranch(),
+      proposedIds,
+      observationCoverageId,
+      targetTokens,
+      maxDropsAllowed
+    );
+  }
+  return persisted.coversUpToId;
 }
 async function runReflectorStage(pi, runtime, ctx, resolver) {
   const entries = ctx.sessionManager.getBranch();
@@ -4532,126 +4335,33 @@ async function runReflectorStage(pi, runtime, ctx, resolver) {
     realContextTokens(ctx),
     observedTokensSinceReflectionCoverage
   );
-  if (reflectionTokens < runtime.config.reflectAfterTokens) return { outcome: "continue", sameRunReflections: [] };
-  const observationCoverageId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
-  if (!observationCoverageId) return { outcome: "continue", sameRunReflections: [] };
-  notifyWorker(runtime, ctx, `Amnesia: reflector running (~${reflectionTokens.toLocaleString()} tokens)`);
-  const resolved = await resolveStageModel(runtime, resolver, "reflector");
-  if (!resolved) return { outcome: "abort", sameRunReflections: [] };
-  const result = await invokeReflectorWorker(runtime, ctx, resolved, resolver, foldLedger(entries));
-  if (wasAborted(runtime)) {
-    debugLog("reflector.aborted", {});
-    return { outcome: "abort", sameRunReflections: [] };
-  }
-  const persisted = persistReflectorResult(pi, result, observationCoverageId);
-  return {
-    outcome: "continue",
-    sameRunReflections: persisted.recordedReflections,
-    effectiveReflectionCoverageId: persisted.coversUpToId
-  };
-}
-function prepareDropperRun(runtime, ctx, sameRunReflections, sameRunReflectionCoverageId) {
-  if (!sameRunReflectionCoverageId || sameRunReflections.length === 0) {
-    debugLog("dropper.waiting_for_reflection", { sameRunReflections: sameRunReflections.length });
-    return void 0;
-  }
-  const entries = ctx.sessionManager.getBranch();
+  if (reflectionTokens < runtime.config.reflectAfterTokens) return void 0;
   const observationCoverageId = latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
   if (!observationCoverageId) return void 0;
+  notifyWorker(runtime, ctx, `Amnesia: reflector running (~${reflectionTokens.toLocaleString()} tokens)`);
+  const resolved = await resolveStageModel(runtime, resolver, "reflector");
+  if (!resolved) return void 0;
   const folded = foldLedger(entries);
-  const metrics = observationPoolMetrics(folded.activeObservations, runtime.config.observationsPoolTargetTokens);
-  if (!metrics.ready) {
-    debugLog("dropper.not_ready", {
-      observationTokens: metrics.observationTokens,
-      targetTokens: metrics.targetTokens,
-      tokensOverTarget: metrics.tokensOverTarget,
-      fullness: metrics.fullness,
-      activeObservationCount: metrics.activeObservationCount,
-      droppableCount: metrics.droppableCount,
-      maxDropsAllowed: metrics.maxDropsAllowed
-    });
-    return void 0;
-  }
-  debugLog("dropper.stage_start", {
-    observationCoverageId,
-    sameRunReflectionCoverageId,
-    sameRunReflectionCount: sameRunReflections.length,
-    activeObservationCount: metrics.activeObservationCount,
-    observationTokens: metrics.observationTokens,
-    targetTokens: metrics.targetTokens,
-    tokensOverTarget: metrics.tokensOverTarget,
-    fullness: metrics.fullness,
-    maxDropsAllowed: metrics.maxDropsAllowed
-  });
-  return { entries, observationCoverageId, sameRunReflectionCoverageId, folded, metrics };
-}
-function invokeDropperWorker(runtime, ctx, resolved, resolver, folded, sameRunReflections) {
-  const reflectionsForDropper = mergeReflections(folded.activeReflections, sameRunReflections);
-  return runStageWithFallback(
-    ctx,
-    "dropper",
-    resolved,
-    resolver,
-    (worker) => {
-      const dropperMemory = boundWorkerMemory(
-        reflectionsForDropper,
-        folded.activeObservations,
-        resolveWorkerMemoryMaxTokens(runtime.config, worker.model.contextWindow),
-        { observationsFrom: "oldest" }
-      );
-      return runDropper({
-        model: worker.model,
-        apiKey: worker.apiKey,
-        headers: worker.headers,
-        env: worker.env,
-        reflections: dropperMemory.reflections,
-        observations: dropperMemory.observations,
-        targetTokens: runtime.config.observationsPoolTargetTokens,
-        maxTurns: runtime.config.agentMaxTurns,
-        maxOutputTokens: runtime.config.agentMaxTokens,
-        signal: consolidationSignal(runtime),
-        thinkingLevel: workerThinkingLevel(runtime, worker),
-        modelRegistry: ctx.modelRegistry
-      });
-    },
-    consolidationSignal(runtime)
-  );
-}
-function appendDropperOutcome(pi, entries, observationCoverageId, sameRunReflectionCoverageId, droppedIds) {
-  const coversUpToId = earlierCoverageMarkerId(entries, observationCoverageId, sameRunReflectionCoverageId);
-  const data = coversUpToId && droppedIds ? buildObservationsDroppedData(droppedIds, coversUpToId) : void 0;
-  debugLog("dropper.append", {
-    droppedIdsCount: droppedIds?.length ?? 0,
-    coversUpToId,
-    dataBuilt: data !== void 0,
-    appended: data !== void 0
-  });
-  if (data) appendEntry(pi, AMNESIA_OBSERVATIONS_DROPPED, data);
-}
-async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, sameRunReflectionCoverageId) {
-  const prepared = prepareDropperRun(runtime, ctx, sameRunReflections, sameRunReflectionCoverageId);
-  if (!prepared) return "continue";
-  const { entries, observationCoverageId, folded, metrics } = prepared;
-  notifyWorker(
-    runtime,
-    ctx,
-    `Amnesia: dropper running after reflection \u2014 active observation pool ~${metrics.observationTokens.toLocaleString()} / ${metrics.targetTokens.toLocaleString()} target tokens (${Math.round(metrics.fullness * 100).toLocaleString()}%)`
-  );
-  const resolved = await resolveStageModel(runtime, resolver, "dropper");
-  if (!resolved) return "abort";
-  const droppedIds = await invokeDropperWorker(runtime, ctx, resolved, resolver, folded, sameRunReflections);
+  const originalTipId = entries.at(-1)?.id;
+  const targetTokens = runtime.config.observationsPoolTargetTokens;
+  const { maxDropsAllowed } = observationPoolMetrics(folded.activeObservations, targetTokens);
+  const result = await invokeReflectorWorker(runtime, ctx, resolved, resolver, folded, maxDropsAllowed);
   if (wasAborted(runtime)) {
-    debugLog("dropper.aborted", {});
-    return "abort";
-  }
-  appendDropperOutcome(pi, entries, observationCoverageId, prepared.sameRunReflectionCoverageId, droppedIds);
-  return "continue";
-}
-function prepareCuratorRun(ctx, sameRunReflectionCoverageId) {
-  if (!sameRunReflectionCoverageId) {
-    debugLog("curator.waiting_for_reflection", {});
+    debugLog("reflector.aborted", {});
     return void 0;
   }
+  if (!result) return void 0;
+  return persistBackgroundReflection({
+    pi,
+    ctx,
+    result,
+    originalTipId,
+    observationCoverageId,
+    targetTokens,
+    maxDropsAllowed
+  });
+}
+function prepareCuratorRun(ctx) {
   const entries = ctx.sessionManager.getBranch();
   const folded = foldLedger(entries);
   const workingContext = foldWorkingContext(entries);
@@ -4659,7 +4369,6 @@ function prepareCuratorRun(ctx, sameRunReflectionCoverageId) {
     return void 0;
   }
   return {
-    sameRunReflectionCoverageId,
     workingContext,
     activeReflections: folded.activeReflections,
     recallCounts: countRecallsByMemoryId(entries)
@@ -4722,8 +4431,8 @@ function persistCuratorEdits(pi, latestEntries, edits, coversUpToId) {
   if (data) appendEntry(pi, AMNESIA_WORKING_CONTEXT_UPDATED, data);
   return revalidated.accepted;
 }
-async function runCuratorStage(pi, runtime, ctx, resolver, sameRunReflectionCoverageId) {
-  const prepared = prepareCuratorRun(ctx, sameRunReflectionCoverageId);
+async function runCuratorStage(pi, runtime, ctx, resolver, coversUpToId) {
+  const prepared = prepareCuratorRun(ctx);
   if (!prepared) return "continue";
   notifyWorker(runtime, ctx, "Amnesia: curator updating working context");
   const resolved = await resolveStageModel(runtime, resolver, "curator");
@@ -4741,12 +4450,7 @@ async function runCuratorStage(pi, runtime, ctx, resolver, sameRunReflectionCove
     debugLog("curator.aborted", {});
     return "abort";
   }
-  const persisted = persistCuratorEdits(
-    pi,
-    ctx.sessionManager.getBranch(),
-    edits,
-    prepared.sameRunReflectionCoverageId
-  );
+  const persisted = persistCuratorEdits(pi, ctx.sessionManager.getBranch(), edits, coversUpToId);
   if (persisted.length > 0) {
     notifyWorker(
       runtime,
@@ -6592,7 +6296,6 @@ var Runtime = class {
   resolveFailureNotified = false;
   lastObserverError;
   lastReflectorError;
-  lastDropperError;
   lastCuratorError;
   /** provider -> epoch ms of the last availability re-check (see `recheckProviderCredential`). */
   availabilityRecheckedAt = /* @__PURE__ */ new Map();
@@ -6786,7 +6489,6 @@ var Runtime = class {
     this.consolidationPhase = void 0;
     this.lastObserverError = void 0;
     this.lastReflectorError = void 0;
-    this.lastDropperError = void 0;
     this.lastCuratorError = void 0;
     const controller = new AbortController();
     this.consolidationAbortController = controller;
@@ -6810,7 +6512,6 @@ var Runtime = class {
     const message = error instanceof Error ? error.message : String(error);
     if (phase === "observer") this.lastObserverError = message;
     if (phase === "reflector") this.lastReflectorError = message;
-    if (phase === "dropper") this.lastDropperError = message;
     if (phase === "curator") this.lastCuratorError = message;
     if (ctx.hasUI && ctx.ui) ctx.ui.notify(`Amnesia: ${phase} failed: ${formatNotifyError(message)}`, "warning");
     return message;
@@ -6835,7 +6536,7 @@ var Runtime = class {
 // src/tools/recall.ts
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type as Type5 } from "typebox";
+import { Type as Type4 } from "typebox";
 
 // src/guard/retrieve.ts
 var RETRIEVE_MAX_CHARS = 2e4;
@@ -7432,22 +7133,22 @@ function createRecallTool(store) {
       "If a summary or marker says text is hidden and the user asks about something you don't see, search it with recall (grep) before answering that you don't know.",
       "Do not use recall as semantic search or transcript browsing; you must already have a specific id from memory or a marker."
     ],
-    parameters: Type5.Object({
-      id: Type5.String({
+    parameters: Type4.Object({
+      id: Type4.String({
         description: "An id shown in compacted memory, /amnesia:view, an [amnesia \u2026] marker, a trimming marker, or a previous recall result. Must be a specific id; this tool does not search by topic."
       }),
-      lines: Type5.Optional(
-        Type5.String({
+      lines: Type4.Optional(
+        Type4.String({
           description: 'Line range of an evicted or trimmed text, e.g. "120-200" or "120-". Not used for memory ids.'
         })
       ),
-      grep: Type5.Optional(
-        Type5.String({
+      grep: Type4.Optional(
+        Type4.String({
           description: "Regex (case-insensitive) to keep matching lines of an evicted or trimmed text, with context. Not used for memory ids."
         })
       ),
-      offset: Type5.Optional(
-        Type5.Number({ description: "Character offset of the next page, from a previous result's trailer." })
+      offset: Type4.Optional(
+        Type4.Number({ description: "Character offset of the next page, from a previous result's trailer." })
       )
     }),
     renderCall(args) {
@@ -7486,33 +7187,33 @@ function registerRecallTool(pi, store) {
 
 // src/tools/working-context.ts
 import { defineTool as defineTool2 } from "@earendil-works/pi-coding-agent";
-import { Type as Type6 } from "typebox";
+import { Type as Type5 } from "typebox";
 var WORKING_CONTEXT_TOOL_NAME = "working_context";
-var BlockSchema = Type6.Union([
-  Type6.Literal("project"),
-  Type6.Literal("user"),
-  Type6.Literal("task"),
-  Type6.Literal("notes")
+var BlockSchema = Type5.Union([
+  Type5.Literal("project"),
+  Type5.Literal("user"),
+  Type5.Literal("task"),
+  Type5.Literal("notes")
 ]);
-var WorkingContextToolSchema = Type6.Object({
-  action: Type6.Union([Type6.Literal("add"), Type6.Literal("update"), Type6.Literal("retire")], {
+var WorkingContextToolSchema = Type5.Object({
+  action: Type5.Union([Type5.Literal("add"), Type5.Literal("update"), Type5.Literal("retire")], {
     description: "Operation to perform on the target working-context block."
   }),
   block: BlockSchema,
-  content: Type6.Optional(
-    Type6.String({
+  content: Type5.Optional(
+    Type5.String({
       minLength: 1,
       description: "Single-line text for add or update."
     })
   ),
-  lineId: Type6.Optional(
-    Type6.String({
+  lineId: Type5.Optional(
+    Type5.String({
       minLength: 1,
       description: "8-hex line id from the block (required for update and retire)."
     })
   ),
-  reason: Type6.Optional(
-    Type6.String({
+  reason: Type5.Optional(
+    Type5.String({
       minLength: 1,
       description: "Optional brief reason; helps the background curator respect retirements and overrides."
     })

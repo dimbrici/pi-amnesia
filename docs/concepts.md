@@ -58,11 +58,11 @@ Rendered:
 
 Reflections are written by the reflector into `amnesia.reflections.recorded` ledger entries. They should be fewer and more durable than observations; the reflector should not turn every observation into a reflection. The reflector receives each active observation with a deterministic coverage tier (`none`, `partial`, or `strong`) so it can review durable facts that are not yet preserved, but coverage is review context rather than a quota or automatic reflection rule.
 
-A reflection's `supportingObservationIds` are downstream dropper coverage evidence. They should include all and only current observations whose durable meaning the reflection preserves with equivalent fidelity. False or inflated support ids can make later pruning look safer than it is.
+A reflection's `supportingObservationIds` are evidence for observation pruning. They should include all and only current observations whose durable meaning the reflection preserves with equivalent fidelity. False or inflated support ids can make later pruning look safer than it is.
 
 ### Drops
 
-A drop is a tombstone for observation ids that should no longer be active memory. Drops are written by the dropper into `amnesia.observations.dropped` ledger entries.
+A drop is a tombstone for observation ids that should no longer be active memory. The reflector can propose drops that are written into `amnesia.observations.dropped` ledger entries.
 
 Dropping does not delete history. Dropped observations remain recallable from ledger history, but they are not active observations in projections.
 
@@ -76,24 +76,15 @@ It receives an oldest-first chunk of raw/source entries, validates source ids, a
 
 ### Reflector
 
-The reflector runs in the reflect/drop lane from `turn_end` when its raw-token clock reaches `reflectAfterTokens` and the observer is not due.
+The reflector runs during background consolidation when its token clock reaches `reflectAfterTokens` and observation coverage exists. It reads a bounded slice of active observations and current reflections, then records durable conclusions and supersessions. Reflections must cite valid supporting observation ids.
 
-It reads active observations and current reflections, then appends durable new reflections as `amnesia.reflections.recorded`. Reflections must cite valid supporting observation ids. The reflector's coverage annotations describe current support state only; this first coverage-stewardship model does not repair historical coverage on existing reflections that already missed a supporting observation id.
+If the active observation pool is above `observationsPoolTargetTokens`, the reflector can propose observation ids to prune as part of the same pass. The extension records new reflections and supersessions first, then accepts only active observations supported by a reflection that survives at the drop's coverage boundary. It caps the number of drops using the pool's token excess and average observation size. The model may propose fewer or none.
 
-### Dropper
-
-The dropper runs only as post-reflection maintenance: after the reflector records non-empty same-turn reflections, the dropper may run if the folded active observation ledger is over `observationsPoolTargetTokens`. The dropper can see same-turn new reflections before deciding what to prune.
-
-The dropper can only drop active observation ids. It cannot rewrite or merge observations. Relevance is treated as importance/resistance rather than an absolute lock: `critical` observations are the highest-resistance candidates, but they can be dropped when the model judges that age, reflection coverage, supersession, redundancy, and semantic safety make removal from active memory safe. Its maximum drop count is computed from tokens over target converted to an approximate observation count, and the model may drop fewer or none.
+Older redundant observations are preferred. Critical observations can be dropped only when a surviving reflection preserves their durable meaning, including unique details the agent will need later.
 
 ### Compaction hook
 
-The compaction hook runs during `session_before_compact`. When V3 memory exists, it is deterministic and model-free:
-
-- it does not run observer, reflector, or dropper;
-- it does not call a model;
-- it does not wait for background memory workers;
-- it folds/projects ledger state and renders the summary.
+The compaction hook runs during `session_before_compact`. It can catch up observations or reconcile unreflected corrections before the cut. The summary renderer folds the resulting ledger and builds the summary deterministically.
 
 If the projection is empty, the hook returns no extension compaction and Pi uses its native summarizer. This preserves pre-cut context instead of persisting an empty summary. Prepared V3 compactions remain effectively instantaneous compared with V2.
 
@@ -154,7 +145,7 @@ V3 distinguishes visible memory, full memory, and the drift between them:
 - **Full memory** — full V3 ledger truth folded at the branch tip. This is what `/amnesia:view full` shows.
 - **Drift** — the difference between visible and full memory. Use `/amnesia:status` to inspect visible-vs-full drift.
 
-Visible and full memory can differ intentionally. Background ledger work may happen after the latest compaction, and normal compactions may avoid re-folding reflection/drop effects until full-fold pressure requires it.
+Visible and full memory can differ when a worker writes ledger entries whose coverage is beyond the latest compaction boundary.
 
 ## Recall
 
@@ -180,7 +171,7 @@ Observation relevance is assigned by the observer:
 | `medium`   | Useful task-level context and ordinary progress.                                                                                                      |
 | `low`      | Routine status, tool acknowledgements, or details likely re-derivable from nearby context.                                                            |
 
-The dropper uses relevance as part of its judgment, but it is not the only signal and it is not a permanent active-memory pin. User assertions, exact decisions, unique identifiers, dated events, errors, and rationale should be preserved unless safely represented by durable reflections or newer memory. Dropping removes observations from active memory, not from ledger history; recall can still recover dropped observations when their ids are known.
+The reflector considers relevance, age, and coverage when proposing drops. User assertions, exact decisions, unique identifiers, dated events, errors, and rationale should stay in active memory until a surviving reflection preserves them. Recall can still recover a dropped observation by id.
 
 ## V2 compatibility model
 
@@ -202,8 +193,7 @@ When upgrading from V2, update settings and start a new clean session.
 | Full fold          | Compaction mode that folds observations, reflections, and drops through the boundary. |
 | Progress watermark | `coversUpToId`; marker used for raw-token progress clocks.                            |
 | Observer           | Background agent that records observations.                                           |
-| Reflector          | Background agent that records durable reflections.                                    |
-| Dropper            | Background agent that drops active observations by id.                                |
+| Reflector          | Background agent that records durable reflections and proposes observation drops.     |
 | Recall             | Agent tool for exact evidence behind a memory id.                                     |
 
 ## Where to go next
