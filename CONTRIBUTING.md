@@ -3,54 +3,45 @@
 ## Setup
 
 ```sh
-nvm use          # Node 24, see .nvmrc
-npm install      # also installs the git hooks (lefthook)
+nvm use
+python3 -m pip install pre-commit==4.6.0
+npm install
 ```
 
-## Hooks
+Contributor installs import the pinned Flowtils hook set and replace the old hooks.
+Production Pi installs omit dev dependencies and skip contributor hooks.
 
-| Hook       | Checks                                                                                                    |
-| ---------- | --------------------------------------------------------------------------------------------------------- |
-| pre-commit | Conventional branch name, Biome format and lint, secretlint, typecheck, `dist/` rebuild                   |
-| commit-msg | Conventional branch name (also for empty commits), Conventional Commits, message and identity attribution |
-| pre-push   | Conventional names for every remote branch being updated, then `npm test`                                 |
+## Shared safeguards
 
-CI runs the same checks on every pull request, so `--no-verify` only moves the failure to CI.
+Flowtils owns branch naming, commit attribution, and PR text checks. This repository
+pins the same commit in `.pre-commit-config.yaml` and `.github/workflows/pr-text.yml`.
+Update both pins together. Shared scripts and their tests belong in Flowtils.
 
-## Branch creation
+Create a branch with `npm run branch -- feat/session-search`. The optional second
+argument selects a base instead of origin/main. The wrapper delegates validation
+and creation to Flowtils. Branches use a Conventional Commit type and lowercase slug.
 
-Create a working branch with `npm run branch -- feat/session-search`. The command validates its name
-before creating it from `origin/main`. Pass a second argument to choose a different base.
+The imported installer checks every remote destination before invoking pre-commit,
+including multi-ref pushes and explicit refspecs. The branch guard also runs on
+empty commits. GitHub's active branch-creation ruleset uses the template maintained
+in Flowtils; local Git creation checks require the checked branch command.
 
-Use the Conventional Commit type for the change followed by a lowercase slug, for example
-`feat/session-search`, `fix/idle-teardown`, or `chore/repository-checks`. The allowed types are
-`build`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`, `refactor`, `revert`, `style`, and `test`.
-Nested slugs are supported. The default `main` branch, Dependabot, and release-please have explicit
-exceptions.
+Run `npm run check:commits` to check a local commit range. Commit messages and PR
+titles use Conventional Commits. Shared attribution checks reject co-author
+trailers, AI credit, and attributed author/committer identities. Local range checks
+also inspect signer identities. CI imports Flowtils' PR text workflow with body
+cleanup enabled.
 
-The local pre-commit and pre-push checks run through Lefthook. The push check validates each remote
-destination, including an explicit refspec such as `HEAD:other-name`. Git has no branch-creation hook,
-so use the checked creation command locally. GitHub enforces permitted prefixes when a new remote
-branch is created, and CI checks the complete slug.
+## Project checks
 
-The server ruleset is recorded in `.github/rulesets/branch-names.json`. GitHub requires an admin to
-apply that file through the rulesets API after changes.
+Local hooks retain Biome, secretlint, typecheck, the extension build, commitlint,
+and the application tests. When a pre-commit check changes a file, review and
+stage its changes before retrying the commit. This includes rebuilt `dist/` output.
 
 ```sh
-gh api -X POST repos/dimbrici/pi-amnesia/rulesets --input .github/rulesets/branch-names.json
+pre-commit run --all-files
+pre-commit run --all-files --hook-stage pre-push
 ```
-
-For an existing ruleset, find its id with `gh api repos/dimbrici/pi-amnesia/rulesets` and update it
-with `PUT repos/dimbrici/pi-amnesia/rulesets/<id>`.
-
-## Commits
-
-- [Conventional Commits](https://www.conventionalcommits.org): `feat(ledger): …`, `fix(guard): …`, `chore: …`.
-  release-please turns them into versions and `CHANGELOG.md`.
-- Each commit says why, what changed, and how it was proven.
-- The attribution guard from Black Museum rejects co-author trailers, AI credit, and AI author,
-  committer, or signer identities. It runs locally on new commits and over each PR's commit range in CI.
-  The PR text workflow also cleans tool footers and session links before checking the title and current body.
 
 ## Quality gates
 

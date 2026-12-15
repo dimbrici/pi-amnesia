@@ -56,10 +56,10 @@ short lowercase task name, such as `feat/session-recall-search` or `fix/idle-ses
 Create it with `npm run branch -- <type>/<slug>`. Rename any tool-generated branch before the first
 commit or push. This project naming rule overrides a tool's default branch prefix.
 
-Black Museum's guards in `.github/scripts/` check branch names, reject all co-author trailers and AI
-credit, and validate commit author/committer/signer identities. Lefthook runs the branch guard before
-commits and checks each remote destination before pushes. `.github/workflows/pr-text.yml` checks
-current PR text and cleans appended attribution. `CONTRIBUTING.md` covers the creation ruleset.
+Flowtils owns the shared branch and attribution guards and their tests. Pin the same Flowtils commit
+in `.pre-commit-config.yaml` and `.github/workflows/pr-text.yml`; do not copy its scripts here.
+`npm install` invokes the imported hook installer, including full-ref push validation. Install
+pre-commit first; `CONTRIBUTING.md` has setup and the project-specific checks.
 
 ## Eviction (pi-amnesia)
 

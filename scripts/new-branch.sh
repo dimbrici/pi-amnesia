@@ -1,12 +1,9 @@
 #!/bin/sh
-# Validate the feature branch before git creates it.
+# Flowtils owns branch validation and creation; this only adapts npm arguments.
 set -eu
-
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
     echo "usage: npm run branch -- <type>/<slug> [base-ref]" >&2
     exit 2
 fi
-
-script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-"$script_dir/../.github/scripts/check-branch-name.sh" "$1"
-git switch -c "$1" "${2:-origin/main}"
+export FLOWTILS_BRANCH_NAME="$1" FLOWTILS_BRANCH_BASE="${2:-origin/main}"
+exec pre-commit run new-branch --hook-stage manual --all-files

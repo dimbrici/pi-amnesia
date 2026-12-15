@@ -19,6 +19,7 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
+      - run: python3 -m pip install --disable-pip-version-check pre-commit==4.6.0
       - run: npm ci
       - name: Format and lint the changed files
         env:

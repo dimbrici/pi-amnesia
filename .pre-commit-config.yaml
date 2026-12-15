@@ -1,0 +1,51 @@
+minimum_pre_commit_version: "4.6.0"
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+fail_fast: true
+repos:
+  - repo: https://github.com/dimbrici/flowtils
+    rev: 178d42abef9fe79019358cb63cc5d671d1921034
+    hooks:
+      - id: branch-name
+      - id: commit-message-guard
+      - id: new-branch
+      - id: commit-range
+      - id: install-hooks
+  - repo: local
+    hooks:
+      - id: biome
+        name: Format and lint staged files
+        entry: npx biome check --write --no-errors-on-unmatched --files-ignore-unknown=true
+        language: system
+        files: '\.(ts|js|mjs|cjs|json|jsonc|md)$'
+        stages: [pre-commit]
+      - id: secrets
+        name: Secret checks
+        entry: npx secretlint --maskSecrets
+        language: system
+        stages: [pre-commit]
+      - id: typecheck
+        name: Typecheck
+        entry: npm run --silent typecheck
+        language: system
+        files: '\.ts$'
+        pass_filenames: false
+        stages: [pre-commit]
+      - id: build
+        name: Rebuild extension
+        entry: npm run --silent build
+        language: system
+        files: '^src/.*\.ts$'
+        pass_filenames: false
+        stages: [pre-commit]
+      - id: commitlint
+        name: Conventional Commit
+        entry: npx commitlint --edit
+        language: system
+        stages: [commit-msg]
+      - id: tests
+        name: Application tests
+        entry: npm test --silent
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
