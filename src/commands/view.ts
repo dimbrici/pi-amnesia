@@ -9,6 +9,7 @@ import {
 	reflectionToSummaryLine,
 	visibleProjection,
 } from "../session-ledger/index.js";
+import { foldWorkingContext, WORKING_CONTEXT_BLOCKS } from "../working-context/index.js";
 
 function firstArg(args: unknown): string | undefined {
 	if (Array.isArray(args)) return typeof args[0] === "string" ? args[0] : undefined;
@@ -24,8 +25,26 @@ function renderList<T>(items: T[], render: (item: T) => string, empty: string): 
 	return items.length > 0 ? items.map(render).join("\n") : empty;
 }
 
-function renderContentOnlyProjection(projection: Projection, emptyScope: "visible" | "recorded"): string {
+function renderWorkingContextSection(entries: Entry[]): string[] {
+	const wc = foldWorkingContext(entries);
+	const blockTexts: string[] = [];
+	for (const block of WORKING_CONTEXT_BLOCKS) {
+		const lines = wc.blocks[block];
+		if (lines.length === 0) continue;
+		const body = lines.map((line) => `[${line.lineId}] ${line.content}`).join("\n");
+		blockTexts.push(`[${block}]\n${body}`);
+	}
+	if (blockTexts.length === 0) return [];
+	return ["── Working context ──", blockTexts.join("\n\n"), ""];
+}
+
+function renderContentOnlyProjection(
+	entries: Entry[],
+	projection: Projection,
+	emptyScope: "visible" | "recorded",
+): string {
 	return [
+		...renderWorkingContextSection(entries),
 		"── Reflections ──",
 		renderList(projection.reflections, reflectionToSummaryLine, `No ${emptyScope} reflections.`),
 		"",
@@ -59,7 +78,7 @@ export function registerViewCommand(pi: ExtensionAPI, runtime: Runtime, options:
 			};
 
 			if (mode === "full") {
-				await notifyWithCopy(renderContentOnlyProjection(fullProjection(entries), "recorded"));
+				await notifyWithCopy(renderContentOnlyProjection(entries, fullProjection(entries), "recorded"));
 				return;
 			}
 
@@ -68,7 +87,7 @@ export function registerViewCommand(pi: ExtensionAPI, runtime: Runtime, options:
 				return;
 			}
 
-			await notifyWithCopy(renderContentOnlyProjection(visibleProjection(entries), "visible"));
+			await notifyWithCopy(renderContentOnlyProjection(entries, visibleProjection(entries), "visible"));
 		},
 	});
 }

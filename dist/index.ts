@@ -1562,329 +1562,10 @@ function maybeTriggerCompaction(runtime, ctx) {
   setTimeout(() => runDeferredCompaction(runtime, ctx, threshold, notify), 0);
 }
 
-// src/commands/status.ts
-function pct(current, total) {
-  return total > 0 ? Math.round(current / total * 100) : 0;
-}
-function tokenSum(items) {
-  return items.reduce((sum, item) => sum + item.tokenCount, 0);
-}
-function addedSuffix(count) {
-  return count > 0 ? `+${count.toLocaleString()}` : void 0;
-}
-function removedSuffix(count) {
-  return count > 0 ? `-${count.toLocaleString()}` : void 0;
-}
-function appendSuffixes(line, suffixes) {
-  const rendered = suffixes.filter((suffix) => suffix !== void 0);
-  return rendered.length > 0 ? `${line} ${rendered.join(" ")}` : line;
-}
-function formatPassiveLines(passive) {
-  if (!passive) return [];
-  return [
-    "\u2500\u2500 Mode \u2500\u2500",
-    "Passive: automatic memory workers and auto-compaction disabled; manual/Pi compaction, commands, and recall remain active",
-    ""
-  ];
-}
-function formatTitledSection(title, items) {
-  return items.length > 0 ? ["", `\u2500\u2500 ${title} \u2500\u2500`, ...items] : [];
-}
-function formatInFlightLines(runtime) {
-  const items = [];
-  if (runtime.consolidationInFlight) {
-    const phase = runtime.consolidationPhase ? ` (${runtime.consolidationPhase})` : "";
-    items.push(`Consolidation: running${phase}`);
-  }
-  if (runtime.compactInFlight) items.push("Auto-compaction: running");
-  if (runtime.compactHookInFlight) items.push("Compaction hook: running");
-  return formatTitledSection("In flight", items);
-}
-function formatLastErrorLines(runtime) {
-  const items = [];
-  if (runtime.lastObserverError) items.push(`Observer: ${runtime.lastObserverError}`);
-  if (runtime.lastReflectorError) items.push(`Reflector: ${runtime.lastReflectorError}`);
-  if (runtime.lastDropperError) items.push(`Dropper: ${runtime.lastDropperError}`);
-  return formatTitledSection("Last error", items);
-}
-function formatStatusReport(entries, runtime, contextWindow) {
-  const folded = foldLedger(entries);
-  const visible = visibleProjection(entries);
-  const full = fullProjection(entries);
-  const drift = diffProjection(visible, full);
-  const visibleObservationTokens = tokenSum(visible.observations);
-  const visibleReflectionTokens = tokenSum(visible.reflections);
-  const activeObservationPool = observationPoolMetrics(
-    folded.activeObservations,
-    runtime.config.observationsPoolTargetTokens
-  );
-  const observationLine2 = appendSuffixes(
-    `Observations: ${folded.observations.length} recorded / ${folded.droppedObservationIds.size} dropped / ${folded.activeObservations.length} active / ${visible.observations.length} visible`,
-    [addedSuffix(drift.observationsOnlyInFull.length), removedSuffix(drift.droppedOnlyInFull.length)]
-  );
-  const reflectionLine2 = appendSuffixes(
-    `Reflections:  ${folded.reflections.length} recorded / ${visible.reflections.length} visible`,
-    [addedSuffix(drift.reflectionsOnlyInFull.length)]
-  );
-  const obsProgress = rawTokensSinceObservationCoverage(entries);
-  const reflectionProgress = observedTokensSinceReflectionCoverage(entries);
-  const compactionProgress2 = compactionProgress(runtime, entries);
-  const unobservedSinceCompaction = Math.max(
-    0,
-    rawTokensSinceLastCompaction(entries) - observedTokensSinceLastCompaction(entries)
-  );
-  const compactThreshold = resolveCompactAfterTokens(runtime.config, contextWindow);
-  const lines = [
-    ...formatPassiveLines(runtime.config.passive === true),
-    "\u2500\u2500 Memory \u2500\u2500",
-    observationLine2,
-    reflectionLine2,
-    "",
-    "\u2500\u2500 Activity \u2500\u2500",
-    `Next observation: ~${obsProgress.toLocaleString()} / ${runtime.config.observeAfterTokens.toLocaleString()} tokens (${pct(obsProgress, runtime.config.observeAfterTokens)}%)`,
-    `Next reflection:  ~${reflectionProgress.toLocaleString()} / ${runtime.config.reflectAfterTokens.toLocaleString()} observed tokens (${pct(reflectionProgress, runtime.config.reflectAfterTokens)}%)`,
-    `Next compaction:  ~${compactionProgress2.toLocaleString()} / ${compactThreshold.toLocaleString()} ${progressLabel(runtime)} source tokens (${pct(compactionProgress2, compactThreshold)}%)`,
-    `Observer backlog: ~${unobservedSinceCompaction.toLocaleString()} unobserved source tokens since the compaction boundary`,
-    `Visible observation pool: ~${visibleObservationTokens.toLocaleString()} / ${runtime.config.observationsPoolMaxTokens.toLocaleString()} tokens (${pct(visibleObservationTokens, runtime.config.observationsPoolMaxTokens)}%)`,
-    `Active observation pool: ~${activeObservationPool.observationTokens.toLocaleString()} / ${runtime.config.observationsPoolTargetTokens.toLocaleString()} target tokens (${pct(activeObservationPool.observationTokens, runtime.config.observationsPoolTargetTokens)}%)`,
-    `Reflection pool:         ~${visibleReflectionTokens.toLocaleString()} tokens`,
-    ...formatInFlightLines(runtime),
-    ...formatLastErrorLines(runtime)
-  ];
-  return lines.join("\n");
-}
-function registerStatusCommand(pi, runtime) {
-  pi.registerCommand("amnesia:status", {
-    description: "Show amnesia memory status",
-    handler: async (_args, ctx) => {
-      runtime.ensureConfig(ctx.cwd);
-      const entries = ctx.sessionManager.getBranch();
-      const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : void 0;
-      ctx.ui.notify(formatStatusReport(entries, runtime, contextWindow), "info");
-    }
-  });
-}
-
-// src/clipboard.ts
-import { spawn } from "node:child_process";
-function getClipboardCommands(platform = process.platform) {
-  switch (platform) {
-    case "darwin":
-      return [{ command: "pbcopy", args: [] }];
-    case "win32":
-      return [{ command: "clip", args: [] }];
-    default:
-      return [
-        { command: "wl-copy", args: [] },
-        { command: "xclip", args: ["-selection", "clipboard"] },
-        { command: "xsel", args: ["--clipboard", "--input"] },
-        { command: "termux-clipboard-set", args: [] }
-      ];
-  }
-}
-async function copyTextToClipboard(text, runner = runClipboardCommand, commands = getClipboardCommands()) {
-  for (const command of commands) {
-    if (await runner(command, text)) return true;
-  }
-  return false;
-}
-function runClipboardCommand(command, text, options = {}) {
-  const spawnFn = options.spawnFn ?? spawn;
-  const timeoutMs = options.timeoutMs ?? 2e3;
-  return new Promise((resolve) => {
-    let settled = false;
-    let timeout;
-    const finish = (ok) => {
-      if (settled) return;
-      settled = true;
-      if (timeout) clearTimeout(timeout);
-      resolve(ok);
-    };
-    const child = spawnFn(command.command, command.args, {
-      stdio: ["pipe", "ignore", "ignore"]
-    });
-    timeout = setTimeout(() => {
-      child.kill();
-      finish(false);
-    }, timeoutMs);
-    child.on("error", () => finish(false));
-    child.on("close", (code) => finish(code === 0));
-    child.stdin.on("error", () => void 0);
-    child.stdin.end(text, "utf8");
-  });
-}
-
-// src/commands/view.ts
-function firstArg(args) {
-  if (Array.isArray(args)) return typeof args[0] === "string" ? args[0] : void 0;
-  if (typeof args === "string") return args.trim().split(/\s+/)[0];
-  if (args && typeof args === "object" && "mode" in args) {
-    const mode = args.mode;
-    return typeof mode === "string" ? mode : void 0;
-  }
-  return void 0;
-}
-function renderList(items, render2, empty) {
-  return items.length > 0 ? items.map(render2).join("\n") : empty;
-}
-function renderContentOnlyProjection(projection, emptyScope) {
-  return [
-    "\u2500\u2500 Reflections \u2500\u2500",
-    renderList(projection.reflections, reflectionToSummaryLine, `No ${emptyScope} reflections.`),
-    "",
-    "\u2500\u2500 Observations \u2500\u2500",
-    renderList(projection.observations, observationToSummaryLine, `No ${emptyScope} observations.`)
-  ].join("\n");
-}
-function registerViewCommand(pi, runtime, options = {}) {
-  const copyToClipboard = options.copyToClipboard ?? copyTextToClipboard;
-  pi.registerCommand("amnesia:view", {
-    description: "Print and copy amnesia memory content (visible by default, full for recorded memory)",
-    handler: async (args, ctx) => {
-      runtime.ensureConfig(ctx.cwd);
-      const entries = ctx.sessionManager.getBranch();
-      const mode = firstArg(args);
-      const notifyWithCopy = async (output) => {
-        const copied = await copyToClipboard(output).catch(() => false);
-        ctx.ui.notify(
-          copied ? `${output}
-
-Copied /amnesia:view output to clipboard.` : `${output}
-
-Warning: failed to copy /amnesia:view output to clipboard.`,
-          "info"
-        );
-      };
-      if (mode === "full") {
-        await notifyWithCopy(renderContentOnlyProjection(fullProjection(entries), "recorded"));
-        return;
-      }
-      if (mode && mode !== "visible") {
-        ctx.ui.notify("Usage: /amnesia:view [full]", "info");
-        return;
-      }
-      await notifyWithCopy(renderContentOnlyProjection(visibleProjection(entries), "visible"));
-    }
-  });
-}
-
-// src/debug-log.ts
-import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync as existsSync2, mkdirSync, renameSync, statSync, unlinkSync, appendFileSync } from "node:fs";
-import { dirname, join as join2 } from "node:path";
-import { getAgentDir as getAgentDir2 } from "@earendil-works/pi-coding-agent";
-var DEBUG_LOG_MAX_BYTES = 10 * 1024 * 1024;
-var DEBUG_LOG_RELATIVE_PATH = join2("pi-amnesia", "debug.ndjson");
-var DEBUG_LOG_SESSION_DIR_RELATIVE_PATH = join2("pi-amnesia", "debug");
-var storage = new AsyncLocalStorage();
-function withDebugLogContext(context, fn) {
-  const parent = storage.getStore();
-  return storage.run({ ...parent, ...context }, fn);
-}
-function safeDebugLogSessionId(sessionId) {
-  const trimmed = sessionId?.trim();
-  if (!trimmed) return void 0;
-  const sanitized = trimmed.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 128);
-  if (!/[A-Za-z0-9]/.test(sanitized)) return void 0;
-  return sanitized;
-}
-function debugLogRelativePath(context) {
-  const safeSessionId = safeDebugLogSessionId(context.sessionId);
-  return safeSessionId ? join2(DEBUG_LOG_SESSION_DIR_RELATIVE_PATH, `${safeSessionId}.ndjson`) : DEBUG_LOG_RELATIVE_PATH;
-}
-function debugLog(event, data = {}) {
-  const context = storage.getStore();
-  if (context?.enabled !== true) return;
-  try {
-    const path = join2(getAgentDir2(), debugLogRelativePath(context));
-    mkdirSync(dirname(path), { recursive: true });
-    rotateIfNeeded(path);
-    const payload = {
-      ts: (/* @__PURE__ */ new Date()).toISOString(),
-      event,
-      cwd: context.cwd,
-      sessionId: context.sessionId,
-      sessionFile: context.sessionFile,
-      runId: context.runId,
-      data
-    };
-    appendFileSync(path, `${JSON.stringify(payload)}
-`, "utf-8");
-  } catch {
-  }
-}
-function rotateIfNeeded(path) {
-  if (!existsSync2(path)) return;
-  if (statSync(path).size < DEBUG_LOG_MAX_BYTES) return;
-  const backupPath = `${path}.1`;
-  if (existsSync2(backupPath)) unlinkSync(backupPath);
-  renameSync(path, backupPath);
-}
-
-// src/guard/store.ts
-import { createHash } from "node:crypto";
-function hashId(text) {
-  return createHash("sha1").update(text).digest("hex").slice(0, 10);
-}
-var DEFAULT_MAX_ORIGINALS = 2e3;
-var Store = class {
-  #originals = /* @__PURE__ */ new Map();
-  #forms = /* @__PURE__ */ new Map();
-  /** scope -> texts that are a form in that scope, to recognise an already-applied form. */
-  #formTexts = /* @__PURE__ */ new Map();
-  #maxOriginals;
-  /** Successful recall calls, for the request-guard log. */
-  retrievals = 0;
-  constructor({ maxOriginals = DEFAULT_MAX_ORIGINALS } = {}) {
-    this.#maxOriginals = maxOriginals;
-  }
-  /** The original text for an id, or undefined once it was dropped (or never stored). */
-  original(id) {
-    return this.#originals.get(id);
-  }
-  /** The form stored for an id in a scope: `{ compressed, collapsed }`, or undefined. */
-  form(scope, id) {
-    return this.#forms.get(`${scope}:${id}`);
-  }
-  /** True when `text` is itself a form stored in `scope`, so it must not be compressed again. */
-  isForm(scope, text) {
-    return this.#formTexts.get(scope)?.has(text) ?? false;
-  }
-  /**
-   * Records `original` and its form for `scope`. Forms are kept forever, so the sticky form
-   * survives. Only the `maxOriginals` most recent originals are kept; the oldest lose their
-   * original and retrieval falls back to the session's branch texts.
-   */
-  remember(scope, original, compressed, collapsed = false) {
-    const id = hashId(original);
-    this.#originals.delete(id);
-    this.#originals.set(id, original);
-    while (this.#originals.size > this.#maxOriginals) {
-      const [oldest] = this.#originals.keys();
-      this.#originals.delete(oldest);
-    }
-    this.#forms.set(`${scope}:${id}`, { compressed, collapsed });
-    let texts = this.#formTexts.get(scope);
-    if (!texts) {
-      texts = /* @__PURE__ */ new Set();
-      this.#formTexts.set(scope, texts);
-    }
-    texts.add(compressed);
-  }
-};
-
-// src/hooks/compaction-hook.ts
-import {
-  sessionEntryToContextMessages
-} from "@earendil-works/pi-coding-agent";
-
-// src/agents/observer/agent.ts
-import { Type } from "typebox";
-
 // src/ids.ts
-import { createHash as createHash2 } from "node:crypto";
-function hashId2(content) {
-  return createHash2("sha256").update(content).digest("hex").slice(0, 12);
+import { createHash } from "node:crypto";
+function hashId(content) {
+  return createHash("sha256").update(content).digest("hex").slice(0, 12);
 }
 
 // src/serialize.ts
@@ -2110,6 +1791,786 @@ function renderRecallSourceEntry(entry) {
 function renderRecallSourceEntries(entries) {
   return entries.map(renderRecallSourceEntry).filter((block) => block !== null && block.trim().length > 0).join("\n\n");
 }
+
+// src/working-context/types.ts
+var AMNESIA_WORKING_CONTEXT_UPDATED = "amnesia.working_context.updated";
+var WORKING_CONTEXT_BLOCKS = ["project", "user", "task", "notes"];
+var CURATOR_MANAGED_BLOCKS = ["project", "user", "task"];
+var WORKING_CONTEXT_AUTHORS = ["curator", "model"];
+var WORKING_CONTEXT_LINE_ID_PATTERN = /^[a-f0-9]{8}$/;
+var MAX_WORKING_CONTEXT_REASON_CHARS = 200;
+var FORBIDDEN_CONTROL_OR_BIDI_PATTERN = /[\x00-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+var SECTION_XML_TAG_PATTERN = /<\/?(?:amnesia_(?:project|user|task|notes)|preamble|tools|rules|docs|addendum|project_context|project_instructions|skills|cwd|system)\b[^>]*>/gi;
+var BLOCK_LIMITS_TOKENS = {
+  project: 500,
+  user: 300,
+  task: 500,
+  notes: 500
+};
+var BLOCK_SECTION_NAMES = {
+  project: "amnesia_project",
+  user: "amnesia_user",
+  task: "amnesia_task",
+  notes: "amnesia_notes"
+};
+var BLOCK_DESCRIPTIONS = {
+  project: "Project-specific context learned in this session.",
+  user: "User-specific context.",
+  task: "Current task state.",
+  notes: "Free-use working memory for your own notes across turns and compactions."
+};
+function isPlainRecord2(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function hasUnsafeLineChars(value) {
+  SECTION_XML_TAG_PATTERN.lastIndex = 0;
+  return FORBIDDEN_CONTROL_OR_BIDI_PATTERN.test(value) || SECTION_XML_TAG_PATTERN.test(value);
+}
+function isSingleLineNonEmpty(value) {
+  return isNonEmptyString(value) && value.trim().length > 0 && !FORBIDDEN_CONTROL_OR_BIDI_PATTERN.test(value);
+}
+function isOptionalSingleLine(value) {
+  return value === void 0 || isSingleLineNonEmpty(value);
+}
+function isOptionalMemoryId2(value) {
+  return value === void 0 || isMemoryId(value);
+}
+function isBlockName(value) {
+  return typeof value === "string" && WORKING_CONTEXT_BLOCKS.includes(value);
+}
+function isCuratorManagedBlock(block) {
+  return CURATOR_MANAGED_BLOCKS.includes(block);
+}
+function isWorkingContextAuthor(value) {
+  return typeof value === "string" && WORKING_CONTEXT_AUTHORS.includes(value);
+}
+function isWorkingContextLineId(value) {
+  return typeof value === "string" && WORKING_CONTEXT_LINE_ID_PATTERN.test(value);
+}
+function normalizeWorkingContextContent(content) {
+  const trimmed = content.trim();
+  if (!trimmed || hasUnsafeLineChars(trimmed)) return void 0;
+  return truncateRecordContent(trimmed);
+}
+function normalizeWorkingContextReason(reason) {
+  if (!reason) return void 0;
+  const normalized = normalizeWorkingContextContent(reason);
+  if (!normalized) return void 0;
+  return normalized.length > MAX_WORKING_CONTEXT_REASON_CHARS ? normalized.slice(0, MAX_WORKING_CONTEXT_REASON_CHARS) : normalized;
+}
+function lineIdForContent(block, content) {
+  return hashId(`${block}:${content.trim()}`).slice(0, 8);
+}
+function allocateLineId(block, content, existingIds) {
+  const base = lineIdForContent(block, content);
+  if (!existingIds.has(base)) return base;
+  for (let salt = 1; salt < 1e3; salt++) {
+    const candidate = hashId(`${block}:${content.trim()}#${salt}`).slice(0, 8);
+    if (!existingIds.has(candidate)) return candidate;
+  }
+  return base;
+}
+function isCommonEditFields(value) {
+  return isBlockName(value.block) && isWorkingContextLineId(value.lineId) && isSingleLineNonEmpty(value.timestamp) && isOptionalSingleLine(value.reason);
+}
+function isWorkingContextEdit(value) {
+  if (!isPlainRecord2(value) || !isCommonEditFields(value)) return false;
+  if (value.kind === "retire") return true;
+  if (value.kind === "add" || value.kind === "update") {
+    return isSingleLineNonEmpty(value.content) && isOptionalMemoryId2(value.sourceReflectionId);
+  }
+  return false;
+}
+function isWorkingContextUpdatedData(value) {
+  if (!isPlainRecord2(value)) return false;
+  return isWorkingContextAuthor(value.author) && Array.isArray(value.edits) && value.edits.length > 0 && value.edits.every(isWorkingContextEdit) && (value.coversUpToId === void 0 || isNonEmptyString(value.coversUpToId));
+}
+function isWorkingContextUpdatedEntry(entry) {
+  return entry.type === "custom" && entry.customType === AMNESIA_WORKING_CONTEXT_UPDATED && isWorkingContextUpdatedData(entry.data);
+}
+function buildWorkingContextUpdatedData(options) {
+  const { author, edits, coversUpToId } = options;
+  if (edits.length === 0) return void 0;
+  if (coversUpToId !== void 0 && !isNonEmptyString(coversUpToId)) return void 0;
+  return { author, edits, ...coversUpToId ? { coversUpToId } : {} };
+}
+
+// src/working-context/fold.ts
+function normalizeComparableContent(content) {
+  return content.trim().replace(/\s+/g, " ").toLowerCase();
+}
+function lineTokenCount(lineId, content) {
+  return estimateStringTokens(`[${lineId}] ${content}`);
+}
+function blockTokenCount(lines) {
+  let total = 0;
+  for (const line of lines) total += line.tokenCount;
+  return total;
+}
+function emptyWorkingContext() {
+  return {
+    blocks: { project: [], user: [], task: [], notes: [] },
+    history: [],
+    modelOwnedLineIds: /* @__PURE__ */ new Set(),
+    modelRejectedContents: /* @__PURE__ */ new Set()
+  };
+}
+function hasCuratorEditableLines(state) {
+  return CURATOR_MANAGED_BLOCKS.some(
+    (block) => state.blocks[block].some((line) => !state.modelOwnedLineIds.has(line.lineId))
+  );
+}
+function cloneWorkingContext(state) {
+  return {
+    blocks: {
+      project: state.blocks.project.map((line) => ({ ...line })),
+      user: state.blocks.user.map((line) => ({ ...line })),
+      task: state.blocks.task.map((line) => ({ ...line })),
+      notes: state.blocks.notes.map((line) => ({ ...line }))
+    },
+    history: state.history.map((item) => ({ ...item })),
+    modelOwnedLineIds: new Set(state.modelOwnedLineIds),
+    modelRejectedContents: new Set(state.modelRejectedContents)
+  };
+}
+function recordManagedRejectionState(state, edit, previousContent) {
+  if (!isCuratorManagedBlock(edit.block)) return;
+  if (edit.kind === "retire") {
+    if (previousContent) state.modelRejectedContents.add(normalizeComparableContent(previousContent));
+    return;
+  }
+  const nextComparable = normalizeComparableContent(edit.content);
+  if (edit.kind === "update" && previousContent) {
+    const prevComparable = normalizeComparableContent(previousContent);
+    if (prevComparable !== nextComparable) state.modelRejectedContents.add(prevComparable);
+  }
+  state.modelRejectedContents.delete(nextComparable);
+}
+function recordOwnership(state, edit, author, previousContent) {
+  if (author !== "model") return;
+  state.modelOwnedLineIds.add(edit.lineId);
+  recordManagedRejectionState(state, edit, previousContent);
+}
+function recordHistory(state, edit, author, retiredContent) {
+  const content = edit.kind === "retire" ? retiredContent : edit.content;
+  state.history.push({
+    kind: edit.kind,
+    author,
+    block: edit.block,
+    lineId: edit.lineId,
+    ...content ? { content } : {},
+    ...edit.reason ? { reason: edit.reason } : {},
+    timestamp: edit.timestamp
+  });
+}
+function applySingleEditUnchecked(state, edit, author) {
+  const lines = state.blocks[edit.block];
+  const idx = lines.findIndex((line) => line.lineId === edit.lineId);
+  if (edit.kind === "retire") {
+    const removed = idx >= 0 ? lines.splice(idx, 1)[0] : void 0;
+    recordOwnership(state, edit, author, removed?.content);
+    recordHistory(state, edit, author, removed?.content);
+    return;
+  }
+  const previousContent = idx >= 0 ? lines[idx].content : void 0;
+  const nextLine = {
+    lineId: edit.lineId,
+    block: edit.block,
+    content: edit.content,
+    author,
+    timestamp: edit.timestamp,
+    tokenCount: lineTokenCount(edit.lineId, edit.content),
+    ...edit.sourceReflectionId ? { sourceReflectionId: edit.sourceReflectionId } : {}
+  };
+  if (idx >= 0) lines[idx] = nextLine;
+  else lines.push(nextLine);
+  recordOwnership(state, edit, author, previousContent);
+  recordHistory(state, edit, author);
+}
+function checkCuratorPermissions(state, edit) {
+  if (!isCuratorManagedBlock(edit.block)) {
+    return `block ${edit.block} is reserved for the main model's free use`;
+  }
+  if (state.modelOwnedLineIds.has(edit.lineId)) {
+    return `line ${edit.lineId} is owned by the main model`;
+  }
+  if (edit.kind !== "retire" && state.modelRejectedContents.has(normalizeComparableContent(edit.content))) {
+    return "content was previously retired or replaced by the main model";
+  }
+  return void 0;
+}
+function foldWorkingContext(entries) {
+  const state = emptyWorkingContext();
+  for (const entry of entries) {
+    if (!isWorkingContextUpdatedEntry(entry)) continue;
+    for (const edit of entry.data.edits) {
+      if (entry.data.author === "curator" && checkCuratorPermissions(state, edit)) continue;
+      applySingleEditUnchecked(state, edit, entry.data.author);
+    }
+  }
+  return state;
+}
+function checkEditExistence(existingIndex, edit) {
+  if (edit.kind === "add") {
+    return existingIndex >= 0 ? `line ${edit.lineId} already exists in ${edit.block}` : void 0;
+  }
+  return existingIndex < 0 ? `line ${edit.lineId} does not exist in ${edit.block}` : void 0;
+}
+function checkDuplicateAndBudget(lines, existingIndex, edit, limit) {
+  const comparable = normalizeComparableContent(edit.content);
+  const duplicate = lines.some(
+    (line, i) => i !== existingIndex && normalizeComparableContent(line.content) === comparable
+  );
+  if (duplicate) return `duplicate line content already present in ${edit.block}`;
+  const replacedTokens = existingIndex >= 0 ? lines[existingIndex].tokenCount : 0;
+  const nextTokens = blockTokenCount(lines) - replacedTokens + lineTokenCount(edit.lineId, edit.content);
+  if (nextTokens > limit) {
+    return `${edit.block} would reach ~${nextTokens} tokens (limit ${limit}); retire or shorten lines first`;
+  }
+  return void 0;
+}
+function checkEditStructureAndBudget(state, edit, limit) {
+  const lines = state.blocks[edit.block];
+  const existingIndex = lines.findIndex((line) => line.lineId === edit.lineId);
+  const existenceError = checkEditExistence(existingIndex, edit);
+  if (existenceError || edit.kind === "retire") return existenceError;
+  return checkDuplicateAndBudget(lines, existingIndex, edit, limit);
+}
+function applyWorkingContextEdits(options) {
+  const limits = options.limits ?? BLOCK_LIMITS_TOKENS;
+  const nextState = cloneWorkingContext(options.state);
+  const accepted = [];
+  const rejected = [];
+  for (const edit of options.edits) {
+    const permissionError = options.author === "curator" ? checkCuratorPermissions(nextState, edit) : void 0;
+    const validationError = permissionError ?? checkEditStructureAndBudget(nextState, edit, limits[edit.block]);
+    if (validationError) {
+      rejected.push({ edit, reason: validationError });
+      continue;
+    }
+    applySingleEditUnchecked(nextState, edit, options.author);
+    accepted.push(edit);
+  }
+  return { accepted, rejected, state: nextState };
+}
+
+// src/working-context/parse.ts
+function readOptionalTrimmedString(value) {
+  return typeof value === "string" ? value.trim() : void 0;
+}
+function readOptionalSourceReflectionId(value, activeReflectionIds) {
+  if (!activeReflectionIds || typeof value !== "string") return void 0;
+  const trimmed = value.trim();
+  return activeReflectionIds.has(trimmed) ? trimmed : void 0;
+}
+function parseRetireInput(input, block, timestamp) {
+  const lineId = readOptionalTrimmedString(input.lineId);
+  if (!isWorkingContextLineId(lineId)) {
+    return { ok: false, reason: "retire requires an 8-hex lineId" };
+  }
+  const reason = normalizeWorkingContextReason(typeof input.reason === "string" ? input.reason : void 0);
+  return { ok: true, edit: { kind: "retire", block, lineId, timestamp, ...reason ? { reason } : {} } };
+}
+function parseWriteInput(options) {
+  const { action, input, block, timestamp, existingLineIds, activeReflectionIds } = options;
+  const rawContent = typeof input.content === "string" ? input.content : void 0;
+  const content = rawContent ? normalizeWorkingContextContent(rawContent) : void 0;
+  if (!content) {
+    return {
+      ok: false,
+      reason: `${action} requires non-empty single-line content without control characters or section XML tags`
+    };
+  }
+  const lineId = action === "add" ? allocateLineId(block, content, existingLineIds) : readOptionalTrimmedString(input.lineId);
+  if (!isWorkingContextLineId(lineId)) {
+    return { ok: false, reason: "update requires an 8-hex lineId" };
+  }
+  const sourceReflectionId = readOptionalSourceReflectionId(input.sourceReflectionId, activeReflectionIds);
+  const reason = normalizeWorkingContextReason(typeof input.reason === "string" ? input.reason : void 0);
+  return {
+    ok: true,
+    edit: {
+      kind: action,
+      block,
+      lineId,
+      content,
+      timestamp,
+      ...sourceReflectionId ? { sourceReflectionId } : {},
+      ...reason ? { reason } : {}
+    }
+  };
+}
+function parseWorkingContextEditInput(options) {
+  const { input, timestamp, existingLineIdsForBlock, activeReflectionIds } = options;
+  if (!isBlockName(input.block)) {
+    return { ok: false, reason: `unknown block "${String(input.block)}"` };
+  }
+  if (input.action === "retire") {
+    return parseRetireInput(input, input.block, timestamp);
+  }
+  if (input.action === "add" || input.action === "update") {
+    return parseWriteInput({
+      action: input.action,
+      input,
+      block: input.block,
+      timestamp,
+      existingLineIds: existingLineIdsForBlock(input.block),
+      activeReflectionIds
+    });
+  }
+  return { ok: false, reason: `unknown action "${String(input.action)}"` };
+}
+
+// src/working-context/recall-counts.ts
+function addIdsFromReflections(items, ids) {
+  if (!Array.isArray(items)) return;
+  for (const item of items) {
+    if (isPlainRecord2(item) && isMemoryId(item.id)) ids.add(item.id);
+  }
+}
+function addIdsFromDirectMatches(matches, ids) {
+  if (!Array.isArray(matches)) return;
+  for (const match of matches) {
+    if (!isPlainRecord2(match) || !isPlainRecord2(match.observation)) continue;
+    if (isMemoryId(match.observation.id)) ids.add(match.observation.id);
+  }
+}
+function collectMatchedMemoryIds(details) {
+  const ids = /* @__PURE__ */ new Set();
+  if (isMemoryId(details.memoryId)) ids.add(details.memoryId);
+  addIdsFromReflections(details.reflections, ids);
+  addIdsFromDirectMatches(details.directObservationMatches, ids);
+  return ids;
+}
+function recallToolResultDetails(entry) {
+  if (entry.type !== "message" || !isPlainRecord2(entry.message)) return void 0;
+  if (entry.message.role !== "toolResult" || entry.message.toolName !== "recall") return void 0;
+  if (!isPlainRecord2(entry.message.details)) return void 0;
+  if (entry.message.details.status === "not_found" || entry.message.details.status === "invalid_id") return void 0;
+  return entry.message.details;
+}
+function countRecallsByMemoryId(entries) {
+  const counts = /* @__PURE__ */ new Map();
+  for (const entry of entries) {
+    const details = recallToolResultDetails(entry);
+    if (!details) continue;
+    for (const id of collectMatchedMemoryIds(details)) {
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
+// src/working-context/render.ts
+var DEFAULT_HISTORY_LIMIT = 20;
+var MAX_HISTORY_REASON_DISPLAY_CHARS = 200;
+function sanitizeSectionText(text) {
+  return text.replace(SECTION_XML_TAG_PATTERN, (match) => match.replace(/^</, "&lt;"));
+}
+function renderBlockSection(block, folded, limits = BLOCK_LIMITS_TOKENS) {
+  const lines = folded.blocks[block];
+  if (lines.length === 0) return void 0;
+  const used = blockTokenCount(lines);
+  const limit = limits[block];
+  const header = `Purpose: ${BLOCK_DESCRIPTIONS[block]}
+Usage: ~${used} / ${limit} tokens`;
+  const body = lines.map((line) => `[${line.lineId}] ${sanitizeSectionText(line.content)}`).join("\n");
+  return `${header}
+
+${body}`;
+}
+function renderWorkingContextSections(folded, limits = BLOCK_LIMITS_TOKENS) {
+  const sections = {};
+  for (const block of WORKING_CONTEXT_BLOCKS) {
+    const rendered = renderBlockSection(block, folded, limits);
+    if (rendered) sections[BLOCK_SECTION_NAMES[block]] = rendered;
+  }
+  return sections;
+}
+function formatHistoryLine(item) {
+  const boundedReason = item.reason ? item.reason.slice(0, MAX_HISTORY_REASON_DISPLAY_CHARS) : void 0;
+  const reason = boundedReason ? ` (${boundedReason})` : "";
+  const content = item.content ? `: ${item.content}` : "";
+  return `- ${item.timestamp} [${item.author}] ${item.kind} ${item.block} [${item.lineId}]${content}${reason}`;
+}
+function formatBlockForInspection(block, folded, limits) {
+  const lines = folded.blocks[block];
+  const used = blockTokenCount(lines);
+  const limit = limits[block];
+  const header = `### ${block} (~${used} / ${limit} tokens) \u2014 ${BLOCK_DESCRIPTIONS[block]}`;
+  if (lines.length === 0) return `${header}
+(empty)`;
+  const formatted = lines.map((line) => {
+    const ownerTag = line.author === "model" ? " [model]" : "";
+    return `[${line.lineId}]${ownerTag} ${line.content}`;
+  });
+  return `${header}
+${formatted.join("\n")}`;
+}
+function formatWorkingContextForPrompt(folded, options = {}) {
+  const limits = options.limits ?? BLOCK_LIMITS_TOKENS;
+  const maxHistory = options.maxHistory ?? DEFAULT_HISTORY_LIMIT;
+  const blocks = options.blocks ?? WORKING_CONTEXT_BLOCKS;
+  const allowedBlocks = new Set(blocks);
+  const blockSections = blocks.map((block) => formatBlockForInspection(block, folded, limits));
+  const recentHistory = maxHistory > 0 ? folded.history.filter((item) => allowedBlocks.has(item.block)).slice(-maxHistory) : [];
+  if (recentHistory.length === 0) return blockSections.join("\n\n");
+  const historySection = `### Recent working-context edit history
+${recentHistory.map(formatHistoryLine).join("\n")}`;
+  return `${blockSections.join("\n\n")}
+
+${historySection}`;
+}
+
+// src/commands/status.ts
+function pct(current, total) {
+  return total > 0 ? Math.round(current / total * 100) : 0;
+}
+function tokenSum(items) {
+  return items.reduce((sum, item) => sum + item.tokenCount, 0);
+}
+function addedSuffix(count) {
+  return count > 0 ? `+${count.toLocaleString()}` : void 0;
+}
+function removedSuffix(count) {
+  return count > 0 ? `-${count.toLocaleString()}` : void 0;
+}
+function appendSuffixes(line, suffixes) {
+  const rendered = suffixes.filter((suffix) => suffix !== void 0);
+  return rendered.length > 0 ? `${line} ${rendered.join(" ")}` : line;
+}
+function formatPassiveLines(passive) {
+  if (!passive) return [];
+  return [
+    "\u2500\u2500 Mode \u2500\u2500",
+    "Passive: automatic memory workers and auto-compaction disabled; manual/Pi compaction, commands, and recall remain active",
+    ""
+  ];
+}
+function formatTitledSection(title, items) {
+  return items.length > 0 ? ["", `\u2500\u2500 ${title} \u2500\u2500`, ...items] : [];
+}
+function formatInFlightLines(runtime) {
+  const items = [];
+  if (runtime.consolidationInFlight) {
+    const phase = runtime.consolidationPhase ? ` (${runtime.consolidationPhase})` : "";
+    items.push(`Consolidation: running${phase}`);
+  }
+  if (runtime.compactInFlight) items.push("Auto-compaction: running");
+  if (runtime.compactHookInFlight) items.push("Compaction hook: running");
+  return formatTitledSection("In flight", items);
+}
+function formatLastErrorLines(runtime) {
+  const items = [];
+  if (runtime.lastObserverError) items.push(`Observer: ${runtime.lastObserverError}`);
+  if (runtime.lastReflectorError) items.push(`Reflector: ${runtime.lastReflectorError}`);
+  if (runtime.lastCuratorError) items.push(`Curator: ${runtime.lastCuratorError}`);
+  if (runtime.lastDropperError) items.push(`Dropper: ${runtime.lastDropperError}`);
+  return formatTitledSection("Last error", items);
+}
+function formatWorkingContextStatusLine(entries) {
+  const wc = foldWorkingContext(entries);
+  let totalLines = 0;
+  const parts = [];
+  for (const block of WORKING_CONTEXT_BLOCKS) {
+    const lines = wc.blocks[block];
+    totalLines += lines.length;
+    if (lines.length > 0) {
+      parts.push(`${block} ~${blockTokenCount(lines)}/${BLOCK_LIMITS_TOKENS[block]}`);
+    }
+  }
+  if (totalLines === 0) return "Working context: 0 lines";
+  const suffix = totalLines === 1 ? "line" : "lines";
+  return `Working context: ${totalLines} ${suffix} (${parts.join(", ")} tokens)`;
+}
+function formatStatusReport(entries, runtime, contextWindow) {
+  const folded = foldLedger(entries);
+  const visible = visibleProjection(entries);
+  const full = fullProjection(entries);
+  const drift = diffProjection(visible, full);
+  const visibleObservationTokens = tokenSum(visible.observations);
+  const visibleReflectionTokens = tokenSum(visible.reflections);
+  const activeObservationPool = observationPoolMetrics(
+    folded.activeObservations,
+    runtime.config.observationsPoolTargetTokens
+  );
+  const observationLine2 = appendSuffixes(
+    `Observations: ${folded.observations.length} recorded / ${folded.droppedObservationIds.size} dropped / ${folded.activeObservations.length} active / ${visible.observations.length} visible`,
+    [addedSuffix(drift.observationsOnlyInFull.length), removedSuffix(drift.droppedOnlyInFull.length)]
+  );
+  const reflectionLine2 = appendSuffixes(
+    `Reflections:  ${folded.reflections.length} recorded / ${visible.reflections.length} visible`,
+    [addedSuffix(drift.reflectionsOnlyInFull.length)]
+  );
+  const obsProgress = rawTokensSinceObservationCoverage(entries);
+  const reflectionProgress = observedTokensSinceReflectionCoverage(entries);
+  const compactionProgress2 = compactionProgress(runtime, entries);
+  const unobservedSinceCompaction = Math.max(
+    0,
+    rawTokensSinceLastCompaction(entries) - observedTokensSinceLastCompaction(entries)
+  );
+  const compactThreshold = resolveCompactAfterTokens(runtime.config, contextWindow);
+  const lines = [
+    ...formatPassiveLines(runtime.config.passive === true),
+    "\u2500\u2500 Memory \u2500\u2500",
+    observationLine2,
+    reflectionLine2,
+    formatWorkingContextStatusLine(entries),
+    "",
+    "\u2500\u2500 Activity \u2500\u2500",
+    `Next observation: ~${obsProgress.toLocaleString()} / ${runtime.config.observeAfterTokens.toLocaleString()} tokens (${pct(obsProgress, runtime.config.observeAfterTokens)}%)`,
+    `Next reflection:  ~${reflectionProgress.toLocaleString()} / ${runtime.config.reflectAfterTokens.toLocaleString()} observed tokens (${pct(reflectionProgress, runtime.config.reflectAfterTokens)}%)`,
+    `Next compaction:  ~${compactionProgress2.toLocaleString()} / ${compactThreshold.toLocaleString()} ${progressLabel(runtime)} source tokens (${pct(compactionProgress2, compactThreshold)}%)`,
+    `Observer backlog: ~${unobservedSinceCompaction.toLocaleString()} unobserved source tokens since the compaction boundary`,
+    `Visible observation pool: ~${visibleObservationTokens.toLocaleString()} / ${runtime.config.observationsPoolMaxTokens.toLocaleString()} tokens (${pct(visibleObservationTokens, runtime.config.observationsPoolMaxTokens)}%)`,
+    `Active observation pool: ~${activeObservationPool.observationTokens.toLocaleString()} / ${runtime.config.observationsPoolTargetTokens.toLocaleString()} target tokens (${pct(activeObservationPool.observationTokens, runtime.config.observationsPoolTargetTokens)}%)`,
+    `Reflection pool:         ~${visibleReflectionTokens.toLocaleString()} tokens`,
+    ...formatInFlightLines(runtime),
+    ...formatLastErrorLines(runtime)
+  ];
+  return lines.join("\n");
+}
+function registerStatusCommand(pi, runtime) {
+  pi.registerCommand("amnesia:status", {
+    description: "Show amnesia memory status",
+    handler: async (_args, ctx) => {
+      runtime.ensureConfig(ctx.cwd);
+      const entries = ctx.sessionManager.getBranch();
+      const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : void 0;
+      ctx.ui.notify(formatStatusReport(entries, runtime, contextWindow), "info");
+    }
+  });
+}
+
+// src/clipboard.ts
+import { spawn } from "node:child_process";
+function getClipboardCommands(platform = process.platform) {
+  switch (platform) {
+    case "darwin":
+      return [{ command: "pbcopy", args: [] }];
+    case "win32":
+      return [{ command: "clip", args: [] }];
+    default:
+      return [
+        { command: "wl-copy", args: [] },
+        { command: "xclip", args: ["-selection", "clipboard"] },
+        { command: "xsel", args: ["--clipboard", "--input"] },
+        { command: "termux-clipboard-set", args: [] }
+      ];
+  }
+}
+async function copyTextToClipboard(text, runner = runClipboardCommand, commands = getClipboardCommands()) {
+  for (const command of commands) {
+    if (await runner(command, text)) return true;
+  }
+  return false;
+}
+function runClipboardCommand(command, text, options = {}) {
+  const spawnFn = options.spawnFn ?? spawn;
+  const timeoutMs = options.timeoutMs ?? 2e3;
+  return new Promise((resolve) => {
+    let settled = false;
+    let timeout;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (timeout) clearTimeout(timeout);
+      resolve(ok);
+    };
+    const child = spawnFn(command.command, command.args, {
+      stdio: ["pipe", "ignore", "ignore"]
+    });
+    timeout = setTimeout(() => {
+      child.kill();
+      finish(false);
+    }, timeoutMs);
+    child.on("error", () => finish(false));
+    child.on("close", (code) => finish(code === 0));
+    child.stdin.on("error", () => void 0);
+    child.stdin.end(text, "utf8");
+  });
+}
+
+// src/commands/view.ts
+function firstArg(args) {
+  if (Array.isArray(args)) return typeof args[0] === "string" ? args[0] : void 0;
+  if (typeof args === "string") return args.trim().split(/\s+/)[0];
+  if (args && typeof args === "object" && "mode" in args) {
+    const mode = args.mode;
+    return typeof mode === "string" ? mode : void 0;
+  }
+  return void 0;
+}
+function renderList(items, render2, empty) {
+  return items.length > 0 ? items.map(render2).join("\n") : empty;
+}
+function renderWorkingContextSection(entries) {
+  const wc = foldWorkingContext(entries);
+  const blockTexts2 = [];
+  for (const block of WORKING_CONTEXT_BLOCKS) {
+    const lines = wc.blocks[block];
+    if (lines.length === 0) continue;
+    const body = lines.map((line) => `[${line.lineId}] ${line.content}`).join("\n");
+    blockTexts2.push(`[${block}]
+${body}`);
+  }
+  if (blockTexts2.length === 0) return [];
+  return ["\u2500\u2500 Working context \u2500\u2500", blockTexts2.join("\n\n"), ""];
+}
+function renderContentOnlyProjection(entries, projection, emptyScope) {
+  return [
+    ...renderWorkingContextSection(entries),
+    "\u2500\u2500 Reflections \u2500\u2500",
+    renderList(projection.reflections, reflectionToSummaryLine, `No ${emptyScope} reflections.`),
+    "",
+    "\u2500\u2500 Observations \u2500\u2500",
+    renderList(projection.observations, observationToSummaryLine, `No ${emptyScope} observations.`)
+  ].join("\n");
+}
+function registerViewCommand(pi, runtime, options = {}) {
+  const copyToClipboard = options.copyToClipboard ?? copyTextToClipboard;
+  pi.registerCommand("amnesia:view", {
+    description: "Print and copy amnesia memory content (visible by default, full for recorded memory)",
+    handler: async (args, ctx) => {
+      runtime.ensureConfig(ctx.cwd);
+      const entries = ctx.sessionManager.getBranch();
+      const mode = firstArg(args);
+      const notifyWithCopy = async (output) => {
+        const copied = await copyToClipboard(output).catch(() => false);
+        ctx.ui.notify(
+          copied ? `${output}
+
+Copied /amnesia:view output to clipboard.` : `${output}
+
+Warning: failed to copy /amnesia:view output to clipboard.`,
+          "info"
+        );
+      };
+      if (mode === "full") {
+        await notifyWithCopy(renderContentOnlyProjection(entries, fullProjection(entries), "recorded"));
+        return;
+      }
+      if (mode && mode !== "visible") {
+        ctx.ui.notify("Usage: /amnesia:view [full]", "info");
+        return;
+      }
+      await notifyWithCopy(renderContentOnlyProjection(entries, visibleProjection(entries), "visible"));
+    }
+  });
+}
+
+// src/debug-log.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+import { existsSync as existsSync2, mkdirSync, renameSync, statSync, unlinkSync, appendFileSync } from "node:fs";
+import { dirname, join as join2 } from "node:path";
+import { getAgentDir as getAgentDir2 } from "@earendil-works/pi-coding-agent";
+var DEBUG_LOG_MAX_BYTES = 10 * 1024 * 1024;
+var DEBUG_LOG_RELATIVE_PATH = join2("pi-amnesia", "debug.ndjson");
+var DEBUG_LOG_SESSION_DIR_RELATIVE_PATH = join2("pi-amnesia", "debug");
+var storage = new AsyncLocalStorage();
+function withDebugLogContext(context, fn) {
+  const parent = storage.getStore();
+  return storage.run({ ...parent, ...context }, fn);
+}
+function safeDebugLogSessionId(sessionId) {
+  const trimmed = sessionId?.trim();
+  if (!trimmed) return void 0;
+  const sanitized = trimmed.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 128);
+  if (!/[A-Za-z0-9]/.test(sanitized)) return void 0;
+  return sanitized;
+}
+function debugLogRelativePath(context) {
+  const safeSessionId = safeDebugLogSessionId(context.sessionId);
+  return safeSessionId ? join2(DEBUG_LOG_SESSION_DIR_RELATIVE_PATH, `${safeSessionId}.ndjson`) : DEBUG_LOG_RELATIVE_PATH;
+}
+function debugLog(event, data = {}) {
+  const context = storage.getStore();
+  if (context?.enabled !== true) return;
+  try {
+    const path = join2(getAgentDir2(), debugLogRelativePath(context));
+    mkdirSync(dirname(path), { recursive: true });
+    rotateIfNeeded(path);
+    const payload = {
+      ts: (/* @__PURE__ */ new Date()).toISOString(),
+      event,
+      cwd: context.cwd,
+      sessionId: context.sessionId,
+      sessionFile: context.sessionFile,
+      runId: context.runId,
+      data
+    };
+    appendFileSync(path, `${JSON.stringify(payload)}
+`, "utf-8");
+  } catch {
+  }
+}
+function rotateIfNeeded(path) {
+  if (!existsSync2(path)) return;
+  if (statSync(path).size < DEBUG_LOG_MAX_BYTES) return;
+  const backupPath = `${path}.1`;
+  if (existsSync2(backupPath)) unlinkSync(backupPath);
+  renameSync(path, backupPath);
+}
+
+// src/guard/store.ts
+import { createHash as createHash2 } from "node:crypto";
+function hashId2(text) {
+  return createHash2("sha1").update(text).digest("hex").slice(0, 10);
+}
+var DEFAULT_MAX_ORIGINALS = 2e3;
+var Store = class {
+  #originals = /* @__PURE__ */ new Map();
+  #forms = /* @__PURE__ */ new Map();
+  /** scope -> texts that are a form in that scope, to recognise an already-applied form. */
+  #formTexts = /* @__PURE__ */ new Map();
+  #maxOriginals;
+  /** Successful recall calls, for the request-guard log. */
+  retrievals = 0;
+  constructor({ maxOriginals = DEFAULT_MAX_ORIGINALS } = {}) {
+    this.#maxOriginals = maxOriginals;
+  }
+  /** The original text for an id, or undefined once it was dropped (or never stored). */
+  original(id) {
+    return this.#originals.get(id);
+  }
+  /** The form stored for an id in a scope: `{ compressed, collapsed }`, or undefined. */
+  form(scope, id) {
+    return this.#forms.get(`${scope}:${id}`);
+  }
+  /** True when `text` is itself a form stored in `scope`, so it must not be compressed again. */
+  isForm(scope, text) {
+    return this.#formTexts.get(scope)?.has(text) ?? false;
+  }
+  /**
+   * Records `original` and its form for `scope`. Forms are kept forever, so the sticky form
+   * survives. Only the `maxOriginals` most recent originals are kept; the oldest lose their
+   * original and retrieval falls back to the session's branch texts.
+   */
+  remember(scope, original, compressed, collapsed = false) {
+    const id = hashId2(original);
+    this.#originals.delete(id);
+    this.#originals.set(id, original);
+    while (this.#originals.size > this.#maxOriginals) {
+      const [oldest] = this.#originals.keys();
+      this.#originals.delete(oldest);
+    }
+    this.#forms.set(`${scope}:${id}`, { compressed, collapsed });
+    let texts = this.#formTexts.get(scope);
+    if (!texts) {
+      texts = /* @__PURE__ */ new Set();
+      this.#formTexts.set(scope, texts);
+    }
+    texts.add(compressed);
+  }
+};
+
+// src/hooks/compaction-hook.ts
+import {
+  sessionEntryToContextMessages
+} from "@earendil-works/pi-coding-agent";
+
+// src/agents/observer/agent.ts
+import { Type } from "typebox";
 
 // src/agents/worker-loop.ts
 import { agentLoop } from "@earendil-works/pi-agent-core";
@@ -2454,7 +2915,7 @@ function recordObserverBatch(params, allowedSourceEntryIds, accumulated) {
       continue;
     }
     const content = truncateRecordContent(obs.content);
-    const id = hashId2(content);
+    const id = hashId(content);
     if (accumulated.has(id)) {
       duplicates++;
       continue;
@@ -2561,8 +3022,217 @@ async function runObserver(args) {
   return observations;
 }
 
-// src/agents/dropper/agent.ts
+// src/agents/curator/agent.ts
 import { Type as Type2 } from "typebox";
+
+// src/agents/curator/prompts.ts
+var CURATOR_SYSTEM = `You curate three small working-context blocks that sit in the main agent's system prompt across turns and compactions:
+
+- project: project-specific context learned in this session.
+- user: user-specific context.
+- task: current task state.
+
+Rules:
+1. Keep blocks concise, high-signal, and current. Each line must be a single line (no newlines).
+2. Promote only durable, currently active facts from ACTIVE REFLECTIONS \u2014 prioritize items the main agent has recalled repeatedly ([recalls: N]) and corrections that prevent repeating mistakes.
+3. Respect model ownership: lines marked [model] and content retired by [model] in recent history belong to the main agent and cannot be overwritten or re-added.
+4. Respect per-block token limits. When a block is near its limit, retire stale or least-useful curator lines before adding new ones; edits in one call are applied sequentially.
+5. Retire curator lines in task, project, or user when active reflections show they are completed, superseded, or no longer relevant.
+6. If the current blocks are already accurate and sufficient, make no tool calls and stop.`;
+
+// src/agents/curator/agent.ts
+var CuratorStreamError = class extends WorkerStreamError {
+  constructor(stopReason, errorMessage) {
+    super("curator", stopReason, errorMessage);
+    this.name = "CuratorStreamError";
+  }
+};
+var CuratorEditItemSchema = Type2.Object({
+  action: Type2.Union([Type2.Literal("add"), Type2.Literal("update"), Type2.Literal("retire")]),
+  block: Type2.Union([Type2.Literal("project"), Type2.Literal("user"), Type2.Literal("task")]),
+  content: Type2.Optional(Type2.String({ minLength: 1 })),
+  lineId: Type2.Optional(Type2.String({ minLength: 1 })),
+  sourceReflectionId: Type2.Optional(Type2.String({ minLength: 1 })),
+  reason: Type2.Optional(Type2.String({ minLength: 1 }))
+});
+var EditWorkingContextSchema = Type2.Object({
+  edits: Type2.Array(CuratorEditItemSchema, { minItems: 1 })
+});
+function formatReflectionWithRecall(reflection, recallCounts) {
+  const count = recallCounts?.get(reflection.id) ?? 0;
+  const recallTag = count > 0 ? ` [recalls: ${count}]` : "";
+  return `${reflectionToSummaryLine(reflection)}${recallTag}`;
+}
+function buildCuratorUserPrompt(options) {
+  const limits = options.limits ?? BLOCK_LIMITS_TOKENS;
+  const blocksText = formatWorkingContextForPrompt(options.workingContext, {
+    limits,
+    blocks: CURATOR_MANAGED_BLOCKS
+  });
+  const reflectionsText = joinOrEmpty(
+    options.activeReflections.map((reflection) => formatReflectionWithRecall(reflection, options.recallCounts))
+  );
+  return `CURRENT WORKING CONTEXT:
+${blocksText}
+
+ACTIVE REFLECTIONS:
+${reflectionsText}
+
+Call edit_working_context only if a block should be updated, or respond briefly with no tool calls when no change is needed.`;
+}
+function formatBlockUsageSummary(state, limits) {
+  return CURATOR_MANAGED_BLOCKS.map(
+    (block) => `${block}: ~${blockTokenCount(state.blocks[block])}/${limits[block]}`
+  ).join(", ");
+}
+function formatCuratorToolReply(options) {
+  const { acceptedCount, rejections, state, limits } = options;
+  const lines = [
+    `Accepted ${acceptedCount} ${pluralize(acceptedCount, "edit")}; rejected ${rejections.length}.`,
+    `Usage: ${formatBlockUsageSummary(state, limits)} tokens.`
+  ];
+  for (const reason of rejections) lines.push(`Rejected: ${reason}`);
+  return lines.join("\n");
+}
+function existingIdsByBlock(state) {
+  return {
+    project: new Set(state.blocks.project.map((line) => line.lineId)),
+    user: new Set(state.blocks.user.map((line) => line.lineId)),
+    task: new Set(state.blocks.task.map((line) => line.lineId)),
+    notes: new Set(state.blocks.notes.map((line) => line.lineId))
+  };
+}
+function parseCuratorBatch(options) {
+  const { rawEdits, state, timestamp, activeReflectionIds } = options;
+  if (!Array.isArray(rawEdits) || rawEdits.length === 0) {
+    return { candidateEdits: [], rejections: ["edits must be a non-empty array"], requestedCount: 0 };
+  }
+  const knownIds = existingIdsByBlock(state);
+  const candidateEdits = [];
+  const rejections = [];
+  for (const item of rawEdits) {
+    const input = item && typeof item === "object" ? item : {};
+    const parsed = parseWorkingContextEditInput({
+      input,
+      timestamp,
+      existingLineIdsForBlock: (block) => knownIds[block],
+      activeReflectionIds
+    });
+    if (!parsed.ok) {
+      rejections.push(parsed.reason);
+      continue;
+    }
+    if (parsed.edit.kind === "add") knownIds[parsed.edit.block].add(parsed.edit.lineId);
+    candidateEdits.push(parsed.edit);
+  }
+  return { candidateEdits, rejections, requestedCount: rawEdits.length };
+}
+function buildCuratorTool(options) {
+  const { activeReflectionIds, limits, timestamp: getTimestamp, acceptedEdits, stats } = options;
+  let currentState = options.initialState;
+  return {
+    name: "edit_working_context",
+    label: "Edit working context",
+    description: "Add, update, or retire lines in the project, user, or task working-context blocks.",
+    parameters: EditWorkingContextSchema,
+    execute: async (_id, params) => {
+      stats.toolCallCount++;
+      const batch = parseCuratorBatch({
+        rawEdits: params?.edits,
+        state: currentState,
+        timestamp: getTimestamp(),
+        activeReflectionIds
+      });
+      stats.requestedEdits += batch.requestedCount;
+      const outcome = applyWorkingContextEdits({
+        state: currentState,
+        edits: batch.candidateEdits,
+        author: "curator",
+        limits
+      });
+      currentState = outcome.state;
+      for (const edit of outcome.accepted) acceptedEdits.push(edit);
+      for (const rejected of outcome.rejected) batch.rejections.push(rejected.reason);
+      stats.acceptedEdits += outcome.accepted.length;
+      stats.rejectedEdits += batch.rejections.length;
+      agentLog("curator.tool_call", {
+        toolCallCount: stats.toolCallCount,
+        requestedEdits: batch.requestedCount,
+        acceptedEdits: outcome.accepted.length,
+        rejectedEdits: batch.rejections.length,
+        totalAccepted: acceptedEdits.length
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: formatCuratorToolReply({
+              acceptedCount: outcome.accepted.length,
+              rejections: batch.rejections,
+              state: currentState,
+              limits
+            })
+          }
+        ],
+        details: {
+          accepted: outcome.accepted.length,
+          rejected: batch.rejections.length,
+          totalAccepted: acceptedEdits.length
+        }
+      };
+    }
+  };
+}
+function logCuratorStart(workingContext, activeReflections, recallCounts) {
+  agentLog("curator.agent_start", {
+    activeReflectionCount: activeReflections.length,
+    recalledReflectionCount: recallCounts?.size ?? 0,
+    blockLineCounts: {
+      project: workingContext.blocks.project.length,
+      user: workingContext.blocks.user.length,
+      task: workingContext.blocks.task.length
+    }
+  });
+}
+async function runCurator(args) {
+  const { workingContext, activeReflections, recallCounts } = args;
+  if (activeReflections.length === 0 && !hasCuratorEditableLines(workingContext)) {
+    return void 0;
+  }
+  const limits = args.limits ?? BLOCK_LIMITS_TOKENS;
+  const timestamp = args.timestamp ?? nowTimestamp;
+  const acceptedEdits = [];
+  const stats = {
+    toolCallCount: 0,
+    requestedEdits: 0,
+    acceptedEdits: 0,
+    rejectedEdits: 0
+  };
+  logCuratorStart(workingContext, activeReflections, recallCounts);
+  const tool = buildCuratorTool({
+    initialState: workingContext,
+    activeReflectionIds: new Set(activeReflections.map((reflection) => reflection.id)),
+    limits,
+    timestamp,
+    acceptedEdits,
+    stats
+  });
+  const { streamError } = await runWorkerLoop({
+    agentName: "curator",
+    systemPrompt: CURATOR_SYSTEM,
+    userText: buildCuratorUserPrompt({ workingContext, activeReflections, recallCounts, limits }),
+    tool,
+    args
+  });
+  if (acceptedEdits.length === 0 && streamError) {
+    throw new CuratorStreamError(streamError.stopReason, streamError.errorMessage);
+  }
+  agentLog("curator.result", { ...stats, resultCount: acceptedEdits.length });
+  return acceptedEdits.length > 0 ? acceptedEdits : void 0;
+}
+
+// src/agents/dropper/agent.ts
+import { Type as Type3 } from "typebox";
 
 // src/agents/dropper/coverage.ts
 var REFLECTION_COVERAGE_DROP_RANK = {
@@ -2715,9 +3385,9 @@ var RELEVANCE_DROP_RANK = {
   high: 2,
   critical: 3
 };
-var DropObservationsSchema = Type2.Object({
-  ids: Type2.Array(Type2.String({ minLength: 1 }), { minItems: 1 }),
-  reason: Type2.Optional(Type2.String())
+var DropObservationsSchema = Type3.Object({
+  ids: Type3.Array(Type3.String({ minLength: 1 }), { minItems: 1 }),
+  reason: Type3.Optional(Type3.String())
 });
 function relevanceCounts(observations) {
   return observations.reduce(
@@ -2929,7 +3599,7 @@ async function runDropper(args) {
 }
 
 // src/agents/reflector/agent.ts
-import { Type as Type3 } from "typebox";
+import { Type as Type4 } from "typebox";
 
 // src/agents/reflector/prompts.ts
 var REFLECTOR_SYSTEM = `You are the reflection agent for a coding assistant.
@@ -3021,19 +3691,19 @@ var ReflectorStreamError = class extends WorkerStreamError {
     this.name = "ReflectorStreamError";
   }
 };
-var RecordReflectionsSchema = Type3.Object({
-  reflections: Type3.Optional(
-    Type3.Array(
-      Type3.Object({
-        content: Type3.String({ minLength: 1 }),
-        supportingObservationIds: Type3.Array(Type3.String({ minLength: 1 }), { minItems: 1 }),
-        supersedes: Type3.Optional(
-          Type3.Array(Type3.String({ minLength: 1 }), {
+var RecordReflectionsSchema = Type4.Object({
+  reflections: Type4.Optional(
+    Type4.Array(
+      Type4.Object({
+        content: Type4.String({ minLength: 1 }),
+        supportingObservationIds: Type4.Array(Type4.String({ minLength: 1 }), { minItems: 1 }),
+        supersedes: Type4.Optional(
+          Type4.Array(Type4.String({ minLength: 1 }), {
             description: "Existing reflection ids replaced or refined by this reflection. Use only ids from CURRENT REFLECTIONS."
           })
         ),
-        supersessionReason: Type3.Optional(
-          Type3.String({
+        supersessionReason: Type4.Optional(
+          Type4.String({
             minLength: 1,
             description: "Brief reason why the listed existing reflections are superseded."
           })
@@ -3041,11 +3711,11 @@ var RecordReflectionsSchema = Type3.Object({
       })
     )
   ),
-  retractions: Type3.Optional(
-    Type3.Array(
-      Type3.Object({
-        reflectionId: Type3.String({ minLength: 1 }),
-        reason: Type3.Optional(Type3.String({ minLength: 1 }))
+  retractions: Type4.Optional(
+    Type4.Array(
+      Type4.Object({
+        reflectionId: Type4.String({ minLength: 1 }),
+        reason: Type4.Optional(Type4.String({ minLength: 1 }))
       }),
       {
         description: "Existing reflection ids from CURRENT REFLECTIONS that are no longer true or no longer relevant and need no replacement."
@@ -3146,7 +3816,7 @@ function recordReflectionBatch(options) {
       rejected++;
       continue;
     }
-    const id = hashId2(content);
+    const id = hashId(content);
     if (existingReflectionIds.has(id) || accumulated.has(id)) {
       duplicates++;
       continue;
@@ -3318,7 +3988,7 @@ function realContextTokens(ctx) {
   const tokens = usage?.tokens;
   return typeof tokens === "number" && Number.isFinite(tokens) ? tokens : void 0;
 }
-function stageDue(entries, runtime, currentTokens, customType, rawEstimateFn, threshold) {
+function stageDue(entries, currentTokens, customType, rawEstimateFn, threshold) {
   if (rawEstimateFn(entries) >= threshold) return true;
   if (currentTokens !== void 0) {
     const real = realTokensSinceAnchor(entries, customType, currentTokens);
@@ -3334,14 +4004,12 @@ function stageTokens(entries, customType, currentTokens, rawEstimateFn) {
 function anyStageDue(entries, runtime, currentTokens) {
   return stageDue(
     entries,
-    runtime,
     currentTokens,
     AMNESIA_OBSERVATIONS_RECORDED,
     rawTokensSinceObservationCoverage,
     runtime.config.observeAfterTokens
   ) || stageDue(
     entries,
-    runtime,
     currentTokens,
     AMNESIA_REFLECTIONS_RECORDED,
     observedTokensSinceReflectionCoverage,
@@ -3570,6 +4238,13 @@ async function runConsolidationPipeline(pi, runtime, ctx) {
     () => runReflectorStage(pi, runtime, ctx, resolver)
   );
   if (!reflector.ok || reflector.value.outcome === "abort") return;
+  const curator = await runGuardedStage(
+    runtime,
+    ctx,
+    "curator",
+    () => runCuratorStage(pi, runtime, ctx, resolver, reflector.value.effectiveReflectionCoverageId)
+  );
+  if (wasAborted(runtime) || curator.ok && curator.value === "abort") return;
   await runGuardedStage(
     runtime,
     ctx,
@@ -3970,6 +4645,115 @@ async function runDropperStage(pi, runtime, ctx, resolver, sameRunReflections, s
     return "abort";
   }
   appendDropperOutcome(pi, entries, observationCoverageId, prepared.sameRunReflectionCoverageId, droppedIds);
+  return "continue";
+}
+function prepareCuratorRun(ctx, sameRunReflectionCoverageId) {
+  if (!sameRunReflectionCoverageId) {
+    debugLog("curator.waiting_for_reflection", {});
+    return void 0;
+  }
+  const entries = ctx.sessionManager.getBranch();
+  const folded = foldLedger(entries);
+  const workingContext = foldWorkingContext(entries);
+  if (folded.activeReflections.length === 0 && !hasCuratorEditableLines(workingContext)) {
+    return void 0;
+  }
+  return {
+    sameRunReflectionCoverageId,
+    workingContext,
+    activeReflections: folded.activeReflections,
+    recallCounts: countRecallsByMemoryId(entries)
+  };
+}
+function invokeCuratorWorker(runtime, ctx, resolved, resolver, workingContext, activeReflections, recallCounts) {
+  return runStageWithFallback(
+    ctx,
+    "curator",
+    resolved,
+    resolver,
+    (worker) => {
+      const bounded = boundWorkerMemory(
+        activeReflections,
+        [],
+        resolveWorkerMemoryMaxTokens(runtime.config, worker.model.contextWindow)
+      );
+      return runCurator({
+        model: worker.model,
+        apiKey: worker.apiKey,
+        headers: worker.headers,
+        env: worker.env,
+        workingContext,
+        activeReflections: bounded.reflections,
+        recallCounts,
+        maxTurns: runtime.config.agentMaxTurns,
+        maxOutputTokens: runtime.config.agentMaxTokens,
+        signal: consolidationSignal(runtime),
+        thinkingLevel: workerThinkingLevel(runtime, worker),
+        modelRegistry: ctx.modelRegistry
+      });
+    },
+    consolidationSignal(runtime)
+  );
+}
+function persistCuratorEdits(pi, latestEntries, edits, coversUpToId) {
+  if (!edits || edits.length === 0) return [];
+  if (!latestEntries.some((entry) => entry.id === coversUpToId)) {
+    debugLog("curator.branch_changed", { coversUpToId, droppedCount: edits.length });
+    return [];
+  }
+  const latestWorkingContext = foldWorkingContext(latestEntries);
+  const revalidated = applyWorkingContextEdits({
+    state: latestWorkingContext,
+    edits,
+    author: "curator"
+  });
+  const data = buildWorkingContextUpdatedData({
+    author: "curator",
+    edits: revalidated.accepted,
+    coversUpToId
+  });
+  debugLog("curator.append", {
+    proposedCount: edits.length,
+    acceptedCount: revalidated.accepted.length,
+    rejectedCount: revalidated.rejected.length,
+    coversUpToId,
+    appended: data !== void 0
+  });
+  if (data) appendEntry(pi, AMNESIA_WORKING_CONTEXT_UPDATED, data);
+  return revalidated.accepted;
+}
+async function runCuratorStage(pi, runtime, ctx, resolver, sameRunReflectionCoverageId) {
+  const prepared = prepareCuratorRun(ctx, sameRunReflectionCoverageId);
+  if (!prepared) return "continue";
+  notifyWorker(runtime, ctx, "Amnesia: curator updating working context");
+  const resolved = await resolveStageModel(runtime, resolver, "curator");
+  if (!resolved) return "abort";
+  const edits = await invokeCuratorWorker(
+    runtime,
+    ctx,
+    resolved,
+    resolver,
+    prepared.workingContext,
+    prepared.activeReflections,
+    prepared.recallCounts
+  );
+  if (wasAborted(runtime)) {
+    debugLog("curator.aborted", {});
+    return "abort";
+  }
+  const persisted = persistCuratorEdits(
+    pi,
+    ctx.sessionManager.getBranch(),
+    edits,
+    prepared.sameRunReflectionCoverageId
+  );
+  if (persisted.length > 0) {
+    notifyWorker(
+      runtime,
+      ctx,
+      `Amnesia: curator applied ${persisted.length} working-context ${persisted.length === 1 ? "edit" : "edits"}`
+    );
+  }
   return "continue";
 }
 
@@ -5441,7 +6225,7 @@ function budgetCut(message, need, store, total, targetChars) {
   const target = cutTarget(message);
   if (!target || typeof target.text !== "string" || target.text.length < MIN_TRIM_CHARS) return message;
   const { text, withText } = target;
-  const id = hashId(text);
+  const id = hashId2(text);
   const reused = stickyCut(store, id, text, message, withText, total, targetChars);
   if (reused) return reused;
   const cut = isSummary(message) ? cutOmSummary(text, need, id) : cutLines(text, need, id);
@@ -5515,7 +6299,7 @@ function kindSummary(text, id, kind, compressors) {
 }
 function compressText(text, toolName, store, compressors = COMPRESSORS) {
   if (typeof text !== "string" || store.isForm("out", text)) return text;
-  const id = hashId(text);
+  const id = hashId2(text);
   const applied = store.form("out", id);
   if (applied) return applied.compressed;
   if (text.length < MIN_COMPRESS_CHARS) return text;
@@ -5560,13 +6344,13 @@ function pinnedFor(messages, turnStart) {
   return (m, i) => lastAssistant >= 0 && i > lastAssistant && isToolOutput(m) || i >= retrieveFrom && m?.role === "toolResult" && m.toolName === "recall";
 }
 function stickyOne(message, store) {
-  return rewriteMessage(message, (s) => store.form("out", hashId(s))?.compressed ?? s);
+  return rewriteMessage(message, (s) => store.form("out", hashId2(s))?.compressed ?? s);
 }
 function compressOne(message, store, compressors) {
   return rewriteMessage(message, (s, toolName) => compressText(s, toolName, store, compressors));
 }
 function collapseText(text, toolName, store) {
-  const stub = `[old ${toolName || "bash"} output: ${lineCount(text)} lines, ${text.length} chars hidden \xB7 recall id=${hashId(text)}]`;
+  const stub = `[old ${toolName || "bash"} output: ${lineCount(text)} lines, ${text.length} chars hidden \xB7 recall id=${hashId2(text)}]`;
   store.remember("out", text, stub, true);
   return stub;
 }
@@ -5734,6 +6518,25 @@ function registerGuardHook(pi, runtime, store) {
   });
 }
 
+// src/hooks/working-context-hook.ts
+function applyWorkingContextToSections(entries, sections) {
+  const rendered = renderWorkingContextSections(foldWorkingContext(entries));
+  for (const block of WORKING_CONTEXT_BLOCKS) {
+    const sectionName = BLOCK_SECTION_NAMES[block];
+    const text = rendered[sectionName];
+    if (text) sections[sectionName] = text;
+    else delete sections[sectionName];
+  }
+}
+function registerWorkingContextHook(pi) {
+  pi.on("before_agent_start", (event, ctx) => {
+    const sections = event.systemPromptOptions?.sections;
+    if (!sections) return;
+    const entries = ctx.sessionManager.getBranch();
+    applyWorkingContextToSections(entries, sections);
+  });
+}
+
 // src/runtime.ts
 function hasUsableAuth(auth) {
   if (typeof auth.apiKey === "string" && auth.apiKey.length > 0) return true;
@@ -5790,6 +6593,7 @@ var Runtime = class {
   lastObserverError;
   lastReflectorError;
   lastDropperError;
+  lastCuratorError;
   /** provider -> epoch ms of the last availability re-check (see `recheckProviderCredential`). */
   availabilityRecheckedAt = /* @__PURE__ */ new Map();
   /** Deliberate-empty backoff (#23): skip observer re-fires over the same span until enough new tokens arrive. */
@@ -5983,6 +6787,7 @@ var Runtime = class {
     this.lastObserverError = void 0;
     this.lastReflectorError = void 0;
     this.lastDropperError = void 0;
+    this.lastCuratorError = void 0;
     const controller = new AbortController();
     this.consolidationAbortController = controller;
     const promise = this.launchTrackedTask(ctx, "consolidation", work, () => {
@@ -6006,6 +6811,7 @@ var Runtime = class {
     if (phase === "observer") this.lastObserverError = message;
     if (phase === "reflector") this.lastReflectorError = message;
     if (phase === "dropper") this.lastDropperError = message;
+    if (phase === "curator") this.lastCuratorError = message;
     if (ctx.hasUI && ctx.ui) ctx.ui.notify(`Amnesia: ${phase} failed: ${formatNotifyError(message)}`, "warning");
     return message;
   }
@@ -6029,7 +6835,7 @@ var Runtime = class {
 // src/tools/recall.ts
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type as Type4 } from "typebox";
+import { Type as Type5 } from "typebox";
 
 // src/guard/retrieve.ts
 var RETRIEVE_MAX_CHARS = 2e4;
@@ -6095,7 +6901,7 @@ function retrieve({ id, lines, grep, offset } = {}, store, branchTexts2) {
   let original = store.original(key);
   if (original === void 0) {
     for (const t of branchTexts2()) {
-      if (typeof t === "string" && hashId(t) === key) {
+      if (typeof t === "string" && hashId2(t) === key) {
         original = t;
         break;
       }
@@ -6626,22 +7432,22 @@ function createRecallTool(store) {
       "If a summary or marker says text is hidden and the user asks about something you don't see, search it with recall (grep) before answering that you don't know.",
       "Do not use recall as semantic search or transcript browsing; you must already have a specific id from memory or a marker."
     ],
-    parameters: Type4.Object({
-      id: Type4.String({
+    parameters: Type5.Object({
+      id: Type5.String({
         description: "An id shown in compacted memory, /amnesia:view, an [amnesia \u2026] marker, a trimming marker, or a previous recall result. Must be a specific id; this tool does not search by topic."
       }),
-      lines: Type4.Optional(
-        Type4.String({
+      lines: Type5.Optional(
+        Type5.String({
           description: 'Line range of an evicted or trimmed text, e.g. "120-200" or "120-". Not used for memory ids.'
         })
       ),
-      grep: Type4.Optional(
-        Type4.String({
+      grep: Type5.Optional(
+        Type5.String({
           description: "Regex (case-insensitive) to keep matching lines of an evicted or trimmed text, with context. Not used for memory ids."
         })
       ),
-      offset: Type4.Optional(
-        Type4.Number({ description: "Character offset of the next page, from a previous result's trailer." })
+      offset: Type5.Optional(
+        Type5.Number({ description: "Character offset of the next page, from a previous result's trailer." })
       )
     }),
     renderCall(args) {
@@ -6678,6 +7484,96 @@ function registerRecallTool(pi, store) {
   pi.registerTool(store ? createRecallTool(store) : recallTool);
 }
 
+// src/tools/working-context.ts
+import { defineTool as defineTool2 } from "@earendil-works/pi-coding-agent";
+import { Type as Type6 } from "typebox";
+var WORKING_CONTEXT_TOOL_NAME = "working_context";
+var BlockSchema = Type6.Union([
+  Type6.Literal("project"),
+  Type6.Literal("user"),
+  Type6.Literal("task"),
+  Type6.Literal("notes")
+]);
+var WorkingContextToolSchema = Type6.Object({
+  action: Type6.Union([Type6.Literal("add"), Type6.Literal("update"), Type6.Literal("retire")], {
+    description: "Operation to perform on the target working-context block."
+  }),
+  block: BlockSchema,
+  content: Type6.Optional(
+    Type6.String({
+      minLength: 1,
+      description: "Single-line text for add or update."
+    })
+  ),
+  lineId: Type6.Optional(
+    Type6.String({
+      minLength: 1,
+      description: "8-hex line id from the block (required for update and retire)."
+    })
+  ),
+  reason: Type6.Optional(
+    Type6.String({
+      minLength: 1,
+      description: "Optional brief reason; helps the background curator respect retirements and overrides."
+    })
+  )
+});
+function rejectedResult(params, reason, stateSummary) {
+  const text = stateSummary ? `Working context ${params.action} rejected: ${reason}
+
+${stateSummary}` : `Working context ${params.action} rejected: ${reason}`;
+  return {
+    content: [{ type: "text", text }],
+    details: { status: "rejected", action: params.action, block: params.block, reason }
+  };
+}
+function createWorkingContextTool(pi) {
+  return defineTool2({
+    name: WORKING_CONTEXT_TOOL_NAME,
+    label: "Working context",
+    description: "Edit working-context blocks that stay visible in your system prompt across turns and compactions. Blocks: `project` (project-specific context), `user` (user-specific context), `task` (current task state), and `notes` (your own free-use working memory, never edited by the background curator). Your edits take precedence over the background curator.",
+    parameters: WorkingContextToolSchema,
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const entries = ctx.sessionManager.getBranch();
+      const current = foldWorkingContext(entries);
+      const built = parseWorkingContextEditInput({
+        input: params,
+        timestamp: nowTimestamp(),
+        existingLineIdsForBlock: (block) => new Set(current.blocks[block].map((line) => line.lineId))
+      });
+      if (!built.ok) return rejectedResult(params, built.reason);
+      const outcome = applyWorkingContextEdits({ state: current, edits: [built.edit], author: "model" });
+      if (outcome.accepted.length === 0) {
+        const reason = outcome.rejected[0]?.reason ?? "edit rejected";
+        return rejectedResult(params, reason, formatWorkingContextForPrompt(current, { maxHistory: 0 }));
+      }
+      pi.appendEntry(AMNESIA_WORKING_CONTEXT_UPDATED, { author: "model", edits: outcome.accepted });
+      const usedTokens = blockTokenCount(outcome.state.blocks[built.edit.block]);
+      const limitTokens = BLOCK_LIMITS_TOKENS[built.edit.block];
+      const lineId = built.edit.lineId;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Working context ${built.edit.block}: ${built.edit.kind} [${lineId}] (~${usedTokens} / ${limitTokens} tokens).`
+          }
+        ],
+        details: {
+          status: "ok",
+          action: built.edit.kind,
+          block: built.edit.block,
+          lineId,
+          usedTokens,
+          limitTokens
+        }
+      };
+    }
+  });
+}
+function registerWorkingContextTool(pi) {
+  pi.registerTool(createWorkingContextTool(pi));
+}
+
 // src/index.ts
 function piAmnesia(pi) {
   setAgentLog(debugLog);
@@ -6690,9 +7586,11 @@ function piAmnesia(pi) {
   registerCompactionHook(pi, runtime);
   registerEvictionHook(pi, runtime);
   registerGuardHook(pi, runtime, guardStore);
+  registerWorkingContextHook(pi);
   registerStatusCommand(pi, runtime);
   registerViewCommand(pi, runtime);
   registerRecallTool(pi, guardStore);
+  registerWorkingContextTool(pi);
 }
 export {
   piAmnesia as default

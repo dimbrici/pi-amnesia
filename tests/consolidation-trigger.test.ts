@@ -4,6 +4,7 @@ const mockAgents = vi.hoisted(() => ({
 	runObserver: vi.fn(),
 	runReflector: vi.fn(),
 	runDropper: vi.fn(),
+	runCurator: vi.fn(),
 }));
 
 vi.mock("../src/agents/observer/agent.js", async (importOriginal) => ({
@@ -12,15 +13,17 @@ vi.mock("../src/agents/observer/agent.js", async (importOriginal) => ({
 }));
 vi.mock("../src/agents/reflector/agent.js", () => ({ runReflector: mockAgents.runReflector }));
 vi.mock("../src/agents/dropper/agent.js", () => ({ runDropper: mockAgents.runDropper }));
+vi.mock("../src/agents/curator/agent.js", () => ({ runCurator: mockAgents.runCurator }));
 
 import { ObserverStreamError } from "../src/agents/observer/agent.js";
-import { registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
+import { persistCuratorEdits, registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
 import {
 	AMNESIA_OBSERVATIONS_DROPPED,
 	AMNESIA_OBSERVATIONS_RECORDED,
 	AMNESIA_REFLECTIONS_RECORDED,
 	AMNESIA_REFLECTIONS_SUPERSEDED,
 } from "../src/session-ledger/index.js";
+import { AMNESIA_WORKING_CONTEXT_UPDATED, lineIdForContent } from "../src/working-context/index.js";
 import {
 	compactionEntry,
 	observation,
@@ -38,9 +41,11 @@ beforeEach(() => {
 	mockAgents.runObserver.mockReset();
 	mockAgents.runReflector.mockReset();
 	mockAgents.runDropper.mockReset();
+	mockAgents.runCurator.mockReset();
 	mockAgents.runObserver.mockResolvedValue(undefined);
 	mockAgents.runReflector.mockResolvedValue(undefined);
 	mockAgents.runDropper.mockResolvedValue(undefined);
+	mockAgents.runCurator.mockResolvedValue(undefined);
 });
 
 function setup(args: {
@@ -61,9 +66,9 @@ function setup(args: {
 }) {
 	let entries = [...args.entries];
 	let sessionId = args.sessionId ?? "session-1";
-	const handlers: Record<string, ((event: unknown, ctx: any) => void) | undefined> = {};
+	const handlers: Record<string, ((event: unknown, ctx: unknown) => void) | undefined> = {};
 	const pi = {
-		on: vi.fn((eventName: string, cb: (event: unknown, ctx: any) => void) => {
+		on: vi.fn((eventName: string, cb: (event: unknown, ctx: unknown) => void) => {
 			handlers[eventName] = cb;
 		}),
 		appendEntry: vi.fn((customType: string, data: unknown) => {
@@ -137,10 +142,15 @@ function setup(args: {
 			return message;
 		}),
 	};
-	registerConsolidationTrigger(pi as any, runtime as any, { afterIdleConsolidation: args.afterIdleConsolidation });
-	if (!handlers.agent_start) throw new Error("agent_start consolidation handler not registered");
-	if (!handlers.turn_end) throw new Error("turn_end consolidation handler not registered");
-	if (!handlers.agent_settled) throw new Error("agent_settled consolidation handler not registered");
+	registerConsolidationTrigger(pi as never, runtime as never, {
+		afterIdleConsolidation: args.afterIdleConsolidation,
+	});
+	const onAgentStart = handlers.agent_start;
+	const onTurnEnd = handlers.turn_end;
+	const onAgentSettled = handlers.agent_settled;
+	if (!onAgentStart) throw new Error("agent_start consolidation handler not registered");
+	if (!onTurnEnd) throw new Error("turn_end consolidation handler not registered");
+	if (!onAgentSettled) throw new Error("agent_settled consolidation handler not registered");
 	const ctx = {
 		cwd: "/tmp/project",
 		hasUI: true,
@@ -156,9 +166,9 @@ function setup(args: {
 		pi,
 		runtime,
 		ctx,
-		fire: (eventName = "turn_end") => handlers[eventName]!(undefined, ctx),
-		fireAgentStart: () => handlers.agent_start!(undefined, ctx),
-		fireTurnEnd: () => handlers.turn_end!(undefined, ctx),
+		fire: (eventName = "turn_end") => handlers[eventName]?.(undefined, ctx),
+		fireAgentStart: () => onAgentStart(undefined, ctx),
+		fireTurnEnd: () => onTurnEnd(undefined, ctx),
 		runLaunchedWork: async () => {
 			try {
 				await launchedWork?.();
@@ -166,7 +176,7 @@ function setup(args: {
 				resolveLaunched?.();
 			}
 		},
-		fireAgentSettled: () => handlers.agent_settled!(undefined, ctx),
+		fireAgentSettled: () => onAgentSettled(undefined, ctx),
 		addEntries: (...more: TestEntry[]) => {
 			entries = [...entries, ...more];
 		},
@@ -240,7 +250,7 @@ describe("V3 consolidation trigger", () => {
 			textCustomMessage("raw-3", "cccc"),
 		];
 		const { fireTurnEnd, runtime, ctx } = setup({ entries, observeAfterTokens: 5, reflectAfterTokens: 1000 });
-		(ctx as any).getContextUsage = () => ({ tokens: 1000, contextWindow: 65536 });
+		(ctx as Record<string, unknown>).getContextUsage = () => ({ tokens: 1000, contextWindow: 65536 });
 
 		fireTurnEnd();
 
@@ -258,7 +268,7 @@ describe("V3 consolidation trigger", () => {
 			textCustomMessage("raw-2", "bbbb"),
 		];
 		const { fireTurnEnd, runtime, ctx } = setup({ entries, observeAfterTokens: 5, reflectAfterTokens: 1000 });
-		(ctx as any).getContextUsage = () => ({ tokens: 1002, contextWindow: 65536 });
+		(ctx as Record<string, unknown>).getContextUsage = () => ({ tokens: 1002, contextWindow: 65536 });
 
 		fireTurnEnd();
 
@@ -494,6 +504,7 @@ describe("V3 consolidation trigger", () => {
 			[expect.stringMatching(/^Amnesia: observer running on ~\d+-token chunk$/), "info"],
 			["Amnesia: 1 observation recorded", "info"],
 			["Amnesia: reflector running (~2 tokens)", "info"],
+			["Amnesia: curator updating working context", "info"],
 			["Amnesia: dropper running after reflection — active observation pool ~19 / 5 target tokens (380%)", "info"],
 		]);
 	});
@@ -958,7 +969,11 @@ describe("V3 consolidation trigger", () => {
 				entries: [textCustomMessage("raw-1", "aaaaaaaa")],
 				reflectAfterTokens: 999,
 			});
-			(runtime.config as any).fallbackModel = { provider: "opencode-go", id: "deepseek-v4.1-flash", thinking: "high" };
+			(runtime.config as Record<string, unknown>).fallbackModel = {
+				provider: "opencode-go",
+				id: "deepseek-v4.1-flash",
+				thinking: "high",
+			};
 			const fallback = { provider: "opencode-go", id: "deepseek-v4.1-flash", baseUrl: "https://opencode.ai/zen/go/v1" };
 			runtime.resolveModel.mockResolvedValueOnce({
 				ok: true,
@@ -1166,7 +1181,11 @@ describe("V3 consolidation trigger", () => {
 				.mockResolvedValueOnce([obs]);
 			const entries = [textCustomMessage("raw-1", "aaaaaaaa")];
 			const { fire, runLaunchedWork, runtime } = setup({ entries, reflectAfterTokens: 999 });
-			(runtime.config as any).fallbackModel = { provider: "opencode-go", id: "deepseek-v4.1-flash", thinking: "high" };
+			(runtime.config as Record<string, unknown>).fallbackModel = {
+				provider: "opencode-go",
+				id: "deepseek-v4.1-flash",
+				thinking: "high",
+			};
 			runtime.resolveFallbackModel.mockResolvedValueOnce({
 				ok: true,
 				model: { provider: "opencode-go", id: "deepseek-v4.1-flash" },
@@ -1185,7 +1204,10 @@ describe("V3 consolidation trigger", () => {
 			mockAgents.runObserver.mockResolvedValueOnce([first]);
 			const entries = [textCustomMessage("raw-1", "a".repeat(800)), textCustomMessage("raw-2", "b".repeat(800))];
 			const { fire, runLaunchedWork, runtime, ctx } = setup({ entries, reflectAfterTokens: 999 });
-			(runtime.config as any).fallbackModel = { provider: "opencode-go", id: "deepseek-v4.1-flash" };
+			(runtime.config as Record<string, unknown>).fallbackModel = {
+				provider: "opencode-go",
+				id: "deepseek-v4.1-flash",
+			};
 			runtime.resolveModel.mockResolvedValueOnce({
 				ok: true,
 				model: { provider: "anthropic", contextWindow: 200000 },
@@ -1319,7 +1341,7 @@ describe("observer chunk cap", () => {
 			model: { reasoning: true, contextWindow: 1_280 },
 			apiKey: "key",
 			headers: { h: "v" },
-		} as any);
+		} as never);
 
 		fire();
 		await runLaunchedWork();
@@ -1536,5 +1558,199 @@ describe("bounded worker memory in consolidation", () => {
 			supersessions: [{ supersededId: "222222222222", replacedById: "333333333333", reason: "migrated" }],
 			coversUpToId: "raw-2",
 		});
+	});
+});
+
+describe("working-context curator stage in consolidation (D-30, D-46, D-28)", () => {
+	it("runs curator after reflector persists reflections, passing recall counts and appending validated edits", async () => {
+		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], content: "Tests run via npm test." });
+		const refA = reflection("111111111111", ["aaaaaaaaaaaa"], { content: "Tests run via npm test." });
+		const lineId = lineIdForContent("project", "Tests run via npm test.");
+		const entries: TestEntry[] = [
+			textCustomMessage("raw-1", "a".repeat(200)),
+			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
+			{
+				type: "message",
+				id: "recall-1",
+				message: {
+					role: "toolResult",
+					toolName: "recall",
+					content: [{ type: "text", text: "[111111111111] Tests run via npm test." }],
+					details: { status: "ok", memoryId: "111111111111" },
+				},
+			},
+		];
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [refA], supersessions: [] });
+		mockAgents.runCurator.mockResolvedValueOnce([
+			{
+				kind: "add",
+				block: "project",
+				lineId,
+				content: "Tests run via npm test.",
+				timestamp: "2026-12-12 14:00",
+				sourceReflectionId: "111111111111",
+			},
+		]);
+
+		const { fire, runLaunchedWork, pi } = setup({ entries, observeAfterTokens: 999, reflectAfterTokens: 1 });
+		fire();
+		await runLaunchedWork();
+
+		expect(mockAgents.runCurator).toHaveBeenCalledTimes(1);
+		const curatorArgs = mockAgents.runCurator.mock.calls[0][0];
+		expect(curatorArgs.activeReflections).toEqual([refA]);
+		expect(curatorArgs.recallCounts.get("111111111111")).toBe(1);
+		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_WORKING_CONTEXT_UPDATED, {
+			author: "curator",
+			edits: [
+				{
+					kind: "add",
+					block: "project",
+					lineId,
+					content: "Tests run via npm test.",
+					timestamp: "2026-12-12 14:00",
+					sourceReflectionId: "111111111111",
+				},
+			],
+			coversUpToId: "raw-1",
+		});
+	});
+
+	it("skips curator when reflector records no reflections or supersessions", async () => {
+		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
+		const entries: TestEntry[] = [
+			textCustomMessage("raw-1", "a".repeat(200)),
+			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
+		];
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [], supersessions: [] });
+
+		const { fire, runLaunchedWork } = setup({ entries, observeAfterTokens: 999, reflectAfterTokens: 1 });
+		fire();
+		await runLaunchedWork();
+
+		expect(mockAgents.runCurator).not.toHaveBeenCalled();
+	});
+
+	it("records curator failure without blocking the dropper stage", async () => {
+		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], content: "x".repeat(200) });
+		const refA = reflection("111111111111", ["aaaaaaaaaaaa"]);
+		const entries: TestEntry[] = [
+			textCustomMessage("raw-1", "a".repeat(200)),
+			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
+		];
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [refA], supersessions: [] });
+		mockAgents.runCurator.mockRejectedValueOnce(new Error("curator boom"));
+		mockAgents.runDropper.mockResolvedValueOnce(["aaaaaaaaaaaa"]);
+
+		const { fire, runLaunchedWork, runtime } = setup({
+			entries,
+			observeAfterTokens: 999,
+			reflectAfterTokens: 1,
+			observationsPoolTargetTokens: 10,
+		});
+		fire();
+		await runLaunchedWork();
+
+		expect(runtime.recordConsolidationStageError).toHaveBeenCalledWith(expect.anything(), "curator", expect.any(Error));
+		expect(mockAgents.runDropper).toHaveBeenCalledTimes(1);
+	});
+
+	it("re-validates curator edits against concurrent main-model edits before persisting (D-28)", () => {
+		const lineId = lineIdForContent("project", "Keep PRs narrow.");
+		const appended: Array<{ customType: string; data: unknown }> = [];
+		const pi = {
+			appendEntry: vi.fn((customType: string, data: unknown) => {
+				appended.push({ customType, data });
+			}),
+		};
+		const latestEntries: TestEntry[] = [
+			textCustomMessage("raw-1", "a"),
+			{
+				type: "custom",
+				id: "wc-model-1",
+				customType: AMNESIA_WORKING_CONTEXT_UPDATED,
+				data: {
+					author: "model",
+					edits: [
+						{
+							kind: "add",
+							block: "project",
+							lineId,
+							content: "Keep PRs narrow.",
+							timestamp: "2026-12-12 14:00",
+						},
+					],
+				},
+			},
+		];
+
+		const persisted = persistCuratorEdits(
+			pi as never,
+			latestEntries,
+			[
+				{
+					kind: "update",
+					block: "project",
+					lineId,
+					content: "Curator trying to overwrite concurrent model line.",
+					timestamp: "2026-12-12 14:01",
+				},
+			],
+			"raw-1",
+		);
+
+		expect(persisted).toEqual([]);
+		expect(appended).toEqual([]);
+	});
+
+	it("drops curator edits when the branch switched mid-run and coversUpToId is no longer on the branch", () => {
+		const lineId = lineIdForContent("project", "From branch A.");
+		const pi = { appendEntry: vi.fn() };
+		const branchBEntries: TestEntry[] = [textCustomMessage("branch-b-1", "different branch")];
+
+		const persisted = persistCuratorEdits(
+			pi as never,
+			branchBEntries,
+			[
+				{
+					kind: "add",
+					block: "project",
+					lineId,
+					content: "From branch A.",
+					timestamp: "2026-12-12 14:01",
+				},
+			],
+			"branch-a-raw-1",
+		);
+
+		expect(persisted).toEqual([]);
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+	});
+
+	it("aborts curator without persisting edits when consolidation is aborted mid-curator", async () => {
+		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
+		const refA = reflection("111111111111", ["aaaaaaaaaaaa"]);
+		const lineId = lineIdForContent("project", "Should not persist.");
+		const entries: TestEntry[] = [
+			textCustomMessage("raw-1", "a".repeat(200)),
+			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
+		];
+		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [refA], supersessions: [] });
+		const { fireAgentSettled, fireAgentStart, runLaunchedWork, pi } = setup({
+			entries,
+			observeAfterTokens: 999,
+			reflectAfterTokens: 1,
+			consolidateWhenIdle: true,
+		});
+		mockAgents.runCurator.mockImplementationOnce(async () => {
+			fireAgentStart();
+			return [{ kind: "add", block: "project", lineId, content: "Should not persist.", timestamp: "2026-12-12 14:00" }];
+		});
+
+		fireAgentSettled();
+		await runLaunchedWork();
+
+		expect(pi.appendEntry).not.toHaveBeenCalledWith(AMNESIA_WORKING_CONTEXT_UPDATED, expect.anything());
+		expect(mockAgents.runDropper).not.toHaveBeenCalled();
 	});
 });

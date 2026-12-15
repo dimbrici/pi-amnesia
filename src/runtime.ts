@@ -77,7 +77,7 @@ const AVAILABILITY_RECHECK_REARM_MS = 60_000;
 
 type NotifyLevel = "warning" | "info" | "error";
 type Notify = (message: string, type?: NotifyLevel) => void;
-export type ConsolidationPhase = "observer" | "reflector" | "dropper";
+export type ConsolidationPhase = "observer" | "reflector" | "dropper" | "curator";
 
 /**
  * Whether pi positively reports a working credential source for this model's provider.
@@ -131,9 +131,23 @@ function inspectCandidateModel(ctx: ResolveCtx, model: unknown): { provider: str
 	return { provider, isOAuth };
 }
 
+export interface ModelRegistryLike {
+	find(provider: string, id: string): unknown;
+	getApiKeyAndHeaders(model: unknown): Promise<{
+		ok?: unknown;
+		apiKey?: unknown;
+		headers?: unknown;
+		env?: unknown;
+		baseUrl?: unknown;
+	}>;
+	isUsingOAuth?(model: unknown): boolean;
+	hasConfiguredAuth?(model: unknown): boolean;
+	refresh?(options?: unknown): Promise<unknown>;
+}
+
 export interface ResolveCtx {
 	model: unknown;
-	modelRegistry: any;
+	modelRegistry: ModelRegistryLike;
 	hasUI: boolean;
 	ui?: { notify: Notify };
 }
@@ -157,6 +171,7 @@ export class Runtime {
 	lastObserverError: string | undefined;
 	lastReflectorError: string | undefined;
 	lastDropperError: string | undefined;
+	lastCuratorError: string | undefined;
 	/** provider -> epoch ms of the last availability re-check (see `recheckProviderCredential`). */
 	availabilityRecheckedAt = new Map<string, number>();
 	/** Deliberate-empty backoff (#23): skip observer re-fires over the same span until enough new tokens arrive. */
@@ -435,6 +450,7 @@ export class Runtime {
 		this.lastObserverError = undefined;
 		this.lastReflectorError = undefined;
 		this.lastDropperError = undefined;
+		this.lastCuratorError = undefined;
 		const controller = new AbortController();
 		this.consolidationAbortController = controller;
 		const promise = this.launchTrackedTask(ctx, "consolidation", work, () => {
@@ -460,6 +476,7 @@ export class Runtime {
 		if (phase === "observer") this.lastObserverError = message;
 		if (phase === "reflector") this.lastReflectorError = message;
 		if (phase === "dropper") this.lastDropperError = message;
+		if (phase === "curator") this.lastCuratorError = message;
 		if (ctx.hasUI && ctx.ui) ctx.ui.notify(`Amnesia: ${phase} failed: ${formatNotifyError(message)}`, "warning");
 		return message;
 	}

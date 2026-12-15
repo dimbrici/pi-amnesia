@@ -14,6 +14,12 @@ import {
 	rawTokensSinceObservationCoverage,
 	visibleProjection,
 } from "../session-ledger/index.js";
+import {
+	BLOCK_LIMITS_TOKENS,
+	blockTokenCount,
+	foldWorkingContext,
+	WORKING_CONTEXT_BLOCKS,
+} from "../working-context/index.js";
 
 function pct(current: number, total: number): number {
 	return total > 0 ? Math.round((current / total) * 100) : 0;
@@ -64,8 +70,25 @@ function formatLastErrorLines(runtime: Runtime): string[] {
 	const items: string[] = [];
 	if (runtime.lastObserverError) items.push(`Observer: ${runtime.lastObserverError}`);
 	if (runtime.lastReflectorError) items.push(`Reflector: ${runtime.lastReflectorError}`);
+	if (runtime.lastCuratorError) items.push(`Curator: ${runtime.lastCuratorError}`);
 	if (runtime.lastDropperError) items.push(`Dropper: ${runtime.lastDropperError}`);
 	return formatTitledSection("Last error", items);
+}
+
+function formatWorkingContextStatusLine(entries: Entry[]): string {
+	const wc = foldWorkingContext(entries);
+	let totalLines = 0;
+	const parts: string[] = [];
+	for (const block of WORKING_CONTEXT_BLOCKS) {
+		const lines = wc.blocks[block];
+		totalLines += lines.length;
+		if (lines.length > 0) {
+			parts.push(`${block} ~${blockTokenCount(lines)}/${BLOCK_LIMITS_TOKENS[block]}`);
+		}
+	}
+	if (totalLines === 0) return "Working context: 0 lines";
+	const suffix = totalLines === 1 ? "line" : "lines";
+	return `Working context: ${totalLines} ${suffix} (${parts.join(", ")} tokens)`;
 }
 
 function formatStatusReport(entries: Entry[], runtime: Runtime, contextWindow: number | undefined): string {
@@ -102,6 +125,7 @@ function formatStatusReport(entries: Entry[], runtime: Runtime, contextWindow: n
 		"── Memory ──",
 		observationLine,
 		reflectionLine,
+		formatWorkingContextStatusLine(entries),
 		"",
 		"── Activity ──",
 		`Next observation: ~${obsProgress.toLocaleString()} / ${runtime.config.observeAfterTokens.toLocaleString()} tokens (${pct(obsProgress, runtime.config.observeAfterTokens)}%)`,

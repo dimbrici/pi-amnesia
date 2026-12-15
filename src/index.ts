@@ -9,15 +9,18 @@ import { maybeTriggerCompaction, registerCompactionTrigger } from "./hooks/compa
 import { registerConsolidationTrigger } from "./hooks/consolidation-trigger.js";
 import { registerEvictionHook } from "./hooks/eviction-hook.js";
 import { registerGuardHook } from "./hooks/guard-hook.js";
+import { registerWorkingContextHook } from "./hooks/working-context-hook.js";
 import { Runtime } from "./runtime.js";
 import { registerRecallTool } from "./tools/recall.js";
+import { registerWorkingContextTool } from "./tools/working-context.js";
 
 /**
  * pi-amnesia, as MemGPT's tiers:
- *   - working context: recent turns plus eviction markers that quote observations;
+ *   - working context: persistent system-prompt blocks (`project`, `user`, `task`, model-only `notes`)
+ *     plus recent turns and eviction markers that quote observations;
  *   - eviction: observed tool output is swapped for a marker between runs (context_edit), never lost;
  *   - recall storage: the session file, reached by entry id through `recall`;
- *   - consolidation: the observer, reflector and dropper inherited from pi-observational-memory;
+ *   - consolidation: the observer, reflector, background working-context curator, and dropper;
  *   - compaction: the backstop for what eviction cannot shrink;
  *   - request guard: a per-request safety net for provider size limits (off unless configured).
  */
@@ -34,8 +37,10 @@ export default function piAmnesia(pi: ExtensionAPI) {
 	registerCompactionHook(pi, runtime);
 	registerEvictionHook(pi, runtime);
 	registerGuardHook(pi, runtime, guardStore);
+	registerWorkingContextHook(pi);
 
 	registerStatusCommand(pi, runtime);
 	registerViewCommand(pi, runtime);
 	registerRecallTool(pi, guardStore);
+	registerWorkingContextTool(pi);
 }

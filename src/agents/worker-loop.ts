@@ -1,13 +1,13 @@
 import { type AgentContext, type AgentLoopConfig, type AgentTool, agentLoop } from "@earendil-works/pi-agent-core";
-import type { Message, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { Api, Message, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { AGENT_LOOP_MAX_TOKENS, boundedMaxTokens } from "../model-budget.js";
 import { logAgentStreamError } from "./stream-errors.js";
 import { resolveWorkerStreamSimple, type StreamableModelRegistry, type WorkerStreamSimple } from "./worker-stream.js";
 
-export type WorkerAgentName = "observer" | "reflector" | "dropper";
+export type WorkerAgentName = "observer" | "reflector" | "dropper" | "curator";
 
 export interface WorkerRunBaseArgs {
-	model: Model<any>;
+	model: Model<Api>;
 	apiKey?: string;
 	headers?: Record<string, string>;
 	env?: Record<string, string>;
@@ -126,7 +126,7 @@ export async function runWorkerLoop(options: {
 	agentName: WorkerAgentName;
 	systemPrompt: string;
 	userText: string;
-	tool: AgentTool<any>;
+	tool: AgentTool;
 	args: WorkerRunBaseArgs;
 }): Promise<WorkerLoopOutcome> {
 	const { agentName, systemPrompt, userText, tool, args } = options;

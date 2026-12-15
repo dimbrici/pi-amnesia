@@ -8,10 +8,10 @@ pi-amnesia is a fork of [pi-observational-memory](https://github.com/elpapi42/pi
 
 | MemGPT tier     | pi-amnesia                                                                                                                                                 |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Working context | Recent turns, plus eviction markers that quote what each evicted output showed                                                                             |
+| Working context | Four persistent system-prompt blocks (`project`, `user`, `task`, and model-only `notes`) plus recent turns and eviction markers                            |
 | Eviction        | Between agent runs, observed tool output is replaced in context by an `[amnesia …]` marker (a pi `context_edit` entry). The session file is never changed. |
 | Recall storage  | The session file. `recall <entry id>` returns the original output, with `lines`, `grep` and `offset` to read it in parts.                                  |
-| Consolidation   | Observations, reflections and drops, unchanged from pi-observational-memory                                                                                |
+| Consolidation   | Observer, reflector, background working-context curator, and dropper                                                                                       |
 | Backstop        | Compaction, counted on what is still in context, so eviction keeps sessions under it                                                                       |
 | Safety net      | The request guard (off by default) for providers with a hard body size limit                                                                               |
 
@@ -32,6 +32,20 @@ Also covered by: 0c9d8e7f6a5b
 - **Watermarks.** Nothing happens until in-context source passes `evictAboveTokens`; then the oldest large outputs go, in one batch, down to `evictTargetTokens`. The prompt prefix changes in rare jumps, so the cache holds.
 - **Never revisited.** An entry that already has an edit is left alone, and the newest `evictProtectTurns` user turns are never touched.
 
+### Working-context blocks
+
+Four bounded blocks ride inside pi 1.8's native `systemPromptOptions.sections` so durable session state stays in view across turns and compactions without shifting the prompt prefix unnecessarily:
+
+| Block     | Section name      | Budget     | Editors                               |
+| --------- | ----------------- | ---------- | ------------------------------------- |
+| `project` | `amnesia_project` | 500 tokens | background curator and main model     |
+| `user`    | `amnesia_user`    | 300 tokens | background curator and main model     |
+| `task`    | `amnesia_task`    | 500 tokens | background curator and main model     |
+| `notes`   | `amnesia_notes`   | 500 tokens | main model only (free-use scratchpad) |
+
+- **Model wins.** The main model edits blocks directly via the `working_context` tool (`add`, `update`, `retire`). Lines added, updated, or retired by the main model are never overwritten or re-added by the curator, and `notes` is completely hidden from the curator.
+- **Reflection-driven curator.** The background curator runs right after the reflector persists new reflections or supersessions. It reads only the three managed blocks, their recent edit history, active post-supersession reflections, and `recall` hit counts — never raw turns.
+
 ## One recall tool
 
 `recall` takes any id the model sees:
@@ -48,7 +62,7 @@ Also covered by: 0c9d8e7f6a5b
 pi install git:github.com/dimbrici/pi-amnesia
 ```
 
-Remove `pi-observational-memory` first: both register a `recall` tool and compaction hooks. Ledger entries use the `amnesia.*` prefix (`amnesia.observations.recorded`, `amnesia.reflections.recorded`, `amnesia.observations.dropped`, `amnesia.folded`).
+Remove `pi-observational-memory` first: both register a `recall` tool and compaction hooks. Ledger entries use the `amnesia.*` prefix (`amnesia.observations.recorded`, `amnesia.reflections.recorded`, `amnesia.reflections.superseded`, `amnesia.observations.dropped`, `amnesia.working_context.updated`, `amnesia.folded`).
 
 Requires pi 0.87 or newer (`context_edit` entries and the `agent_before_settle` boundary); developed and tested against pi 1.8.
 
