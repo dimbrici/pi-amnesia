@@ -86,6 +86,7 @@ function setup(args: {
 	let launchedWork: (() => Promise<void>) | undefined;
 	let resolveLaunched: (() => void) | undefined;
 	const runtime = {
+		sessionClosed: false,
 		config: {
 			showWorkerNotifications: args.showWorkerNotifications ?? true,
 			passive: args.passive ?? false,
@@ -1558,6 +1559,68 @@ describe("consolidateWhenIdle", () => {
 		});
 		idle.fireAgentSettled();
 		expect(afterIdleConsolidation).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(["shutdown", "SDK disposal"])("discards pending memory work after %s", async (ending) => {
+		const started = Promise.withResolvers<AbortSignal>();
+		const worker = Promise.withResolvers<(typeof obs)[]>();
+		mockAgents.runObserver.mockImplementationOnce(({ signal }: { signal: AbortSignal }) => {
+			started.resolve(signal);
+			return worker.promise;
+		});
+		const afterIdleConsolidation = vi.fn();
+		const { fire, fireAgentSettled, runLaunchedWork, ctx, pi, runtime } = setup({
+			entries: dueEntries,
+			consolidateWhenIdle: true,
+			afterIdleConsolidation,
+		});
+
+		fireAgentSettled();
+		const work = runLaunchedWork();
+		const signal = await started.promise;
+		if (ending === "shutdown") {
+			fire("session_shutdown");
+		} else {
+			Object.defineProperty(ctx, "cwd", {
+				get: () => {
+					throw new Error("This extension ctx is stale after session replacement or reload.");
+				},
+			});
+		}
+		worker.resolve([obs]);
+		await work;
+
+		expect(signal.aborted).toBe(ending === "shutdown");
+		expect(pi.appendEntry).not.toHaveBeenCalled();
+		expect(runtime.recordConsolidationStageError).not.toHaveBeenCalled();
+		expect(afterIdleConsolidation).not.toHaveBeenCalled();
+	});
+
+	it("does not start a fallback after the SDK disposes the worker's context", async () => {
+		const started = Promise.withResolvers<void>();
+		const worker = Promise.withResolvers<never>();
+		mockAgents.runObserver.mockImplementationOnce(() => {
+			started.resolve();
+			return worker.promise;
+		});
+		const { fireAgentSettled, runLaunchedWork, ctx, runtime } = setup({
+			entries: dueEntries,
+			consolidateWhenIdle: true,
+		});
+
+		fireAgentSettled();
+		const work = runLaunchedWork();
+		await started.promise;
+		Object.defineProperty(ctx, "cwd", {
+			get: () => {
+				throw new Error("This extension ctx is stale after session replacement or reload.");
+			},
+		});
+		worker.reject(new Error("worker stream closed"));
+		await work;
+
+		expect(runtime.resolveFallbackModel).not.toHaveBeenCalled();
+		expect(runtime.recordConsolidationStageError).not.toHaveBeenCalled();
 	});
 });
 

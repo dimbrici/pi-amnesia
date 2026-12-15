@@ -7,6 +7,7 @@ import {
 	observedTokensSinceLastCompaction,
 	rawTokensSinceLastCompaction,
 } from "../session-ledger/index.js";
+import { isSessionContextActive } from "./session-context.js";
 
 /**
  * Source tokens counted toward the proactive threshold. Normally only tokens
@@ -41,13 +42,13 @@ export function registerCompactionTrigger(pi: ExtensionAPI, runtime: Runtime): v
 
 type NotifyFn = (message: string, level: "info" | "error") => void;
 
-function createNotifier(ctx: CompactionTriggerCtx): NotifyFn {
+function createNotifier(runtime: Runtime, ctx: CompactionTriggerCtx): NotifyFn {
 	// Capture ctx properties synchronously — the setTimeout + async work below
 	// may outlive the extension ctx (stale after session replacement/reload).
 	const hasUI = ctx.hasUI;
 	const ui = ctx.ui;
 	return (message, level) => {
-		if (hasUI && ui) ui.notify(message, level);
+		if (hasUI && !runtime.sessionClosed && isSessionContextActive(ctx)) ui.notify(message, level);
 	};
 }
 
@@ -92,6 +93,10 @@ function shouldRunDeferredCompaction(
 }
 
 function runDeferredCompaction(runtime: Runtime, ctx: CompactionTriggerCtx, threshold: number, notify: NotifyFn): void {
+	if (runtime.sessionClosed || !isSessionContextActive(ctx)) {
+		runtime.compactInFlight = false;
+		return;
+	}
 	try {
 		if (!shouldRunDeferredCompaction(runtime, ctx, threshold, notify)) {
 			runtime.compactInFlight = false;
@@ -111,6 +116,7 @@ function runDeferredCompaction(runtime: Runtime, ctx: CompactionTriggerCtx, thre
  * compaction is not starved by memory work that ran on the same settled event.
  */
 export function maybeTriggerCompaction(runtime: Runtime, ctx: CompactionTriggerCtx): void {
+	if (runtime.sessionClosed || !isSessionContextActive(ctx)) return;
 	runtime.ensureConfig(ctx.cwd);
 	if (runtime.config.passive === true || runtime.compactInFlight) return;
 
@@ -121,7 +127,7 @@ export function maybeTriggerCompaction(runtime: Runtime, ctx: CompactionTriggerC
 	const threshold = resolveCompactAfterTokens(runtime.config, contextWindow);
 	if (progress < threshold) return;
 
-	const notify = createNotifier(ctx);
+	const notify = createNotifier(runtime, ctx);
 	notify(
 		`Amnesia: compaction threshold reached (~${progress.toLocaleString()} ${progressLabel(runtime)} source tokens); triggering compaction`,
 		"info",

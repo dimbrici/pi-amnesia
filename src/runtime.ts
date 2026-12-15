@@ -150,6 +150,7 @@ export interface ResolveCtx {
 	modelRegistry: ModelRegistryLike;
 	hasUI: boolean;
 	ui?: { notify: Notify };
+	isSessionActive?: () => boolean;
 }
 
 export interface LaunchCtx {
@@ -160,6 +161,8 @@ export interface LaunchCtx {
 export class Runtime {
 	config: Config = { ...DEFAULTS };
 	configLoaded = false;
+	/** The host emitted shutdown for this extension instance. */
+	sessionClosed = false;
 	consolidationInFlight = false;
 	consolidationPromise: Promise<void> | null = null;
 	consolidationPhase: ConsolidationPhase | undefined;
@@ -212,8 +215,9 @@ export class Runtime {
 	 */
 	async resolveModel(ctx: ResolveCtx): Promise<ResolveResult> {
 		const primary = await this.resolvePrimaryModel(ctx);
-		if (primary.ok) return primary;
+		if (primary.ok || ctx.isSessionActive?.() === false) return primary;
 		const fallback = await this.resolveFallbackModel(ctx);
+		if (ctx.isSessionActive?.() === false) return primary;
 		if (!fallback.ok) {
 			return this.config.fallbackModel ? { ok: false, reason: `${primary.reason}; ${fallback.reason}` } : primary;
 		}
