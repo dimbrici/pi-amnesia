@@ -15,7 +15,7 @@ export function normalizeId(id) {
 	return trimmed.startsWith("id=") ? trimmed.slice(3).trim() : trimmed;
 }
 
-function escapeRegExp(text) {
+export function escapeRegExp(text: string): string {
 	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 

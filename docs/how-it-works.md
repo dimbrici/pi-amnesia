@@ -16,7 +16,7 @@ V3 is ledger-centered: memory state is reconstructed by folding V3 ledger entrie
 | `session_before_compact` hook      | Build the V3 compaction payload deterministically.                                                                     |
 | `/amnesia:status`                  | Show ledger counts, drift, progress clocks, and worker state.                                                          |
 | `/amnesia:view`                    | Show visible or full memory content and attempt to copy the rendered memory text.                                      |
-| `recall` tool                      | Recover source evidence for a memory id.                                                                               |
+| `recall` tool                      | Find original session text or recover evidence by id.                                                                  |
 
 ## Lifecycle overview
 
@@ -249,7 +249,7 @@ These are condensed memories from earlier in this session.
 
 Treat these as past records. When entries conflict, the most recent observation reflects the latest known state. Work that prior observations describe as completed should not be redone unless the user explicitly asks to revisit it.
 
-When exact source context is needed for precision or traceability, use the recall tool with the relevant observation or reflection id. This is especially useful when a reflection materially affects a decision or is too compressed to continue confidently. Do not use recall as broad search or inject raw source unless it is needed.
+When exact source context is needed for precision or traceability, use the recall tool with the relevant observation or reflection id. If you have no id, use a distinctive literal query such as a path, command, or error to find the original session entry. Check the surrounding context before acting on a historical search hit.
 
 ## Reflections
 
@@ -290,7 +290,11 @@ Shows full V3 ledger truth at branch tip and attempts to copy the rendered memor
 
 ## Recall flow
 
-The agent-facing `recall` tool accepts a 12-character lowercase hex id.
+A `query` searches original message and tool-output text on Pi's current branch, from newest entry to oldest. It searches past compaction boundaries using the stored branch. It skips generated summaries, edit markers, system messages, and earlier recall results. Each hit has an 8-character entry id, a line number, and a bounded excerpt for the first matching line.
+
+An 8-character entry id retrieves the original text. A 10-character guard id retrieves guarded text. For either id, `lines`, `grep`, and `offset` narrow the result.
+
+With a 12-character memory id, `recall` follows the ledger to its source evidence.
 
 1. Validate id shape.
 2. Read the current branch.

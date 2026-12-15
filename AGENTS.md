@@ -49,6 +49,12 @@ Pi's runtime emits `session_shutdown` before invalidation, but Pi 1.8's SDK `Age
 invalidate the context directly. Guard detached consolidation continuations and deferred compaction
 with the live context check in `src/hooks/session-context.ts`. Shutdown also aborts the active worker.
 
+## Session recall search
+
+`recall({ query })` searches original text from `getBranch()`, including raw ancestors before compaction and
+eviction. Use the same text and line boundaries as entry-id recall so every hit opens at the reported line.
+Keep earlier recall tool outputs out of search to avoid recursively returning excerpts as evidence.
+
 ## Commits and hooks
 
 Conventional Commits, enforced by commitlint in the commit-msg hook and in CI. Never add AI attribution

@@ -149,9 +149,9 @@ Visible and full memory can differ when a worker writes ledger entries whose cov
 
 ## Recall
 
-`recall` is an agent-facing tool, not a search command. It takes a specific 12-character memory id and looks it up in V3 ledger history on the current branch.
+`recall` can search original conversation text on the current branch. Pass a literal, case-insensitive `query` to find up to ten original entries, including history before compaction. Each result includes an entry id and a matching line number.
 
-Recall can return:
+Given a 12-character memory id, recall searches ledger history and can return:
 
 - an observation, marked `active` or `dropped`;
 - a reflection plus supporting observations;

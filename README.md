@@ -1,6 +1,6 @@
 # pi-amnesia
 
-MemGPT-style memory for [pi](https://pi.dev): the agent forgets old tool output on purpose, keeps what it learned from it, and can get any of it back by id.
+MemGPT-style memory for [pi](https://pi.dev). The agent can recover old tool output and conversation text by id or by searching the current session branch.
 
 pi-amnesia is a fork of [pi-observational-memory](https://github.com/elpapi42/pi-observational-memory) (observer, reflector, dropper, compaction rendering) with the request guard from [yet-another-harness](https://github.com/dimbrici/yet-another-harness) folded in, plus one new piece: **eviction**.
 
@@ -10,7 +10,7 @@ pi-amnesia is a fork of [pi-observational-memory](https://github.com/elpapi42/pi
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Working context | Four persistent system-prompt blocks (`project`, `user`, `task`, and model-only `notes`) plus recent turns and eviction markers                            |
 | Eviction        | Between agent runs, observed tool output is replaced in context by an `[amnesia …]` marker (a pi `context_edit` entry). The session file is never changed. |
-| Recall storage  | The session file. `recall <entry id>` returns the original output, with `lines`, `grep` and `offset` to read it in parts.                                  |
+| Recall storage  | Search the original session text with `query` or retrieve an entry by `id` with `lines`, `grep`, and `offset`.                                             |
 | Consolidation   | Observer, reflector with observation pruning, and background working-context curator                                                                       |
 | Backstop        | Compaction, counted on what is still in context, so eviction keeps sessions under it                                                                       |
 | Safety net      | The request guard (off by default) for providers with a hard body size limit                                                                               |
@@ -48,13 +48,15 @@ Four bounded blocks ride inside pi 1.8's native `systemPromptOptions.sections` s
 
 ## One recall tool
 
-`recall` takes any id the model sees:
+Use `recall` with `query` to find an exact phrase without an id. A query like `{"query":"E-409"}` searches original text on the current session branch, including entries before compaction and evicted tool output. It returns up to ten matching entry IDs and line numbers, newest entry first. Pass a hit's `id` and `lines` to read more.
 
-| Id           | Where it comes from               | Returns                                              |
-| ------------ | --------------------------------- | ---------------------------------------------------- |
-| 12 hex chars | compacted memory, `/amnesia:view` | the observation or reflection with its evidence      |
-| 8 hex chars  | an `[amnesia …]` marker           | the original tool output (`lines`, `grep`, `offset`) |
-| 10 hex chars | a request-guard marker            | the text the guard cut (`lines`, `grep`, `offset`)   |
+`recall` also takes the following IDs.
+
+| Id           | Where it comes from                     | Returns                                            |
+| ------------ | --------------------------------------- | -------------------------------------------------- |
+| 12 hex chars | compacted memory, `/amnesia:view`       | the observation or reflection with its evidence    |
+| 8 hex chars  | a search result or `[amnesia …]` marker | original entry text (`lines`, `grep`, `offset`)    |
+| 10 hex chars | a request-guard marker                  | the text the guard cut (`lines`, `grep`, `offset`) |
 
 ## Install
 
