@@ -10,13 +10,6 @@ import {
 	reflectionToSummaryLine,
 } from "../../session-ledger/index.js";
 import { estimateStringTokens } from "../../tokens.js";
-import {
-	coverageTierForObservation,
-	type ReflectionCoverageTier,
-	reflectionCoverageMap,
-	summarizeCoverageByRelevance,
-	summarizeCoverageTransitionsByRelevance,
-} from "../dropper/coverage.js";
 import { agentLog } from "../log.js";
 import {
 	joinOrEmpty,
@@ -26,7 +19,14 @@ import {
 	type WorkerRunBaseArgs,
 	WorkerStreamError,
 } from "../worker-loop.js";
-import { REFLECTOR_SYSTEM } from "./prompts.js";
+import {
+	coverageTierForObservation,
+	type ReflectionCoverageTier,
+	reflectionCoverageMap,
+	summarizeCoverageByRelevance,
+	summarizeCoverageTransitionsByRelevance,
+} from "./coverage.js";
+import { REFLECTOR_PRUNING_SYSTEM, REFLECTOR_SYSTEM } from "./prompts.js";
 
 export class ReflectorStreamError extends WorkerStreamError {
 	constructor(stopReason: string, errorMessage?: string) {
@@ -38,11 +38,13 @@ export class ReflectorStreamError extends WorkerStreamError {
 interface RunReflectorArgs extends WorkerRunBaseArgs {
 	reflections: Reflection[];
 	observations: Observation[];
+	maxObservationDrops?: number;
 }
 
 export type ReflectorResult = {
 	reflections: Reflection[];
 	supersessions: ReflectionSupersession[];
+	proposedObservationDropIds?: string[];
 };
 
 const RecordReflectionsSchema = Type.Object({
@@ -77,6 +79,12 @@ const RecordReflectionsSchema = Type.Object({
 					"Existing reflection ids from CURRENT REFLECTIONS that are no longer true or no longer relevant and need no replacement.",
 			},
 		),
+	),
+	dropObservationIds: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			description:
+				"When pruning is enabled, propose observation ids whose durable meaning is preserved by a surviving reflection.",
+		}),
 	),
 });
 
@@ -250,10 +258,18 @@ function buildRecordReflectionsTool(options: {
 	accumulated: Map<string, Reflection>;
 	supersessionsById: Map<string, ReflectionSupersession>;
 	observationsById: ReadonlyMap<string, Pick<Observation, "timestamp">>;
+	proposedObservationDrops: Set<string>;
 	stats: ReflectorRunStats;
 }): AgentTool<typeof RecordReflectionsSchema> {
-	const { allowedObservationIds, existingReflectionIds, accumulated, supersessionsById, observationsById, stats } =
-		options;
+	const {
+		allowedObservationIds,
+		existingReflectionIds,
+		accumulated,
+		supersessionsById,
+		observationsById,
+		proposedObservationDrops,
+		stats,
+	} = options;
 	return {
 		name: "record_reflections",
 		label: "Record reflections",
@@ -276,6 +292,9 @@ function buildRecordReflectionsTool(options: {
 				existingReflectionIds,
 				supersessionsById,
 			});
+			for (const id of params.dropObservationIds ?? []) {
+				if (observationsById.has(id)) proposedObservationDrops.add(id);
+			}
 			stats.acceptedReflectionCount += batch.added;
 			stats.duplicateReflectionCount += batch.duplicates;
 			stats.rejectedReflectionCount += batch.rejected;
@@ -306,6 +325,7 @@ function buildReflectorUserPrompt(
 	reflections: readonly Reflection[],
 	observations: readonly Observation[],
 	coverageById: ReadonlyMap<string, ReflectionCoverageTier>,
+	maxObservationDrops: number,
 ): string {
 	const reflectionLines = joinOrEmpty(reflections.map(reflectionToSummaryLine));
 	const observationLines = joinOrEmpty(
@@ -313,7 +333,11 @@ function buildReflectorUserPrompt(
 			observationToReflectorLine(observation, coverageTierForObservation(observation, coverageById)),
 		),
 	);
-	return `CURRENT REFLECTIONS:\n${reflectionLines}\n\nCURRENT OBSERVATIONS:\n${observationLines}\n\nCrystallize any missing durable facts or patterns into new reflections. If nothing is stable enough, do not call the tool.`;
+	const pruning =
+		maxObservationDrops > 0
+			? `\nThe active observation pool is over target. Maximum drops allowed this run: ${maxObservationDrops}. Propose safe drops alongside new reflections.`
+			: "";
+	return `CURRENT REFLECTIONS:\n${reflectionLines}\n\nCURRENT OBSERVATIONS:\n${observationLines}\n\nCrystallize any missing durable facts or patterns into new reflections. If nothing is stable enough, do not call the tool.${pruning}`;
 }
 
 function classifyReflectorReason(acceptedCount: number, toolCallCount: number): string {
@@ -321,8 +345,22 @@ function classifyReflectorReason(acceptedCount: number, toolCallCount: number): 
 	return toolCallCount === 0 ? "no_tool_call" : "all_filtered";
 }
 
+function completedReflectorResult(
+	reflections: Reflection[],
+	supersessions: ReflectionSupersession[],
+	proposedObservationDrops: ReadonlySet<string>,
+	allowPruning: boolean,
+): ReflectorResult | undefined {
+	if (reflections.length === 0 && supersessions.length === 0) return undefined;
+	const result: ReflectorResult = { reflections, supersessions };
+	if (allowPruning && reflections.length > 0 && proposedObservationDrops.size > 0) {
+		result.proposedObservationDropIds = [...proposedObservationDrops];
+	}
+	return result;
+}
+
 export async function runReflector(args: RunReflectorArgs): Promise<ReflectorResult | undefined> {
-	const { reflections, observations } = args;
+	const { reflections, observations, maxObservationDrops = 0 } = args;
 	if (observations.length === 0) return undefined;
 
 	const coverageById = reflectionCoverageMap(observations, reflections);
@@ -335,6 +373,7 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 	const accumulated = new Map<string, Reflection>();
 	const supersessionsById = new Map<string, ReflectionSupersession>();
 	const observationsById = new Map(observations.map((observation) => [observation.id, observation]));
+	const proposedObservationDrops = new Set<string>();
 	const stats: ReflectorRunStats = {
 		toolCallCount: 0,
 		rawProposedReflectionCount: 0,
@@ -350,14 +389,15 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 		accumulated,
 		supersessionsById,
 		observationsById,
+		proposedObservationDrops,
 		stats,
 	});
 
 	const { streamError } = await runWorkerLoop({
 		agentName: "reflector",
-		systemPrompt: REFLECTOR_SYSTEM,
-		userText: buildReflectorUserPrompt(reflections, observations, coverageById),
-		tool: tool as AgentTool<any>,
+		systemPrompt: maxObservationDrops > 0 ? REFLECTOR_SYSTEM + REFLECTOR_PRUNING_SYSTEM : REFLECTOR_SYSTEM,
+		userText: buildReflectorUserPrompt(reflections, observations, coverageById, maxObservationDrops),
+		tool: tool as unknown as AgentTool,
 		args,
 	});
 	const acceptedReflections = Array.from(accumulated.values());
@@ -378,5 +418,12 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 			afterCoverageById,
 		),
 	});
-	return totalAccepted > 0 ? { reflections: acceptedReflections, supersessions: acceptedSupersessions } : undefined;
+	// A partial stream can preserve valid reflections. Keep observations when
+	// the worker did not finish reviewing the batch and its supersessions.
+	return completedReflectorResult(
+		acceptedReflections,
+		acceptedSupersessions,
+		proposedObservationDrops,
+		maxObservationDrops > 0 && !streamError,
+	);
 }

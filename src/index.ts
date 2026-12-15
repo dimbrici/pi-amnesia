@@ -20,7 +20,7 @@ import { registerWorkingContextTool } from "./tools/working-context.js";
  *     plus recent turns and eviction markers that quote observations;
  *   - eviction: observed tool output is swapped for a marker between runs (context_edit), never lost;
  *   - recall storage: the session file, reached by entry id through `recall`;
- *   - consolidation: the observer, reflector, background working-context curator, and dropper;
+ *   - consolidation: the observer, reflector with observation pruning, and background working-context curator;
  *   - compaction: the backstop for what eviction cannot shrink;
  *   - request guard: a per-request safety net for provider size limits (off unless configured).
  */

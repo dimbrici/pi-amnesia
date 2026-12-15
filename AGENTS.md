@@ -36,6 +36,13 @@ must be byte-for-byte unchanged (covered by `tests/runtime.test.ts` and `tests/c
 branch that moved and changed `src/` also needs a merge + rebuild). Keep the output's `.ts`
 extension and the host packages external — `scripts/build.js` explains why.
 
+## Reflector pruning
+
+The background reflector proposes drops in the same pass as new reflections. Append reflections
+and supersessions before tombstones. Each proposed drop needs an active covering reflection
+visible through the drop's `coversUpToId` and still active at the branch tip. A partial stream may
+record reflections but never drops. The pre-compaction correction gate runs without pruning.
+
 ## Commits and hooks
 
 Conventional Commits, enforced by commitlint in the commit-msg hook and in CI. Never add AI attribution

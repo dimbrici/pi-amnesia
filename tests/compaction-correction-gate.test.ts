@@ -17,6 +17,7 @@ vi.mock("../src/agents/reflector/agent.js", async (importOriginal) => ({
 
 import { registerCompactionHook } from "../src/hooks/compaction-hook.js";
 import {
+	AMNESIA_OBSERVATIONS_DROPPED,
 	AMNESIA_OBSERVATIONS_RECORDED,
 	AMNESIA_REFLECTIONS_RECORDED,
 	AMNESIA_REFLECTIONS_SUPERSEDED,
@@ -165,12 +166,15 @@ describe("compaction correction gate (D-24)", () => {
 		mockAgents.runReflector.mockResolvedValueOnce({
 			reflections: [newRef],
 			supersessions: [{ supersededId: "111111111111", replacedById: "222222222222", reason: "user switched" }],
+			proposedObservationDropIds: [obsCorrection.id],
 		});
 
 		const { run, pi } = setup({ entries });
 		const result = await run("u2");
 
 		expect(mockAgents.runReflector).toHaveBeenCalledTimes(1);
+		expect(mockAgents.runReflector.mock.calls[0][0]).not.toHaveProperty("maxObservationDrops");
+		expect(pi.appendEntry).not.toHaveBeenCalledWith(AMNESIA_OBSERVATIONS_DROPPED, expect.anything());
 		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_REFLECTIONS_RECORDED, {
 			reflections: [newRef],
 			coversUpToId: "a1",

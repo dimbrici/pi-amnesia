@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 
 import {
-	earlierCoverageMarkerId,
 	entryIndexById,
 	isSourceEntry,
 	latestCoverageIndex,
@@ -122,7 +121,7 @@ describe("session-ledger V3 progress helpers", () => {
 		expect(rawTokensSinceObservationCoverage(entries)).toBe(3);
 	});
 
-	it("returns latest inner coverage marker and earlier marker by branch index", () => {
+	it("returns the latest coverage marker for each ledger entry type", () => {
 		const entries = [
 			textCustomMessage("raw-1", "aaaa"),
 			textCustomMessage("raw-2", "bbbbbbbb"),
@@ -136,10 +135,6 @@ describe("session-ledger V3 progress helpers", () => {
 
 		expect(latestCoverageMarkerId(entries, V3_OBSERVATIONS_RECORDED)).toBe("raw-3");
 		expect(latestCoverageMarkerId(entries, V3_REFLECTIONS_RECORDED)).toBe("raw-2");
-		expect(earlierCoverageMarkerId(entries, "raw-3", "raw-2")).toBe("raw-2");
-		expect(earlierCoverageMarkerId(entries, "raw-1", undefined)).toBe("raw-1");
-		expect(earlierCoverageMarkerId(entries, "missing", "raw-2")).toBe("raw-2");
-		expect(earlierCoverageMarkerId(entries, "missing-a", "missing-b")).toBeUndefined();
 	});
 
 	it("ignores invalid coverage markers and old V2 markers without throwing", () => {

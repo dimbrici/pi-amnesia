@@ -46,13 +46,13 @@ function pick<T>(
 	return { kept: indexes.map((i) => records[i]), tokens };
 }
 
-function reflectionPriorityIndices(
-	reflections: readonly Reflection[],
+function priorityIndicesById(
+	records: readonly { id: string }[],
 	priorityIds?: readonly string[],
 ): number[] | undefined {
 	if (!priorityIds || priorityIds.length === 0) return undefined;
 	const indexById = new Map<string, number>();
-	for (let i = 0; i < reflections.length; i++) indexById.set(reflections[i].id, i);
+	for (let i = 0; i < records.length; i++) indexById.set(records[i].id, i);
 	const indices: number[] = [];
 	const seen = new Set<number>();
 	for (const id of priorityIds) {
@@ -64,37 +64,80 @@ function reflectionPriorityIndices(
 	return indices;
 }
 
+function pruningPriorityIndices(
+	observations: Observation[],
+	maxTokens: number,
+	candidateIds: ReadonlySet<string> | undefined,
+): number[] | undefined {
+	if (!candidateIds?.size) return undefined;
+	const covered = observations.filter((observation) => candidateIds.has(observation.id));
+	// Reserve part of the observation share for old covered evidence so a
+	// full recent slice cannot hide it indefinitely from the reflector.
+	const oldest = pick(covered, observationToSummaryLine, Math.floor(maxTokens / 8), "oldest");
+	return priorityIndicesById(
+		observations,
+		oldest.kept.map((observation) => observation.id),
+	);
+}
+
+function pruningReflectionIds(
+	reflections: Reflection[],
+	observations: Observation[],
+	observationPriority: readonly number[] | undefined,
+): string[] {
+	if (!observationPriority) return [];
+	const ids = new Set(observationPriority.map((index) => observations[index].id));
+	return reflections
+		.filter((reflection) => reflection.supportingObservationIds.some((id) => ids.has(id)))
+		.map((reflection) => reflection.id);
+}
+
 /**
  * Bound the prior memory a worker prompt carries. The ledger grows without
- * limit on long sessions; sending all of it with every observer, reflector,
- * or dropper call eventually exceeds the memory model's context window.
+ * limit on long sessions; sending all of it eventually exceeds the memory
+ * model's context window.
  * Observations get at least half the budget, reflections the rest (prioritized
  * subject matches in relevance order first, then newest first), and each side
  * reclaims what the other leaves unused.
  *
- * `observationsFrom: "oldest"` serves the dropper, whose job is pruning old
+ * While pruning, some of the observation share goes to older covered
  * observations. A non-positive or non-finite budget returns everything.
  */
 export function boundWorkerMemory(
 	reflections: Reflection[],
 	observations: Observation[],
 	maxTokens: number,
-	options: { observationsFrom?: "newest" | "oldest"; priorityReflectionIds?: readonly string[] } = {},
+	options: { priorityReflectionIds?: readonly string[]; pruningCandidateIds?: ReadonlySet<string> } = {},
 ): WorkerMemorySlice {
 	if (!Number.isFinite(maxTokens) || maxTokens <= 0) {
 		return { reflections, observations, omittedReflections: 0, omittedObservations: 0 };
 	}
-	const from = options.observationsFrom ?? "newest";
-	const priorityIndices = reflectionPriorityIndices(reflections, options.priorityReflectionIds);
-	const reserved = pick(observations, observationToSummaryLine, Math.floor(maxTokens / 2), from);
+	const observationPriority = pruningPriorityIndices(observations, maxTokens, options.pruningCandidateIds);
+	const reflectionPriority = priorityIndicesById(reflections, [
+		...(options.priorityReflectionIds ?? []),
+		...pruningReflectionIds(reflections, observations, observationPriority),
+	]);
+	const reserved = pick(
+		observations,
+		observationToSummaryLine,
+		Math.floor(maxTokens / 2),
+		"newest",
+		observationPriority,
+	);
 	const keptReflections = pick(
 		reflections,
 		reflectionToSummaryLine,
 		maxTokens - reserved.tokens,
 		"newest",
-		priorityIndices,
+		reflectionPriority,
 	);
-	const keptObservations = pick(observations, observationToSummaryLine, maxTokens - keptReflections.tokens, from);
+	const keptObservations = pick(
+		observations,
+		observationToSummaryLine,
+		maxTokens - keptReflections.tokens,
+		"newest",
+		observationPriority,
+	);
 	return {
 		reflections: keptReflections.kept,
 		observations: keptObservations.kept,

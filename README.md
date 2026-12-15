@@ -11,7 +11,7 @@ pi-amnesia is a fork of [pi-observational-memory](https://github.com/elpapi42/pi
 | Working context | Four persistent system-prompt blocks (`project`, `user`, `task`, and model-only `notes`) plus recent turns and eviction markers                            |
 | Eviction        | Between agent runs, observed tool output is replaced in context by an `[amnesia …]` marker (a pi `context_edit` entry). The session file is never changed. |
 | Recall storage  | The session file. `recall <entry id>` returns the original output, with `lines`, `grep` and `offset` to read it in parts.                                  |
-| Consolidation   | Observer, reflector, background working-context curator, and dropper                                                                                       |
+| Consolidation   | Observer, reflector with observation pruning, and background working-context curator                                                                       |
 | Backstop        | Compaction, counted on what is still in context, so eviction keeps sessions under it                                                                       |
 | Safety net      | The request guard (off by default) for providers with a hard body size limit                                                                               |
 
@@ -92,7 +92,7 @@ In `~/.pi/agent/settings.json` or `.pi/settings.json`, under `"pi-amnesia"`. The
 | `evictProtectTurns` | 2       | Newest user turns never evicted                                                                                                 |
 | `guardTargetChars`  | 0 (off) | Request guard target in serialized characters. `PI_REQUEST_GUARD_TARGET_CHARS` overrides it. Use 150000 for api.commandcode.ai. |
 
-Every observational-memory setting (`observeAfterTokens`, `reflectAfterTokens`, `compactAfterTokens`, pools, models, …) works as documented in [docs/observational-memory.md](docs/observational-memory.md). `PI_AMNESIA_PASSIVE` replaces `PI_OBSERVATIONAL_MEMORY_PASSIVE` (both are read).
+See [configuration](docs/configuration.md) for memory settings such as `observeAfterTokens`, `reflectAfterTokens`, `compactAfterTokens`, pool budgets, and model selection. `PI_AMNESIA_PASSIVE` replaces `PI_OBSERVATIONAL_MEMORY_PASSIVE` (both are read).
 
 Commands: `/amnesia:view [full]`, `/amnesia:status`.
 

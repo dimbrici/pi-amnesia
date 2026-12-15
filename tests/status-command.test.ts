@@ -46,7 +46,7 @@ function setup(args: {
 		compactHookInFlight: false,
 		lastObserverError: undefined,
 		lastReflectorError: undefined,
-		lastDropperError: undefined,
+		lastCuratorError: undefined,
 		...args.runtime,
 	};
 	registerStatusCommand(pi as never, runtime as never);
@@ -210,7 +210,7 @@ describe("V3 /amnesia:status", () => {
 				compactHookInFlight: true,
 				lastObserverError: "observer failed",
 				lastReflectorError: "reflect failed",
-				lastDropperError: "drop failed",
+				lastCuratorError: "curation failed",
 			},
 		}).run();
 
@@ -222,7 +222,7 @@ describe("V3 /amnesia:status", () => {
 		expect(output).toContain("Compaction hook: running");
 		expect(output).toContain("Observer: observer failed");
 		expect(output).toContain("Reflector: reflect failed");
-		expect(output).toContain("Dropper: drop failed");
+		expect(output).toContain("Curator: curation failed");
 	});
 
 	it("reports working-context line count, block token usage, and curator errors", async () => {

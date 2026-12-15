@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { observationPoolMetrics } from "../agents/dropper/pool.js";
+import { observationPoolMetrics } from "../agents/reflector/pool.js";
 import { resolveCompactAfterTokens } from "../config.js";
 import { compactionProgress as compactionProgressFor, progressLabel } from "../hooks/compaction-trigger.js";
 import type { Runtime } from "../runtime.js";
@@ -71,7 +71,6 @@ function formatLastErrorLines(runtime: Runtime): string[] {
 	if (runtime.lastObserverError) items.push(`Observer: ${runtime.lastObserverError}`);
 	if (runtime.lastReflectorError) items.push(`Reflector: ${runtime.lastReflectorError}`);
 	if (runtime.lastCuratorError) items.push(`Curator: ${runtime.lastCuratorError}`);
-	if (runtime.lastDropperError) items.push(`Dropper: ${runtime.lastDropperError}`);
 	return formatTitledSection("Last error", items);
 }
 

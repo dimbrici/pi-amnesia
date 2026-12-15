@@ -11,7 +11,7 @@ V3 is ledger-centered: memory state is reconstructed by folding V3 ledger entrie
 | Surface                            | Purpose                                                                                                                |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `turn_end` observer trigger        | Maybe run the observer in the background.                                                                              |
-| `turn_end` reflect/drop trigger    | Maybe run the due reflector, then run dropper maintenance only after same-run successful reflection.                   |
+| `turn_end` reflect/drop trigger    | Run the due reflector and record any covered observation drops it proposes.                                            |
 | `agent_settled` compaction trigger | Maybe call `ctx.compact()` when idle and over `compactAfterTokens`, after Pi finishes retries and queued continuation. |
 | `session_before_compact` hook      | Build the V3 compaction payload deterministically.                                                                     |
 | `/amnesia:status`                  | Show ledger counts, drift, progress clocks, and worker state.                                                          |
@@ -29,11 +29,10 @@ flowchart TD
     ObsDue{raw tokens since observation coverage<br/>≥ observeAfterTokens?}
     Observer[Observer model call<br/>append amnesia.observations.recorded]
 
-    ReflectDropDue{observer not due<br/>and reflection/drop clock due?}
-    BothDue{both due?}
-    ReflectorOnly{reflector due only?}
-    Reflector[Reflector model call<br/>append amnesia.reflections.recorded]
-    Dropper[Dropper model call<br/>append amnesia.observations.dropped]
+    ReflectDue{reflection clock due and observation coverage exists?}
+    Reflector[Reflector worker<br/>propose reflections, supersessions, and optional drops]
+    Persist[Record reflections and supersessions,<br/>then append covered drops]
+    Curator[Curate working context]
 
     CompactDue{raw tokens since compaction<br/>≥ compactAfterTokens<br/>and idle?}
     CompactCall[ctx.compact]
@@ -43,13 +42,9 @@ flowchart TD
     Details[return amnesia.folded details]
 
     TE --> ObsDue
-    ObsDue -- yes --> Observer
-    ObsDue -- no --> ReflectDropDue
-    ReflectDropDue --> BothDue
-    BothDue -- yes --> Reflector --> Dropper
-    BothDue -- no --> ReflectorOnly
-    ReflectorOnly -- yes --> Reflector
-    ReflectorOnly -- no --> Dropper
+    ObsDue -- yes --> Observer --> ReflectDue
+    ObsDue -- no --> ReflectDue
+    ReflectDue -- yes --> Reflector --> Persist --> Curator
 
     AE --> CompactDue
     CompactDue -- yes --> CompactCall
@@ -57,7 +52,7 @@ flowchart TD
     SBC --> Fold --> Render --> Details
 ```
 
-The observer has priority. Reflect/drop does not run on a turn where observer work is due.
+The observer runs first when due. The reflector checks the updated branch before deciding whether to run.
 
 ## Source entries and progress
 
@@ -75,7 +70,6 @@ Every V3 ledger entry has `data.coversUpToId`. That field is a progress and proj
 | --------------- | -------------------------------------------------------- |
 | Observer        | latest `amnesia.observations.recorded.data.coversUpToId` |
 | Reflector       | latest `amnesia.reflections.recorded.data.coversUpToId`  |
-| Dropper         | latest `amnesia.observations.dropped.data.coversUpToId`  |
 | Auto-compaction | latest compaction boundary                               |
 
 The watermark is also used to decide whether a memory ledger entry belongs to a bounded projection. It is not provenance. Provenance lives in `sourceEntryIds` and `supportingObservationIds`.
@@ -176,24 +170,15 @@ The observer trigger runs on `turn_end`.
 
 If no observations are generated, the worker writes no entry and does not advance coverage. A later eligible observer run will see a larger range. Deliberate empty runs back off until another `observeAfterTokens` worth of new source tokens arrives, so they do not re-fire every turn. Observer chunks target a fixed 60,000 estimated tokens, oldest-first, so an oversized uncovered span drains in slices; the oldest entry is always included even if it alone exceeds the target, preventing coverage from stalling. API/stream failures surface as `observer failed` / `observer.stream_error` rather than as an empty run.
 
-## Reflect/drop flow
+## Reflection and pruning
 
-Reflect/drop also runs on `turn_end`, but only when the observer is not due.
+1. After any due observer work, check the reflector clock against `reflectAfterTokens` and require observation coverage on the active branch.
+2. Give the reflector a bounded slice of reflections and observations. Each observation shows its current coverage tier. When the folded active observation pool is above `observationsPoolTargetTokens`, include an approximate maximum drop count and reserve some prompt space for older covered observations.
+3. After the worker returns, check that its branch snapshot still belongs to the active branch. Append new reflections and supersessions using the observation coverage marker.
+4. When at least one new reflection was recorded, check proposed drops against the updated ledger. Only active observations with surviving coverage through that same marker can be tombstoned. Proposals are deduplicated and capped, preferring stronger coverage, lower relevance, and older timestamps.
+5. Curate the working context after a recorded reflection or supersession.
 
-1. Load config if needed.
-2. Skip if `passive` is true.
-3. Skip if observer or reflect/drop work is already in flight.
-4. Skip if observer progress has reached `observeAfterTokens`.
-5. Check the reflector raw-token clock against `reflectAfterTokens`.
-6. Resolve the model only for stages that are ready to run.
-7. Fold current ledger state.
-8. If reflector is due and observation coverage exists, run the reflector. Each active observation line is annotated with current reflection coverage (`none`, `partial`, or `strong`) so the reflector can review uncovered durable facts without treating coverage as a quota.
-9. Append non-empty `amnesia.reflections.recorded` with `coversUpToId` set to the latest observation coverage marker. Support ids are downstream dropper coverage evidence and should include all and only observations whose durable meaning is preserved with equivalent fidelity.
-10. Only after that same-run non-empty reflection append, check whether the folded active observation pool is over `observationsPoolTargetTokens`.
-11. If over target, run the dropper with same-turn reflections available. It computes a maximum drop count from tokens over target converted to an approximate observation count and annotates active observations with reflection coverage tiers (`none`, `partial`, `strong`) for model judgment.
-12. Append non-empty `amnesia.observations.dropped` with `coversUpToId` set to the earlier branch position of latest observation coverage and same-run reflection coverage.
-
-Reflector no-output and reflector failure skip same-turn dropper. Dropper failure does not roll back already-appended reflections.
+A partial worker stream can preserve valid reflections. Its drop proposals are discarded. The synchronous correction gate before compaction runs reflection without pruning.
 
 ## Auto-compaction trigger
 
@@ -212,7 +197,7 @@ ledger entries and compaction metadata contribute zero. The trigger uses this
 same raw metric before scheduling and in the deferred re-check, then calls
 `ctx.compact()` when all checks pass.
 
-This trigger does not wait for observer, reflector, or dropper promises. That is intentional: background memory work should never make compaction feel stuck.
+This trigger does not wait for observer, reflector, or curator promises. That is intentional: background memory work should never make compaction feel stuck.
 
 ## Compaction hook
 
@@ -228,13 +213,7 @@ It does only deterministic work:
 6. If the summary is empty, return no extension result so Pi uses native compaction.
 7. Otherwise return `{ compaction: { summary, firstKeptEntryId, tokensBefore, details } }` where `details.type` is `amnesia.folded`.
 
-It does not:
-
-- call a model;
-- run a sync observer;
-- run reflector/dropper;
-- wait for worker promises;
-- append ledger entries.
+The hook can append observations while catching up to the cut and run the reflector when unreflected corrections are present. The summary renderer itself uses the resulting ledger without a model call.
 
 If another compaction hook is already in flight, it returns `{ cancel: true }`. Delegating an empty projection is intentionally different: Pi proceeds with its native summarizer so pre-cut context is preserved.
 
@@ -252,11 +231,11 @@ Visible projection without a boundary reads the latest V3 `amnesia.folded` compa
 
 ### Compaction projection
 
-When compaction runs, the projection helper decides whether this compaction is a full fold. It first builds the normal compaction projection: observations whose `coversUpToId` reaches `firstKeptEntryId`, with reflection/drop effects held stable from the latest full-fold boundary. If there is no previous full-fold boundary, normal compaction includes observations only and excludes reflections/drops. It sums that projection's active observation `tokenCount`; if the total is at or above `observationsPoolMaxTokens`, it performs a full fold through `firstKeptEntryId`, applying observations, reflections, and drops by coverage marker. Otherwise, it keeps the normal projection.
+Each Amnesia-owned compaction applies observations, reflections, supersessions, and drops through the fold boundary. The projection uses each ledger entry's coverage marker. A drop and its covering reflection can therefore appear in the same compaction even when their ledger entries were appended after the boundary.
 
 ### Diff projection
 
-Diff projection compares visible memory with full memory. `/amnesia:status` uses this to show recorded-vs-visible drift. `/amnesia:status` also reports the visible observation pool separately from the folded active observation pool because compaction pressure and dropper maintenance intentionally use different projections and thresholds.
+Diff projection compares visible memory with full memory. `/amnesia:status` uses this to show recorded-vs-visible drift. `/amnesia:status` also reports the visible observation pool separately from the folded active observation pool because visible memory and the folded active pool can differ.
 
 ## Summary rendering
 
@@ -294,7 +273,6 @@ Shows:
 - next observation/reflection/compaction token progress and drop coverage since the last successful drop;
 - visible observation pool pressure against `observationsPoolMaxTokens` from the current compaction projection;
 - active observation pool pressure against `observationsPoolTargetTokens` from folded active observations;
-- dropper state explaining whether the active pool is under target or waiting for the next successful reflection;
 - reflection pool token total;
 - passive mode;
 - worker in-flight flags;
