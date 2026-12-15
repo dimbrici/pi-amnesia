@@ -3,28 +3,47 @@
 ## Setup
 
 ```sh
-nvm use          # Node 24, see .nvmrc
-npm install      # also installs the git hooks (lefthook)
+nvm use
+python3 -m pip install pre-commit==4.6.0
+npm install
 ```
 
-## Hooks
+Contributor installs import the pinned Flowtils hook set and replace the old hooks.
+Production Pi installs omit dev dependencies and skip contributor hooks.
 
-| Hook       | Checks                                                                                              |
-| ---------- | --------------------------------------------------------------------------------------------------- |
-| pre-commit | Biome format and lint on staged files (fixes are re-staged), secretlint, typecheck, `dist/` rebuild |
-| commit-msg | Conventional Commits (commitlint), no AI attribution                                                |
-| pre-push   | `npm test`                                                                                          |
+## Shared safeguards
 
-CI runs the same checks on every pull request, so `--no-verify` only moves the failure to CI.
+Flowtils owns branch naming, commit attribution, and PR text checks. This repository
+pins the same commit in `.pre-commit-config.yaml` and `.github/workflows/pr-text.yml`.
+Update both pins together. Shared scripts and their tests belong in Flowtils.
+Dependabot checks both GitHub Actions and pre-commit revisions weekly. Its updates
+may arrive as separate PRs; keep the two Flowtils pins aligned when merging them.
 
-## Commits
+Create a branch with `npm run branch -- feat/session-search`. The optional second
+argument selects a base instead of origin/main. The wrapper delegates validation
+and creation to Flowtils. Branches use a Conventional Commit type and lowercase slug.
 
-- [Conventional Commits](https://www.conventionalcommits.org): `feat(ledger): …`, `fix(guard): …`, `chore: …`.
-  release-please turns them into versions and `CHANGELOG.md`.
-- Each commit says why, what changed, and how it was proven.
-- No AI attribution: no `Co-authored-by`, `Signed-off-by` or `Generated with` lines naming an AI tool, and no AI
-  session links. `scripts/check-ai-attribution.mjs` enforces this in the commit-msg hook and in CI. The same rule holds
-  for pull request descriptions: the `PR description` workflow removes such lines after every write.
+The imported installer checks every remote destination before invoking pre-commit,
+including multi-ref pushes and explicit refspecs. The branch guard also runs on
+empty commits. GitHub's active branch-creation ruleset uses the template maintained
+in Flowtils; local Git creation checks require the checked branch command.
+
+Run `npm run check:commits` to check a local commit range. Commit messages and PR
+titles use Conventional Commits. Shared attribution checks reject co-author
+trailers, AI credit, and attributed author/committer identities. Local range checks
+also inspect signer identities. CI imports Flowtils' PR text workflow with body
+cleanup enabled.
+
+## Project checks
+
+Local hooks retain Biome, secretlint, typecheck, the extension build, commitlint,
+and the application tests. When a pre-commit check changes a file, review and
+stage its changes before retrying the commit. This includes rebuilt `dist/` output.
+
+```sh
+pre-commit run --all-files
+pre-commit run --all-files --hook-stage pre-push
+```
 
 ## Quality gates
 

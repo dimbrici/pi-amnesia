@@ -1,0 +1,19 @@
+name: PR text
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+concurrency:
+  group: pr-text-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-text:
+    permissions:
+      pull-requests: write
+    uses: dimbrici/flowtils/.github/workflows/pr-text.yml@7a77606427459fec1c9a2f6c57fa4ee7f31f15d1
+    with:
+      clean-body: true

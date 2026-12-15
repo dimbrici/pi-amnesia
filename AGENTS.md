@@ -51,10 +51,15 @@ with the live context check in `src/hooks/session-context.ts`. Shutdown also abo
 
 ## Commits and hooks
 
-Conventional Commits, enforced by commitlint in the commit-msg hook and in CI. Never add AI attribution
-(`Co-authored-by`/`Signed-off-by`/`Generated with` naming an AI tool, or AI session links):
-`scripts/check-ai-attribution.mjs` rejects the commit. PR descriptions follow the same rule; some tools append a footer on
-every write, and `.github/workflows/pr-description.yml` strips it. Hooks live in `lefthook.yml`; `CONTRIBUTING.md` has the rest.
+Name every working branch `<type>/<slug>`, using the Conventional Commit type of the change and a
+short lowercase task name, such as `feat/session-recall-search` or `fix/idle-session-teardown`.
+Create it with `npm run branch -- <type>/<slug>`. Rename any tool-generated branch before the first
+commit or push. This project naming rule overrides a tool's default branch prefix.
+
+Flowtils owns the shared branch and attribution guards and their tests. Pin the same Flowtils commit
+in `.pre-commit-config.yaml` and `.github/workflows/pr-text.yml`; do not copy its scripts here.
+`npm install` invokes the imported hook installer, including full-ref push validation. Install
+pre-commit first; `CONTRIBUTING.md` has setup and the project-specific checks.
 
 ## Eviction (pi-amnesia)
 

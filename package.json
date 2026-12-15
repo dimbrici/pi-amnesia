@@ -35,11 +35,12 @@
 		"build": "node scripts/build.js",
 		"typecheck": "tsc --noEmit",
 		"test": "vitest run",
+		"branch": "sh scripts/new-branch.sh",
 		"check": "biome check .",
 		"check:changed": "biome check --changed --since=main --no-errors-on-unmatched",
 		"format": "biome format --write .",
 		"lint": "biome lint .",
-		"check:commits": "node scripts/check-ai-attribution.mjs --range main..HEAD && commitlint --from main --to HEAD",
+		"check:commits": "pre-commit run commit-range --hook-stage manual --all-files && commitlint --from origin/main --to HEAD",
 		"prepare": "node scripts/install-hooks.mjs"
 	},
 	"peerDependencies": {
@@ -60,7 +61,6 @@
 		"@secretlint/secretlint-rule-preset-recommend": "13.1.0",
 		"@types/node": "^24.19.5",
 		"esbuild": "^0.28.2",
-		"lefthook": "2.3.2",
 		"secretlint": "14.1.0",
 		"typebox": "^1.4.9",
 		"typescript": "^7.0.2",
