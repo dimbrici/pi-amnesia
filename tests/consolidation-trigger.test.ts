@@ -149,6 +149,7 @@ function setup(args: {
 	if (!onTurnEnd) throw new Error("turn_end consolidation handler not registered");
 	if (!onAgentSettled) throw new Error("agent_settled consolidation handler not registered");
 	const ctx = {
+		isIdle: vi.fn(() => true),
 		cwd: "/tmp/project",
 		hasUI: true,
 		ui: { notify: vi.fn() },
@@ -163,7 +164,7 @@ function setup(args: {
 		pi,
 		runtime,
 		ctx,
-		fire: (eventName = "turn_end") => handlers[eventName]?.(undefined, ctx),
+		fire: (eventName = "turn_end", event?: unknown) => handlers[eventName]?.(event, ctx),
 		fireAgentStart: () => onAgentStart(undefined, ctx),
 		fireTurnEnd: () => onTurnEnd(undefined, ctx),
 		runLaunchedWork: async () => {
@@ -1884,4 +1885,33 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 
 		expect(pi.appendEntry).not.toHaveBeenCalledWith(AMNESIA_WORKING_CONTEXT_UPDATED, expect.anything());
 	});
+});
+
+it("runs the curator only after a persisted Amnesia compaction and foreground settlement", async () => {
+	const observed = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 30 });
+	const durable = reflection("bbbbbbbbbbbb", [observed.id]);
+	const compacted = { ...rawMessage("cut-1", ""), type: "compaction" };
+	const harness = setup({
+		entries: [
+			rawMessage("raw-1", "project fact"),
+			observationsRecordedEntry("obs-1", { observations: [observed], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("ref-1", { reflections: [durable], coversUpToId: "raw-1" }),
+		],
+		observeAfterTokens: 10000,
+		reflectAfterTokens: 0,
+	});
+	harness.fireTurnEnd();
+	expect(harness.runtime.launchConsolidationTask).not.toHaveBeenCalled();
+	harness.addEntries(compacted);
+	harness.ctx.isIdle.mockReturnValue(false);
+	harness.fire("session_compact", { fromExtension: true, compactionEntry: compacted });
+	expect(harness.runtime.launchConsolidationTask).not.toHaveBeenCalled();
+	harness.ctx.isIdle.mockReturnValue(true);
+	harness.fireAgentSettled();
+	expect(harness.runtime.launchConsolidationTask).toHaveBeenCalledTimes(1);
+	await harness.runLaunchedWork();
+	expect(mockAgents.runCurator).toHaveBeenCalledTimes(1);
+	harness.fire("session_compact", { fromExtension: true, compactionEntry: compacted });
+	harness.fireAgentSettled();
+	expect(harness.runtime.launchConsolidationTask).toHaveBeenCalledTimes(1);
 });

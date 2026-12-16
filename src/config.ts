@@ -32,6 +32,7 @@ export type CompactAfterTokensMode = "calibrated" | "ratio";
 
 export interface Config {
 	observeAfterTokens: number;
+	/** Zero reflects at compaction. A positive threshold keeps background reflection. */
 	reflectAfterTokens: number;
 	/**
 	 * Maximum estimated source tokens serialized into a single observer chunk.
@@ -133,8 +134,8 @@ export interface Config {
 }
 
 export const DEFAULTS: Config = {
-	observeAfterTokens: 10_000,
-	reflectAfterTokens: 20_000,
+	observeAfterTokens: 30_000,
+	reflectAfterTokens: 0,
 	compactAfterTokens: 81_000,
 	compactAfterTokensMode: "calibrated",
 	compactAfterTokensRatio: 0.68,
@@ -367,7 +368,6 @@ function normalizeModel(value: unknown): ConfiguredModel | undefined {
 
 const POSITIVE_INTEGER_KEYS = [
 	"observeAfterTokens",
-	"reflectAfterTokens",
 	"observerChunkMaxTokens",
 	"compactAfterTokens",
 	"compactionMaxRetainedTokens",
@@ -382,7 +382,12 @@ const POSITIVE_INTEGER_KEYS = [
 	"evictMinTokens",
 ] as const;
 
-const NON_NEGATIVE_INTEGER_KEYS = ["compactionCatchUpMaxChunks", "evictProtectTurns", "guardTargetChars"] as const;
+const NON_NEGATIVE_INTEGER_KEYS = [
+	"reflectAfterTokens",
+	"compactionCatchUpMaxChunks",
+	"evictProtectTurns",
+	"guardTargetChars",
+] as const;
 
 const BOOLEAN_KEYS = ["consolidateWhenIdle", "showWorkerNotifications", "passive", "evict", "debugLog"] as const;
 

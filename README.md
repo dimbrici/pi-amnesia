@@ -44,7 +44,7 @@ Four bounded blocks ride inside pi 1.8's native `systemPromptOptions.sections` s
 | `notes`   | `amnesia_notes`   | 500 tokens | main model only (free-use scratchpad) |
 
 - **Model wins.** The main model edits blocks directly via the `working_context` tool (`add`, `update`, `retire`). Lines added, updated, or retired by the main model are never overwritten or re-added by the curator, and `notes` is completely hidden from the curator.
-- **Reflection-driven curator.** The background curator runs right after the reflector persists new reflections or supersessions. It reads only the three managed blocks, their recent edit history, active post-supersession reflections, and `recall` hit counts — never raw turns.
+- **Reflection-driven curator.** The curator runs in the background after Pi commits a compaction and is idle. A positive `reflectAfterTokens` keeps the older background reflector and curator cadence. It reads only the three managed blocks, their recent edit history, active post-supersession reflections, and `recall` hit counts — never raw turns.
 
 ## One recall tool
 

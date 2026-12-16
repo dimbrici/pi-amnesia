@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type ReflectorResult, runReflector } from "../agents/reflector/agent.js";
+import { observationPoolMetrics } from "../agents/reflector/pool.js";
 import type { StreamableModelRegistry } from "../agents/worker-stream.js";
 import { debugLog } from "../debug-log.js";
 import type { ResolveResult, Runtime } from "../runtime.js";
@@ -9,17 +10,20 @@ import {
 	foldLedger,
 	hasUnreflectedCorrection,
 	latestCoverageMarkerId,
+	observedTokensSinceReflectionCoverage,
 } from "../session-ledger/index.js";
 import {
 	type ConsolidationCtx,
 	type ModelResolver,
 	makeModelResolver,
+	persistReflectorDrops,
 	persistReflectorResult,
 	runStageWithFallback,
 	selectReflectorMemory,
 	toConsolidationCtx,
 	workerThinkingLevel,
 } from "./consolidation-trigger.js";
+import { isSessionContextActive } from "./session-context.js";
 
 type ResolvedModel = Extract<ResolveResult, { ok: true }>;
 
@@ -40,11 +44,11 @@ export type CorrectionGateResult = {
 
 function notifyGateStart(runtime: Runtime, ctx: ExtensionContext): void {
 	if (!runtime.config.showWorkerNotifications || !ctx.hasUI) return;
-	ctx.ui.notify("Amnesia: running reflector before compaction to reconcile unreflected corrections", "info");
+	ctx.ui.notify("Amnesia: running reflector before compaction", "info");
 }
 
 function handleGateError(ctx: ExtensionContext, error: unknown, signal?: AbortSignal): void {
-	if (signal?.aborted) return;
+	if (signal?.aborted || !isSessionContextActive(ctx)) return;
 	const errorMessage = error instanceof Error ? error.message : String(error);
 	debugLog("compaction.correction_gate.error", { errorMessage });
 	if (ctx.hasUI) ctx.ui.notify(`Amnesia: pre-compaction reflector failed: ${errorMessage}`, "warning");
@@ -61,9 +65,10 @@ async function invokeGateReflector(options: {
 	resolved: ResolvedModel;
 	resolver: ModelResolver;
 	entries: Entry[];
+	maxDrops: number;
 	signal?: AbortSignal;
 }): Promise<{ ok: true; result: ReflectorResult | undefined } | { ok: false }> {
-	const { runtime, ctx, workerCtx, resolved, resolver, entries, signal } = options;
+	const { runtime, ctx, workerCtx, resolved, resolver, entries, maxDrops, signal } = options;
 	const folded = foldLedger(entries);
 	try {
 		const result = await runStageWithFallback(
@@ -76,6 +81,7 @@ async function invokeGateReflector(options: {
 					runtime,
 					folded,
 					(worker.model as { contextWindow?: number }).contextWindow,
+					maxDrops > 0,
 				);
 				return runReflector({
 					model: worker.model as Parameters<typeof runReflector>[0]["model"],
@@ -84,6 +90,7 @@ async function invokeGateReflector(options: {
 					env: worker.env,
 					reflections: memory.reflections,
 					observations: memory.observations,
+					...(maxDrops > 0 ? { maxObservationDrops: maxDrops } : {}),
 					signal,
 					maxTurns: runtime.config.agentMaxTurns,
 					maxOutputTokens: runtime.config.agentMaxTokens,
@@ -101,16 +108,16 @@ async function invokeGateReflector(options: {
 }
 
 function correctionGateCoverageId(runtime: Runtime, entries: Entry[], signal?: AbortSignal): string | undefined {
-	if (runtime.consolidationInFlight || signal?.aborted || !hasUnreflectedCorrection(entries)) return undefined;
+	if (runtime.consolidationInFlight || signal?.aborted) return undefined;
+	const due =
+		runtime.config.reflectAfterTokens === 0
+			? !runtime.config.passive && observedTokensSinceReflectionCoverage(entries) > 0
+			: hasUnreflectedCorrection(entries);
+	if (!due) return undefined;
 	return latestCoverageMarkerId(entries, AMNESIA_OBSERVATIONS_RECORDED);
 }
 
-/**
- * Compaction correction gate (D-24): when observations recorded after the
- * latest reflection coverage marker carry the `"correction"` tag (D-43), run
- * one synchronous reflector pass inside `session_before_compact` so any
- * reflection supersession lands before the compaction summary is rendered.
- */
+/** Reflect uncovered observations before folding. Explicit background cadence keeps the correction-only gate. */
 export async function runCompactionCorrectionGate(args: CorrectionGateArgs): Promise<CorrectionGateResult> {
 	const { pi, runtime, ctx, entries, signal } = args;
 	const skipped: CorrectionGateResult = { ran: false, recordedReflections: 0, supersededCount: 0, entries };
@@ -119,17 +126,42 @@ export async function runCompactionCorrectionGate(args: CorrectionGateArgs): Pro
 
 	const workerCtx = toConsolidationCtx(ctx);
 	const resolver = makeModelResolver(runtime, workerCtx);
-	const resolved = await resolver.resolve("reflector");
+	const resolved = await resolver.resolve("reflector").catch((error: unknown) => {
+		handleGateError(ctx, error, signal);
+		return undefined;
+	});
 	if (!resolved) {
 		debugLog("compaction.correction_gate.model_unavailable", {});
 		return skipped;
 	}
 
+	if (signal?.aborted || !isSessionContextActive(ctx)) return skipped;
 	notifyGateStart(runtime, ctx);
-	const outcome = await invokeGateReflector({ runtime, ctx, workerCtx, resolved, resolver, entries, signal });
-	if (!outcome.ok || signal?.aborted) return { ran: true, recordedReflections: 0, supersededCount: 0, entries };
+	const targetTokens = runtime.config.observationsPoolTargetTokens;
+	const maxDrops =
+		runtime.config.reflectAfterTokens === 0
+			? observationPoolMetrics(foldLedger(entries).activeObservations, targetTokens).maxDropsAllowed
+			: 0;
+	const originalTipId = entries.at(-1)?.id;
+	const outcome = await invokeGateReflector({ runtime, ctx, workerCtx, resolved, resolver, entries, maxDrops, signal });
+	if (!outcome.ok || signal?.aborted || !isSessionContextActive(ctx))
+		return { ran: true, recordedReflections: 0, supersededCount: 0, entries };
 
+	const latestEntries = refreshBranch(ctx, entries);
+	if (!latestEntries.some((entry) => entry.id === originalTipId))
+		return { ...skipped, ran: true, entries: latestEntries };
 	const persisted = persistReflectorResult(pi, outcome.result, observationCoverageId);
+	const proposedDrops = outcome.result?.proposedObservationDropIds;
+	if (maxDrops > 0 && persisted.recordedReflections.length > 0 && proposedDrops?.length) {
+		persistReflectorDrops(
+			pi,
+			refreshBranch(ctx, latestEntries),
+			proposedDrops,
+			observationCoverageId,
+			targetTokens,
+			maxDrops,
+		);
+	}
 	debugLog("compaction.correction_gate.done", {
 		recordedReflections: persisted.recordedReflections.length,
 		supersededCount: persisted.supersededCount,
