@@ -31,6 +31,8 @@ export interface ConfiguredModel {
 export type CompactAfterTokensMode = "calibrated" | "ratio";
 
 export interface Config {
+	/** Compress new tool output above this estimated text-token size; 0 disables new plans. */
+	arrivalCompressAfterTokens: number;
 	observeAfterTokens: number;
 	reflectAfterTokens: number;
 	/**
@@ -133,6 +135,7 @@ export interface Config {
 }
 
 export const DEFAULTS: Config = {
+	arrivalCompressAfterTokens: 10_000,
 	observeAfterTokens: 10_000,
 	reflectAfterTokens: 20_000,
 	compactAfterTokens: 81_000,
@@ -382,7 +385,12 @@ const POSITIVE_INTEGER_KEYS = [
 	"evictMinTokens",
 ] as const;
 
-const NON_NEGATIVE_INTEGER_KEYS = ["compactionCatchUpMaxChunks", "evictProtectTurns", "guardTargetChars"] as const;
+const NON_NEGATIVE_INTEGER_KEYS = [
+	"arrivalCompressAfterTokens",
+	"compactionCatchUpMaxChunks",
+	"evictProtectTurns",
+	"guardTargetChars",
+] as const;
 
 const BOOLEAN_KEYS = ["consolidateWhenIdle", "showWorkerNotifications", "passive", "evict", "debugLog"] as const;
 

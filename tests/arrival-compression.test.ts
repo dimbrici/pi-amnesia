@@ -1,0 +1,224 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { describe, expect, it, vi } from "vitest";
+import {
+	ARRIVAL_COMPRESSED,
+	arrivalPlans,
+	planArrivalCompression,
+	projectArrivalCompression,
+} from "../src/compression/arrival.js";
+import { type Config, DEFAULTS } from "../src/config.js";
+import { hashId, Store } from "../src/guard/store.js";
+import piAmnesia from "../src/index.js";
+import { Runtime } from "../src/runtime.js";
+import { recallText, searchRecallText } from "../src/tools/recall-text.js";
+
+const output = Array.from(
+	{ length: 1800 },
+	(_, i) => `progress item ${i}: waiting for the build worker to finish`,
+).join("\n");
+
+type TestEvent = { type?: string; message?: AgentMessage; messages?: AgentMessage[] };
+type Handler = (event: TestEvent, ctx: unknown) => { messages?: AgentMessage[] } | undefined | undefined;
+
+function resultMessage(text = output, toolName = "bash", toolCallId = "build-call") {
+	return {
+		role: "toolResult" as const,
+		toolCallId,
+		toolName,
+		content: [{ type: "text" as const, text }],
+		isError: false,
+		timestamp: 1,
+	};
+}
+
+function toolText(message: AgentMessage | undefined): string {
+	return message?.role === "toolResult"
+		? message.content.map((block) => (block.type === "text" ? block.text : "")).join("\n")
+		: "";
+}
+
+function harness(session = SessionManager.inMemory("/tmp/pi-amnesia-arrival"), overrides: Partial<Config> = {}) {
+	const handlers = new Map<string, Handler[]>();
+	const settings = { ...DEFAULTS, ...overrides };
+	const pi = {
+		on: (name: string, handler: Handler) => {
+			const list = handlers.get(name) ?? [];
+			list.push(handler);
+			handlers.set(name, list);
+		},
+		registerCommand: vi.fn(),
+		registerTool: vi.fn(),
+		appendEntry: (customType: string, data: unknown) => session.appendCustomEntry(customType, data),
+	};
+	const config = vi.spyOn(Runtime.prototype, "ensureConfig").mockImplementation(function (this: Runtime) {
+		this.config = settings;
+	});
+	piAmnesia(pi as never);
+	config.mockRestore();
+	const ctx = { cwd: "/tmp/pi-amnesia-arrival", sessionManager: session };
+	async function emit<T extends TestEvent>(name: string, event: T): Promise<T> {
+		const ensure = vi.spyOn(Runtime.prototype, "ensureConfig").mockImplementation(function (this: Runtime) {
+			this.config = settings;
+		});
+		try {
+			for (const handler of handlers.get(name) ?? []) {
+				const result = await handler(event, ctx);
+				if (result?.messages) event.messages = result.messages;
+			}
+			return event;
+		} finally {
+			ensure.mockRestore();
+		}
+	}
+	return { pi, session, emit, settings, handlers };
+}
+
+describe("arrival compression through the extension", () => {
+	it("compresses the first outgoing view while original text stays recallable in Pi", async () => {
+		const { session, emit } = harness();
+		const message = resultMessage();
+		await emit("message_end", { type: "message_end", message });
+		const entryId = session.appendMessage(message);
+		const projected = await emit("context", { messages: structuredClone(session.buildSessionProjection().messages) });
+		expect(toolText(projected.messages[0]).length).toBeLessThan(output.length / 2);
+		expect(toolText(projected.messages[0])).toContain(`recall id=${hashId(output)}`);
+		expect(message.content[0].text).toBe(output);
+		const branch = session.getBranch();
+		expect(recallText({ id: hashId(output) }, branch as never, new Store())).toContain("progress item 0");
+		expect(searchRecallText("progress item 900:", branch as never)).toContain(`[${entryId}] L901:`);
+	});
+
+	it("keeps a frozen view after settings change and reconstructs it from a branch after reload", async () => {
+		const first = harness();
+		const message = resultMessage();
+		await first.emit("message_end", { message });
+		first.session.appendMessage(message);
+		const raw = first.session.buildSessionProjection().messages;
+		const before = await first.emit("context", { messages: structuredClone(raw) });
+		first.settings.arrivalCompressAfterTokens = 0;
+		await first.emit("message_end", { message });
+		expect(arrivalPlans(first.session.getBranch() as never)).toHaveLength(1);
+		const reloaded = harness(first.session, { passive: true, arrivalCompressAfterTokens: 0 });
+		const after = await reloaded.emit("context", { messages: structuredClone(raw) });
+		expect(after.messages).toEqual(before.messages);
+		expect(raw).toEqual(first.session.buildSessionProjection().messages);
+	});
+
+	it("never rewrites historical results on startup and no longer registers between-run eviction", async () => {
+		const session = SessionManager.inMemory("/tmp/pi-amnesia-arrival");
+		session.appendMessage(resultMessage());
+		const { emit, handlers } = harness(session);
+		const raw = session.buildSessionProjection().messages;
+		expect((await emit("context", { messages: structuredClone(raw) })).messages).toEqual(raw);
+		expect(handlers.get("agent_before_settle")).toBeUndefined();
+	});
+
+	it("keeps the original view when recording a plan fails", async () => {
+		const { pi, session, emit } = harness();
+		pi.appendEntry = () => {
+			throw new Error("disk unavailable");
+		};
+		const message = resultMessage();
+		await emit("message_end", { message });
+		session.appendMessage(message);
+		const raw = session.buildSessionProjection().messages;
+		expect((await emit("context", { messages: structuredClone(raw) })).messages).toEqual(raw);
+	});
+});
+
+describe("arrival plans", () => {
+	it.each(["read", "recall"])("keeps fresh %s results verbatim", (toolName) => {
+		expect(planArrivalCompression(resultMessage(output, toolName), 10_000)).toBeUndefined();
+	});
+
+	it("leaves nested Codemode values untouched and protects outer results that include reads", () => {
+		const message = {
+			...resultMessage(output, "codemode"),
+			nestedCalls: { complete: true, calls: [{ name: "read" }] },
+		};
+		expect(planArrivalCompression(message, 10_000)).toBeUndefined();
+		expect(planArrivalCompression({ ...message, nestedCalls: { complete: false, calls: [] } }, 10_000)).toBeUndefined();
+		expect(
+			planArrivalCompression({ ...message, nestedCalls: { complete: true, calls: [{ name: "bash" }] } }, 10_000),
+		).toBeDefined();
+	});
+
+	it("respects the token threshold and an explicit zero", () => {
+		expect(planArrivalCompression(resultMessage(output), 0)).toBeUndefined();
+		expect(planArrivalCompression(resultMessage("a".repeat(40_000)), 10_000)).toBeUndefined();
+		expect(planArrivalCompression(resultMessage("a".repeat(40_001)), 10_000)).toBeDefined();
+	});
+
+	it("preserves every distinct error line even beyond the legacy compressor's cap", () => {
+		const errors = Array.from({ length: 650 }, (_, i) => `ERROR E-${i}: exact failure from component ${i}`);
+		const original = `${output}\n${errors.join("\n")}\n${output}`;
+		const plan = planArrivalCompression(resultMessage(original), 10_000);
+		expect(plan).toBeDefined();
+		for (const error of errors) expect(plan?.blocks[0].text.split("\n")).toContain(error);
+		expect(plan?.blocks[0].text.length).toBeLessThan(original.length);
+	});
+
+	it("declines compression when preserving the errors cannot shrink the output", () => {
+		const original = Array.from(
+			{ length: 2000 },
+			(_, i) => `ERROR unique-${i}: could not validate the provider's exact request`,
+		).join("\n");
+		expect(planArrivalCompression(resultMessage(original), 10_000)).toBeUndefined();
+	});
+
+	it("preserves images, assistant tool calls, signed thinking, metadata, and the original objects", () => {
+		const tool = {
+			...resultMessage(),
+			content: [...resultMessage().content, { type: "image" as const, data: "AAAA", mimeType: "image/png" }],
+			details: { exact: 42 },
+			isError: true,
+		};
+		const plan = planArrivalCompression(tool, 10_000);
+		expect(plan).toBeDefined();
+		const entries = [{ type: "custom", id: "00000001", customType: ARRIVAL_COMPRESSED, data: plan }];
+		const assistant = {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "reason", thinkingSignature: "original-signature" },
+				{ type: "toolCall", arguments: { command: output } },
+			],
+		};
+		const source = [assistant, tool];
+		const result = projectArrivalCompression(source, entries);
+		expect(result[0]).toBe(assistant);
+		const projected = result[1] as typeof tool;
+		expect(projected.content[1]).toBe(tool.content[1]);
+		expect(projected.details).toBe(tool.details);
+		expect(projected.isError).toBe(true);
+		expect(tool.content[0]).toEqual(resultMessage().content[0]);
+	});
+
+	it("replays only matching original blocks and only plans on the selected branch", () => {
+		const tool = resultMessage();
+		const plan = planArrivalCompression(tool, 10_000);
+		const entries = [{ type: "custom", id: "00000001", customType: ARRIVAL_COMPRESSED, data: plan }];
+		expect(projectArrivalCompression([tool], [])).toEqual([tool]);
+		const changed = resultMessage(`${output} changed`);
+		expect(projectArrivalCompression([changed], entries)[0]).toBe(changed);
+		for (const data of [null, {}, { toolCallId: "x", toolName: "bash", blocks: [{ index: -1 }] }]) {
+			expect(projectArrivalCompression([tool], [{ ...entries[0], data }])[0]).toBe(tool);
+		}
+	});
+
+	it("keeps the first recorded form immutable and preserves prefix bytes across generated continuations", () => {
+		for (let seed = 1; seed <= 24; seed++) {
+			const tool = resultMessage(`${output}\njob ${seed}`, "bash", `call-${seed}`);
+			const plan = planArrivalCompression(tool, 10_000);
+			expect(plan).toBeDefined();
+			const entries = [{ type: "custom", id: "00000001", customType: ARRIVAL_COMPRESSED, data: plan }];
+			const prefix = projectArrivalCompression([tool], entries);
+			const extra = resultMessage("later result", "bash", `later-${seed}`);
+			const alternate = { ...plan, blocks: [{ ...plan?.blocks[0], text: "replacement would break the cache" }] };
+			const result = projectArrivalCompression([tool, extra], [...entries, { ...entries[0], data: alternate }]);
+			expect(JSON.stringify(result.slice(0, 1))).toBe(JSON.stringify(prefix));
+			expect(result[1]).toBe(extra);
+			expect(projectArrivalCompression(result, entries)).toEqual(result);
+		}
+	});
+});

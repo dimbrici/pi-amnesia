@@ -13,7 +13,7 @@ const CONTEXT_LINES = 2;
 const ERROR_CAP = 400;
 const ERROR_KEEP = 150;
 
-const ERROR_RE =
+export const ERROR_RE =
 	/\b(error|errors|fail|failed|failure|failing|warn|warning|exception|panic|fatal|traceback|assert(ion)?)\b|^\s+at |✖|✗|not ok|exit code [1-9]/i;
 
 const normalise = (line) => line.replace(/\d+/g, "#").trim();

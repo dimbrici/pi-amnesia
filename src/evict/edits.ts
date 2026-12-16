@@ -1,3 +1,4 @@
+import { applyArrivalPlan, indexArrivalPlans } from "../compression/arrival.js";
 import {
 	AMNESIA_OBSERVATIONS_RECORDED,
 	compactionRangeStartIndex,
@@ -81,18 +82,26 @@ export function editedEntryTokens(entry: Entry, edits: Map<string, EditReplaceme
 }
 
 /**
- * Observed source tokens since the last compaction, counted after context edits. With eviction on,
+ * Observed source tokens since the last compaction, counted after context edits and arrival compression. With eviction on,
  * this is what the proactive compaction trigger measures: evicted output no longer fills the
  * context, so it must not push the session toward compaction either.
  */
-export function observedContextTokensSinceLastCompaction(entries: Entry[]): number {
+export function observedContextTokensSinceLastCompaction(entries: Entry[], includeLegacyEdits = true): number {
 	const start = compactionRangeStartIndex(entries);
 	const coverageIndex = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
 	if (coverageIndex < start) return 0;
-	const edits = latestEdits(entries);
+	const edits = includeLegacyEdits ? latestEdits(entries) : new Map<string, EditReplacement>();
+	const plans = indexArrivalPlans(entries);
 	let total = 0;
 	for (let i = start; i <= coverageIndex; i++) {
-		if (isSourceEntry(entries[i])) total += editedEntryTokens(entries[i], edits);
+		const entry = entries[i];
+		if (!isSourceEntry(entry)) continue;
+		const message = messageOf(entry);
+		if (edits.has(entry.id) || !message || message.role !== "toolResult") {
+			total += editedEntryTokens(entry, edits);
+			continue;
+		}
+		total += estimateEntryTokens({ ...entry, message: applyArrivalPlan({ ...message, role: "toolResult" }, plans) });
 	}
 	return total;
 }

@@ -2,11 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { resolveCompactAfterTokens } from "../config.js";
 import { observedContextTokensSinceLastCompaction } from "../evict/edits.js";
 import type { Runtime } from "../runtime.js";
-import {
-	type Entry,
-	observedTokensSinceLastCompaction,
-	rawTokensSinceLastCompaction,
-} from "../session-ledger/index.js";
+import { type Entry, rawTokensSinceLastCompaction } from "../session-ledger/index.js";
 import { isSessionContextActive } from "./session-context.js";
 
 /**
@@ -17,15 +13,12 @@ import { isSessionContextActive } from "./session-context.js";
  * so count raw tokens; the compaction hook still protects unobserved entries
  * (catch-up, retention, or delegation to Pi's native summarizer).
  *
- * With eviction on, observed tokens are counted after context edits: an evicted
- * output no longer fills the context, so compaction becomes the backstop for
- * what eviction cannot shrink instead of a cliff every session hits.
+ * Observed tokens reflect the compressed view. The legacy evict flag still
+ * controls whether existing context edits contribute to the estimate.
  */
 export function compactionProgress(runtime: Runtime, entries: Entry[]): number {
 	if (runtime.config.piAutoCompactionEnabled === false) return rawTokensSinceLastCompaction(entries);
-	return runtime.config.evict
-		? observedContextTokensSinceLastCompaction(entries)
-		: observedTokensSinceLastCompaction(entries);
+	return observedContextTokensSinceLastCompaction(entries, runtime.config.evict);
 }
 
 export function progressLabel(runtime: Runtime): "observed" | "estimated" {

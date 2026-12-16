@@ -1,3 +1,4 @@
+import { arrivalPlans } from "../compression/arrival.js";
 import { originalTextOf } from "../evict/edits.js";
 import { escapeRegExp, normalizeId, retrieve, selectText } from "../guard/retrieve.js";
 import type { Store } from "../guard/store.js";
@@ -35,6 +36,9 @@ function* blockTexts(content: unknown): Generator<string> {
  * resolve after a reload, when the in-memory store no longer has the original.
  */
 export function* branchTexts(entries: Entry[]): Generator<string> {
+	for (const plan of arrivalPlans(entries)) {
+		for (const block of plan.blocks) yield block.text;
+	}
 	for (const entry of entries) {
 		if (entry.type === "compaction" || entry.type === "branch_summary") {
 			if (typeof entry.summary === "string") yield entry.summary;
