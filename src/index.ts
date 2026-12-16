@@ -9,6 +9,7 @@ import { maybeTriggerCompaction, registerCompactionTrigger } from "./hooks/compa
 import { registerConsolidationTrigger } from "./hooks/consolidation-trigger.js";
 import { registerEvictionHook } from "./hooks/eviction-hook.js";
 import { registerGuardHook } from "./hooks/guard-hook.js";
+import { registerMemoryPressureHook } from "./hooks/memory-pressure-hook.js";
 import { registerWorkingContextHook } from "./hooks/working-context-hook.js";
 import { Runtime } from "./runtime.js";
 import { registerRecallTool } from "./tools/recall.js";
@@ -38,6 +39,7 @@ export default function piAmnesia(pi: ExtensionAPI) {
 	registerEvictionHook(pi, runtime);
 	registerGuardHook(pi, runtime, guardStore);
 	registerWorkingContextHook(pi);
+	registerMemoryPressureHook(pi, runtime);
 
 	registerStatusCommand(pi, runtime);
 	registerViewCommand(pi, runtime);

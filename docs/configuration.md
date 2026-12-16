@@ -266,6 +266,12 @@ Default: `true`.
 
 When `false`, the extension hides routine observer, reflector, and curator progress notifications (including deliberate-empty observer info messages). Model fallback/unavailability, worker failures (including observer stream errors), compaction notifications, and explicit `/amnesia:*` command output remain visible.
 
+## `memoryPressureRatio`
+
+Defaults to `0.75`. Once estimated progress reaches this fraction of the proactive compaction threshold, the next run gets a short note to preserve any active goals or unresolved decisions in `working_context`. This uses the same progress estimate and model-specific threshold as the proactive compaction trigger. Set `0` to disable the note. Passive mode disables it too.
+
+Amnesia appends the note to the current branch once per compaction cycle. It uses the next run you already start. A large result or Pi's native compaction can cross its limit between runs before the warning has a chance to appear.
+
 ## `passive`
 
 Default: `false`.
