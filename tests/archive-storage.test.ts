@@ -1,0 +1,198 @@
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { MAX_ARCHIVE_BYTES, readArchivePage, saveArchivePage, searchArchive } from "../src/archive/storage.js";
+
+let project: string;
+const page = {
+	id: "deployment-notes",
+	title: "Deployment notes",
+	content: "Use signed_probe with port 1700.\nKeep this exact final newline.\n",
+};
+const folder = () => join(project, ".pi/amnesia/archive");
+
+beforeEach(() => {
+	project = mkdtempSync(join(tmpdir(), "amnesia-archive-"));
+});
+afterEach(() => {
+	rmSync(project, { recursive: true, force: true });
+});
+
+describe("project archive persistence", () => {
+	it("stores human-readable Markdown with an index and survives reopening", () => {
+		expect(saveArchivePage(project, page)).toEqual({ page, indexUpdated: true });
+		expect(readFileSync(join(folder(), `${page.id}.md`), "utf8")).toBe(`# ${page.title}\n\n${page.content}`);
+		expect(readFileSync(join(folder(), "INDEX.md"), "utf8")).toContain("| deployment-notes | Deployment notes |");
+		expect(readArchivePage(project, page.id)).toEqual(page);
+		expect(readdirSync(folder()).sort()).toEqual(["INDEX.md", "deployment-notes.md"]);
+	});
+
+	it("replaces a named page in full and rebuilds its index entry", () => {
+		saveArchivePage(project, page);
+		const replacement = { ...page, title: "Current deployment", content: "Use only blue_probe with port 1900." };
+		saveArchivePage(project, replacement);
+		expect(readArchivePage(project, page.id)).toEqual(replacement);
+		expect(searchArchive(project, "signed_probe").matches).toEqual([]);
+		expect(readFileSync(join(folder(), "INDEX.md"), "utf8")).not.toContain("Deployment notes");
+	});
+
+	it("keeps independent projects and caller working directories isolated", () => {
+		const other = join(project, "other-project");
+		mkdirSync(other);
+		saveArchivePage(project, page);
+		expect(readArchivePage(other, page.id)).toBeUndefined();
+		expect(searchArchive(other, "signed_probe").matches).toEqual([]);
+		saveArchivePage(other, { ...page, content: "Another project's private deployment." });
+		expect(readArchivePage(project, page.id)).toEqual(page);
+		expect(readArchivePage(other, page.id)?.content).not.toContain("signed_probe");
+	});
+
+	it("finds pages despite a missing, stale, oversized or malformed index", () => {
+		saveArchivePage(project, page);
+		for (const replacement of [undefined, "# Stale index\n", "\u0000".repeat(100_000)]) {
+			if (replacement === undefined) rmSync(join(folder(), "INDEX.md"));
+			else writeFileSync(join(folder(), "INDEX.md"), replacement);
+			expect(searchArchive(project, "signed_probe").matches.map((match) => match.id)).toEqual([page.id]);
+		}
+	});
+
+	it("reports index rebuild failure without losing the durable page", () => {
+		saveArchivePage(project, page);
+		writeFileSync(join(folder(), "oversized.md"), "x".repeat(MAX_ARCHIVE_BYTES + 1025));
+		const next = { id: "task-handoff", title: "Task handoff", content: "The next action is fixture verification." };
+		expect(saveArchivePage(project, next).indexUpdated).toBe(false);
+		expect(readArchivePage(project, next.id)).toEqual(next);
+		rmSync(join(folder(), "oversized.md"));
+		expect(searchArchive(project, "fixture verification").matches.map((match) => match.id)).toEqual([next.id]);
+		expect(readFileSync(join(folder(), "INDEX.md"), "utf8")).not.toContain(next.id);
+		expect(saveArchivePage(project, next).indexUpdated).toBe(true);
+	});
+
+	it("can search Markdown pages edited outside the tool", () => {
+		saveArchivePage(project, page);
+		writeFileSync(join(folder(), "manual.md"), "# Human note\n\nCheck E-409 before deploying.");
+		expect(searchArchive(project, "e-409").matches[0]).toMatchObject({ id: "manual", title: "Human note" });
+	});
+});
+
+describe("project archive validation and path boundaries", () => {
+	it.each(["../escape", "notes/one", "UPPER", "..", "-start", "one..two", "a\u0000b", "x".repeat(81)])(
+		"refuses unsafe id %j before creating archive directories",
+		(id) => {
+			expect(() => saveArchivePage(project, { ...page, id })).toThrow(/id must/);
+			expect(() => readArchivePage(project, id)).toThrow(/id must/);
+			expect(existsSync(join(project, ".pi"))).toBe(false);
+		},
+	);
+
+	it.each([
+		{ title: "" },
+		{ title: "line\nbreak" },
+		{ title: "x".repeat(161) },
+		{ content: " " },
+		{ content: "é".repeat(MAX_ARCHIVE_BYTES / 2 + 1) },
+	])("rejects invalid or oversized page input %j", (change) => {
+		expect(() => saveArchivePage(project, { ...page, ...change })).toThrow();
+		expect(existsSync(join(project, ".pi"))).toBe(false);
+	});
+
+	it("accepts the exact UTF-8 byte limit and rejects an oversized stored page", () => {
+		const boundary = { ...page, content: "x".repeat(MAX_ARCHIVE_BYTES) };
+		saveArchivePage(project, boundary);
+		expect(readArchivePage(project, page.id)).toEqual(boundary);
+		writeFileSync(join(folder(), `${page.id}.md`), "x".repeat(MAX_ARCHIVE_BYTES + 1025));
+		expect(() => readArchivePage(project, page.id)).toThrow(/read limit/);
+	});
+
+	it.each([".pi", ".pi/amnesia", ".pi/amnesia/archive"])("does not follow a symlink at %s", (relative) => {
+		const outside = join(project, "outside");
+		mkdirSync(outside);
+		const parts = relative.split("/");
+		if (parts.length > 1) mkdirSync(join(project, ...parts.slice(0, -1)), { recursive: true });
+		symlinkSync(outside, join(project, relative), "dir");
+		expect(() => saveArchivePage(project, page)).toThrow(/real directories/);
+		expect(() => searchArchive(project, "probe")).toThrow(/real directories/);
+		expect(readdirSync(outside)).toEqual([]);
+	});
+
+	it("refuses symlinked page reads and writes without touching its target", () => {
+		saveArchivePage(project, page);
+		const outside = join(project, "outside.md");
+		writeFileSync(outside, "PRIVATE external content");
+		symlinkSync(outside, join(folder(), "linked.md"));
+		expect(() => readArchivePage(project, "linked")).toThrow(/regular files/);
+		expect(() => saveArchivePage(project, { ...page, id: "linked" })).toThrow(/regular files/);
+		expect(() => searchArchive(project, "PRIVATE")).toThrow(/regular files/);
+		expect(readFileSync(outside, "utf8")).toBe("PRIVATE external content");
+	});
+
+	it("checks the index boundary before saving any page", () => {
+		saveArchivePage(project, page);
+		rmSync(join(folder(), "INDEX.md"));
+		const outside = join(project, "outside-index.md");
+		writeFileSync(outside, "keep this");
+		symlinkSync(outside, join(folder(), "INDEX.md"));
+		expect(() => saveArchivePage(project, { ...page, id: "blocked" })).toThrow(/regular files/);
+		expect(existsSync(join(folder(), "blocked.md"))).toBe(false);
+		expect(readFileSync(outside, "utf8")).toBe("keep this");
+	});
+});
+
+describe("literal project archive search", () => {
+	it("is case-insensitive, treats punctuation literally, and includes title matches", () => {
+		saveArchivePage(project, { ...page, title: "CI.[LIVE]", content: "Exact command: RUN.[ABC] --fixture=π." });
+		expect(searchArchive(project, "run.[abc]").matches).toHaveLength(1);
+		expect(searchArchive(project, "RUNxA").matches).toHaveLength(0);
+		expect(searchArchive(project, "ci.[live]").matches[0].excerpt).toBe("CI.[LIVE]");
+	});
+
+	it("limits output deterministically and keeps the query in a bounded excerpt", () => {
+		for (let index = 11; index >= 0; index--) {
+			saveArchivePage(project, {
+				id: `page-${index.toString().padStart(2, "0")}`,
+				title: "Saved page",
+				content: `${"x".repeat(300)}NEEDLE${"y".repeat(300)}`,
+			});
+		}
+		const result = searchArchive(project, "needle");
+		expect(result.more).toBe(true);
+		expect(result.matches).toHaveLength(10);
+		expect(result.matches.map((match) => match.id)).toEqual(
+			Array.from({ length: 10 }, (_, index) => `page-${index.toString().padStart(2, "0")}`),
+		);
+		for (const match of result.matches) {
+			expect(match.excerpt).toContain("NEEDLE");
+			expect(match.excerpt.length).toBeLessThanOrEqual(242);
+		}
+	});
+
+	it.each(["", " ", "line\nbreak", "x".repeat(201)])("rejects query %j without creating an archive", (query) => {
+		expect(() => searchArchive(project, query)).toThrow(/query must/);
+		expect(existsSync(join(project, ".pi"))).toBe(false);
+	});
+
+	it("round-trips 48 generated Unicode pages and finds each unique literal", () => {
+		let state = 0x4d595df4;
+		for (let index = 0; index < 48; index++) {
+			state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+			const literal = `PROBE.${index}[${state}]`;
+			const content = `${"αβ".repeat(state % 20)}\n${literal} → café 日本語\n${"line\n".repeat(state % 7)}`;
+			const generated = { id: `generated-${index}`, title: `Fixture ${index}`, content };
+			saveArchivePage(project, generated);
+			expect(readArchivePage(project, generated.id)).toEqual(generated);
+			const result = searchArchive(project, literal.toLowerCase());
+			expect(result.matches.map((match) => match.id)).toEqual([generated.id]);
+			expect(result.matches[0].excerpt).toContain(literal);
+		}
+	});
+});

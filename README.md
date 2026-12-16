@@ -58,6 +58,12 @@ Use `recall` with `query` to find an exact phrase without an id. A query like `{
 | 8 hex chars  | a search result or `[amnesia …]` marker | original entry text (`lines`, `grep`, `offset`)    |
 | 10 hex chars | a request-guard marker                  | the text the guard cut (`lines`, `grep`, `offset`) |
 
+## Project archive
+
+Use `archive_save` for durable knowledge you want available in a later session. Give the page a stable lowercase id, a title, and its complete Markdown body. Saving the same id replaces the page. Use `archive_search` with `query` to find matching pages, or with `id` and an optional `offset` to read one.
+
+Pages and a generated `INDEX.md` live in `.pi/amnesia/archive/` under the Pi working directory. Search scopes itself to that directory. Treat the pages like project files when deciding what to store or commit. `recall` still searches the current session.
+
 ## Install
 
 ```bash
