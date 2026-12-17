@@ -11,6 +11,7 @@ import { registerEvictionHook } from "./hooks/eviction-hook.js";
 import { registerGuardHook } from "./hooks/guard-hook.js";
 import { registerWorkingContextHook } from "./hooks/working-context-hook.js";
 import { Runtime } from "./runtime.js";
+import { registerArchiveTools } from "./tools/archive.js";
 import { registerRecallTool } from "./tools/recall.js";
 import { registerWorkingContextTool } from "./tools/working-context.js";
 
@@ -42,5 +43,6 @@ export default function piAmnesia(pi: ExtensionAPI) {
 	registerStatusCommand(pi, runtime);
 	registerViewCommand(pi, runtime);
 	registerRecallTool(pi, guardStore);
+	registerArchiveTools(pi);
 	registerWorkingContextTool(pi);
 }
