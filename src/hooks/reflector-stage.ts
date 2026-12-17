@@ -209,6 +209,42 @@ export function persistCuratorEdits(
 	return revalidated.accepted;
 }
 
+function currentBranchOrFallback(ctx: ConsolidationCtx, fallback: Entry[]): Entry[] {
+	return (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? fallback;
+}
+
+function persistReflectorSideEffects(options: {
+	pi: ExtensionAPI;
+	ctx: ConsolidationCtx;
+	fallbackEntries: Entry[];
+	result: ReflectorResult;
+	persisted: PersistedReflectionOutcome;
+	observationCoverageId: string;
+	targetTokens: number;
+	maxDropsAllowed: number | undefined;
+}): void {
+	const { pi, ctx, fallbackEntries, result, persisted, observationCoverageId, targetTokens, maxDropsAllowed } = options;
+	const proposedIds = result.proposedObservationDropIds;
+	if (maxDropsAllowed && persisted.recordedReflections.length > 0 && proposedIds?.length) {
+		persistReflectorDrops(
+			pi,
+			currentBranchOrFallback(ctx, fallbackEntries),
+			proposedIds,
+			observationCoverageId,
+			targetTokens,
+			maxDropsAllowed,
+		);
+	}
+	if (result.workingContextEdits?.length) {
+		persistCuratorEdits(
+			pi,
+			currentBranchOrFallback(ctx, fallbackEntries),
+			result.workingContextEdits,
+			observationCoverageId,
+		);
+	}
+}
+
 /** Shared reflector execution + tip-checked persistence for background and pre-compaction passes. */
 export async function runAndPersistReflector(options: {
 	pi: ExtensionAPI;
@@ -244,32 +280,23 @@ export async function runAndPersistReflector(options: {
 	if (workerStopped(ctx, signal)) return undefined;
 	if (!result) return { recordedReflections: [], supersededCount: 0 };
 
-	const latestEntries = (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? entries;
+	const latestEntries = currentBranchOrFallback(ctx, entries);
 	if (!latestEntries.some((entry) => entry.id === originalTipId)) {
 		debugLog("reflector.branch_changed", { originalTipId });
 		return { recordedReflections: [], supersededCount: 0 };
 	}
 
 	const persisted = persistReflectorResult(pi, result, observationCoverageId);
-	const proposedIds = result.proposedObservationDropIds;
-	if (maxDropsAllowed && persisted.recordedReflections.length > 0 && proposedIds?.length) {
-		persistReflectorDrops(
-			pi,
-			(ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? latestEntries,
-			proposedIds,
-			observationCoverageId,
-			targetTokens,
-			maxDropsAllowed,
-		);
-	}
-	if (result.workingContextEdits?.length) {
-		persistCuratorEdits(
-			pi,
-			(ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? latestEntries,
-			result.workingContextEdits,
-			observationCoverageId,
-		);
-	}
+	persistReflectorSideEffects({
+		pi,
+		ctx,
+		fallbackEntries: latestEntries,
+		result,
+		persisted,
+		observationCoverageId,
+		targetTokens,
+		maxDropsAllowed,
+	});
 	return persisted;
 }
 

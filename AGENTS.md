@@ -40,9 +40,9 @@ Keep the output's `.ts` extension and the host packages external — `scripts/bu
 
 ## Reflector pruning
 
-With `reflectAfterTokens: 0`, reflect inside `session_before_compact` and start the curator only after Pi persists the compaction and is idle. Positive thresholds keep the legacy background cadence and its correction-only pre-compaction gate.
+With `reflectAfterTokens: 0`, reflect, prune covered observations, and curate working-context blocks (`project`, `user`, `task`) in one reflector pass inside `session_before_compact`. Positive thresholds keep the legacy background cadence and its correction-only pre-compaction gate.
 
-Append reflections and supersessions before tombstones. Each proposed drop needs an active covering reflection visible through the drop's `coversUpToId` and still active at the branch tip. A partial stream may record reflections but never drops. The legacy correction-only pass runs without pruning.
+Append reflections and supersessions before tombstones. Each proposed drop needs an active covering reflection visible through the drop's `coversUpToId` and still active at the branch tip. A partial stream may record reflections but never drops. The legacy correction-only pass runs without pruning. Pi 1.8 persists system-prompt patches as `type: "message"` with `role: "system"`; keep them excluded in `isSourceEntry` and `src/serialize.ts`.
 
 ## Pi session teardown
 
