@@ -24,11 +24,13 @@ export function registerMemoryPressureHook(pi: ExtensionAPI, runtime: Runtime): 
 		if (warnedSinceCompaction(entries)) return;
 		const threshold = resolveCompactAfterTokens(runtime.config, ctx.model?.contextWindow);
 		if (compactionProgress(runtime, entries) < Math.ceil(threshold * ratio)) return;
+		const archive = pi.getActiveTools().includes("archive_save")
+			? " If an unresolved issue needs to survive across sessions, save it with archive_save and keep its page id in the task block."
+			: "";
 		return {
 			message: {
 				customType: WARNING,
-				content:
-					"Amnesia: compaction is approaching. If needed, use working_context to keep active goals or unresolved decisions available after compaction. Continue the current task.",
+				content: `Amnesia: compaction is approaching. If needed, use working_context to keep active goals or unresolved decisions available after compaction.${archive} Continue the current task.`,
 				display: false,
 			},
 		};

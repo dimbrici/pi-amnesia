@@ -7,7 +7,7 @@ import { Runtime } from "../src/runtime.js";
 
 const WARNING = "amnesia.compaction.pressure";
 
-function prepare(config = {}, model?: { contextWindow: number }, autoCompaction = false) {
+function prepare(config = {}, model?: { contextWindow: number }, autoCompaction = false, activeTools: string[] = []) {
 	const session = SessionManager.inMemory(process.cwd());
 	type Handler = (
 		event: { systemPromptOptions: { sections: Record<string, string> } },
@@ -20,6 +20,7 @@ function prepare(config = {}, model?: { contextWindow: number }, autoCompaction 
 		},
 		registerCommand: vi.fn(),
 		registerTool: vi.fn(),
+		getActiveTools: () => activeTools,
 	};
 	piAmnesia(pi as unknown as ExtensionAPI);
 	function startRun() {
@@ -93,4 +94,13 @@ it("waits for observation coverage when Pi's automatic compaction is enabled", (
 		],
 	});
 	expect(startRun()).toContain("compaction is approaching");
+});
+
+it("offers an archive page for unresolved issues only when the save tool is active", () => {
+	const noArchive = prepare();
+	const withArchive = prepare({}, undefined, false, ["archive_save"]);
+	noArchive.user(400);
+	withArchive.user(400);
+	expect(noArchive.startRun()).not.toContain("archive_save");
+	expect(withArchive.startRun()).toContain("save it with archive_save and keep its page id in the task block");
 });

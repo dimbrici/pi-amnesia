@@ -270,6 +270,8 @@ When `false`, the extension hides routine observer, reflector, and curator progr
 
 Defaults to `0.75`. Once estimated progress reaches this fraction of the proactive compaction threshold, the next run gets a short note to preserve any active goals or unresolved decisions in `working_context`. This uses the same progress estimate and model-specific threshold as the proactive compaction trigger. Set `0` to disable the note. Passive mode disables it too.
 
+When `archive_save` is available, the note also suggests saving unresolved issues that need to survive across sessions and keeping a pointer in the task block.
+
 Amnesia appends the note to the current branch once per compaction cycle. It uses the next run you already start. A large result or Pi's native compaction can cross its limit between runs before the warning has a chance to appear.
 
 ## `passive`
