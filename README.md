@@ -89,7 +89,8 @@ Commands: `/amnesia:view [full]`, `/amnesia:status`.
 
 ```bash
 npm install
-npm test          # vitest
+npm test          # vitest (unit + e2e + state-machine invariants)
+npm run verify    # rebuild dist/index.ts, typecheck, and run e2e + state-machine invariants
 npm run typecheck
 npm run build     # build local dist/index.ts (ignored by git; CI publishes it to build/dist)
 ```

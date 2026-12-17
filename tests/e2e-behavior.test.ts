@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -15,9 +24,38 @@ import {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
 const EXTENSION_PATH = resolve(process.cwd(), "dist/index.ts");
+const SRC_DIR = resolve(process.cwd(), "src");
+const STALE_TOLERANCE_MS = 2_000;
+
+function newestSrcFile(dir: string): { path: string; mtimeMs: number } | undefined {
+	let newest: { path: string; mtimeMs: number } | undefined;
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const fullPath = join(dir, entry.name);
+		const candidate = entry.isDirectory()
+			? newestSrcFile(fullPath)
+			: entry.name.endsWith(".ts")
+				? { path: fullPath, mtimeMs: statSync(fullPath).mtimeMs }
+				: undefined;
+		if (candidate && (!newest || candidate.mtimeMs > newest.mtimeMs)) newest = candidate;
+	}
+	return newest;
+}
+
+function assertFreshDistBundle(): void {
+	if (!existsSync(EXTENSION_PATH)) {
+		throw new Error("dist/index.ts is missing — run `npm run build` or `npm run verify` first.");
+	}
+	const distMtime = statSync(EXTENSION_PATH).mtimeMs;
+	const newest = newestSrcFile(SRC_DIR);
+	if (newest && newest.mtimeMs > distMtime + STALE_TOLERANCE_MS) {
+		throw new Error(
+			`dist/index.ts is stale (older than ${newest.path.replace(`${process.cwd()}/`, "")}) — run \`npm run build\` or \`npm run verify\` first.`,
+		);
+	}
+}
 const PROVIDER_ID = "mock-amnesia";
 const MODEL_ID = "mock-chat";
 
@@ -365,6 +403,10 @@ function extractObservationIdsFromPrompt(text: string): string[] {
 }
 
 describe("pi-amnesia black-box behavioral contract (dist/index.ts in real Pi AgentSession)", () => {
+	beforeAll(() => {
+		assertFreshDistBundle();
+	});
+
 	it("Journey 1: arrival compression preserves errors, exempts read, and recall recovers exact originals", async () => {
 		const logLines: string[] = [];
 		for (let i = 1; i <= 140; i++) {
