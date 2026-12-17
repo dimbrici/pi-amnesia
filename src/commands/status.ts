@@ -70,7 +70,6 @@ function formatLastErrorLines(runtime: Runtime): string[] {
 	const items: string[] = [];
 	if (runtime.lastObserverError) items.push(`Observer: ${runtime.lastObserverError}`);
 	if (runtime.lastReflectorError) items.push(`Reflector: ${runtime.lastReflectorError}`);
-	if (runtime.lastCuratorError) items.push(`Curator: ${runtime.lastCuratorError}`);
 	return formatTitledSection("Last error", items);
 }
 

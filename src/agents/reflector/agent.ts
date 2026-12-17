@@ -1,7 +1,7 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { type Static, Type } from "typebox";
 import { hashId } from "../../ids.js";
-import { truncateRecordContent } from "../../serialize.js";
+import { nowTimestamp, truncateRecordContent } from "../../serialize.js";
 import {
 	deriveReflectionTimestamp,
 	type Observation,
@@ -10,6 +10,7 @@ import {
 	reflectionToSummaryLine,
 } from "../../session-ledger/index.js";
 import { estimateStringTokens } from "../../tokens.js";
+import type { BlockName, FoldedWorkingContext, WorkingContextEdit } from "../../working-context/index.js";
 import { agentLog } from "../log.js";
 import {
 	joinOrEmpty,
@@ -26,6 +27,12 @@ import {
 	summarizeCoverageByRelevance,
 	summarizeCoverageTransitionsByRelevance,
 } from "./coverage.js";
+import {
+	buildWorkingContextTool,
+	formatWorkingContextSection,
+	REFLECTOR_CURATION_SYSTEM,
+	type WorkingContextCurationStats,
+} from "./curation.js";
 import { REFLECTOR_PRUNING_SYSTEM, REFLECTOR_SYSTEM } from "./prompts.js";
 
 export class ReflectorStreamError extends WorkerStreamError {
@@ -35,16 +42,21 @@ export class ReflectorStreamError extends WorkerStreamError {
 	}
 }
 
-interface RunReflectorArgs extends WorkerRunBaseArgs {
+export interface RunReflectorArgs extends WorkerRunBaseArgs {
 	reflections: Reflection[];
 	observations: Observation[];
 	maxObservationDrops?: number;
+	workingContext?: FoldedWorkingContext;
+	recallCounts?: ReadonlyMap<string, number>;
+	workingContextLimits?: Readonly<Record<BlockName, number>>;
+	timestamp?: () => string;
 }
 
 export type ReflectorResult = {
 	reflections: Reflection[];
 	supersessions: ReflectionSupersession[];
 	proposedObservationDropIds?: string[];
+	workingContextEdits?: WorkingContextEdit[];
 };
 
 const RecordReflectionsSchema = Type.Object({
@@ -321,23 +333,47 @@ function buildRecordReflectionsTool(options: {
 	};
 }
 
-function buildReflectorUserPrompt(
-	reflections: readonly Reflection[],
-	observations: readonly Observation[],
-	coverageById: ReadonlyMap<string, ReflectionCoverageTier>,
-	maxObservationDrops: number,
-): string {
-	const reflectionLines = joinOrEmpty(reflections.map(reflectionToSummaryLine));
+function formatReflectionLine(reflection: Reflection, recallCounts?: ReadonlyMap<string, number>): string {
+	const count = recallCounts?.get(reflection.id) ?? 0;
+	const recallTag = count > 0 ? ` [recalls: ${count}]` : "";
+	return `${reflectionToSummaryLine(reflection)}${recallTag}`;
+}
+
+function buildReflectorUserPrompt(options: {
+	reflections: readonly Reflection[];
+	observations: readonly Observation[];
+	coverageById: ReadonlyMap<string, ReflectionCoverageTier>;
+	maxObservationDrops: number;
+	workingContext?: FoldedWorkingContext;
+	recallCounts?: ReadonlyMap<string, number>;
+	workingContextLimits?: Readonly<Record<BlockName, number>>;
+}): string {
+	const {
+		reflections,
+		observations,
+		coverageById,
+		maxObservationDrops,
+		workingContext,
+		recallCounts,
+		workingContextLimits,
+	} = options;
+	const reflectionLines = joinOrEmpty(reflections.map((r) => formatReflectionLine(r, recallCounts)));
 	const observationLines = joinOrEmpty(
 		observations.map((observation) =>
 			observationToReflectorLine(observation, coverageTierForObservation(observation, coverageById)),
 		),
 	);
+	const workingContextBlock = workingContext
+		? `\n\nCURRENT WORKING CONTEXT:\n${formatWorkingContextSection(workingContext, workingContextLimits)}`
+		: "";
 	const pruning =
 		maxObservationDrops > 0
 			? `\nThe active observation pool is over target. Maximum drops allowed this run: ${maxObservationDrops}. Propose safe drops alongside new reflections.`
 			: "";
-	return `CURRENT REFLECTIONS:\n${reflectionLines}\n\nCURRENT OBSERVATIONS:\n${observationLines}\n\nCrystallize any missing durable facts or patterns into new reflections. If nothing is stable enough, do not call the tool.${pruning}`;
+	const curation = workingContext
+		? " Also call edit_working_context only if the project, user, or task blocks should be updated."
+		: "";
+	return `CURRENT REFLECTIONS:\n${reflectionLines}\n\nCURRENT OBSERVATIONS:\n${observationLines}${workingContextBlock}\n\nCrystallize any missing durable facts or patterns into new reflections. If nothing is stable enough, do not call the tool.${curation}${pruning}`;
 }
 
 function classifyReflectorReason(acceptedCount: number, toolCallCount: number): string {
@@ -350,23 +386,35 @@ function completedReflectorResult(
 	supersessions: ReflectionSupersession[],
 	proposedObservationDrops: ReadonlySet<string>,
 	allowPruning: boolean,
+	workingContextEdits: WorkingContextEdit[],
 ): ReflectorResult | undefined {
-	if (reflections.length === 0 && supersessions.length === 0) return undefined;
+	if (reflections.length === 0 && supersessions.length === 0 && workingContextEdits.length === 0) return undefined;
 	const result: ReflectorResult = { reflections, supersessions };
 	if (allowPruning && reflections.length > 0 && proposedObservationDrops.size > 0) {
 		result.proposedObservationDropIds = [...proposedObservationDrops];
+	}
+	if (workingContextEdits.length > 0) {
+		result.workingContextEdits = workingContextEdits;
 	}
 	return result;
 }
 
 export async function runReflector(args: RunReflectorArgs): Promise<ReflectorResult | undefined> {
-	const { reflections, observations, maxObservationDrops = 0 } = args;
+	const {
+		reflections,
+		observations,
+		maxObservationDrops = 0,
+		workingContext,
+		recallCounts,
+		workingContextLimits,
+	} = args;
 	if (observations.length === 0) return undefined;
 
 	const coverageById = reflectionCoverageMap(observations, reflections);
 	agentLog("reflector.agent_start", {
 		activeObservationCount: observations.length,
 		reflectionCount: reflections.length,
+		hasWorkingContext: Boolean(workingContext),
 		coverageSummaryByRelevance: summarizeCoverageByRelevance(observations, coverageById),
 	});
 
@@ -374,6 +422,7 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 	const supersessionsById = new Map<string, ReflectionSupersession>();
 	const observationsById = new Map(observations.map((observation) => [observation.id, observation]));
 	const proposedObservationDrops = new Set<string>();
+	const acceptedWorkingContextEdits: WorkingContextEdit[] = [];
 	const stats: ReflectorRunStats = {
 		toolCallCount: 0,
 		rawProposedReflectionCount: 0,
@@ -383,7 +432,13 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 		acceptedSupersessionCount: 0,
 		rejectedSupersessionCount: 0,
 	};
-	const tool = buildRecordReflectionsTool({
+	const curationStats: WorkingContextCurationStats = {
+		toolCallCount: 0,
+		requestedEdits: 0,
+		acceptedEdits: 0,
+		rejectedEdits: 0,
+	};
+	const recordTool = buildRecordReflectionsTool({
 		allowedObservationIds: observations.map((observation) => observation.id),
 		existingReflectionIds: new Set(reflections.map((reflection) => reflection.id)),
 		accumulated,
@@ -392,25 +447,58 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 		proposedObservationDrops,
 		stats,
 	});
+	const tools: AgentTool[] = [recordTool as unknown as AgentTool];
+	if (workingContext) {
+		tools.push(
+			buildWorkingContextTool({
+				initialState: workingContext,
+				getActiveReflectionIds: () => {
+					const ids = new Set<string>();
+					for (const reflection of reflections) {
+						if (!supersessionsById.has(reflection.id)) ids.add(reflection.id);
+					}
+					for (const id of accumulated.keys()) ids.add(id);
+					return ids;
+				},
+				limits: workingContextLimits,
+				timestamp: args.timestamp ?? nowTimestamp,
+				acceptedEdits: acceptedWorkingContextEdits,
+				stats: curationStats,
+			}) as unknown as AgentTool,
+		);
+	}
+
+	let systemPrompt = REFLECTOR_SYSTEM;
+	if (maxObservationDrops > 0) systemPrompt += REFLECTOR_PRUNING_SYSTEM;
+	if (workingContext) systemPrompt += REFLECTOR_CURATION_SYSTEM;
 
 	const { streamError } = await runWorkerLoop({
 		agentName: "reflector",
-		systemPrompt: maxObservationDrops > 0 ? REFLECTOR_SYSTEM + REFLECTOR_PRUNING_SYSTEM : REFLECTOR_SYSTEM,
-		userText: buildReflectorUserPrompt(reflections, observations, coverageById, maxObservationDrops),
-		tool: tool as unknown as AgentTool,
+		systemPrompt,
+		userText: buildReflectorUserPrompt({
+			reflections,
+			observations,
+			coverageById,
+			maxObservationDrops,
+			workingContext,
+			recallCounts,
+			workingContextLimits,
+		}),
+		tools,
 		args,
 	});
 	const acceptedReflections = Array.from(accumulated.values());
 	const acceptedSupersessions = Array.from(supersessionsById.values());
-	const totalAccepted = acceptedReflections.length + acceptedSupersessions.length;
+	const totalAccepted = acceptedReflections.length + acceptedSupersessions.length + acceptedWorkingContextEdits.length;
 	if (totalAccepted === 0 && streamError) {
 		throw new ReflectorStreamError(streamError.stopReason, streamError.errorMessage);
 	}
 	const survivingReflections = reflections.filter((reflection) => !supersessionsById.has(reflection.id));
 	const afterCoverageById = reflectionCoverageMap(observations, [...survivingReflections, ...acceptedReflections]);
 	agentLog("reflector.result", {
-		reason: classifyReflectorReason(totalAccepted, stats.toolCallCount),
+		reason: classifyReflectorReason(totalAccepted, stats.toolCallCount + curationStats.toolCallCount),
 		...stats,
+		workingContextEdits: acceptedWorkingContextEdits.length,
 		acceptedSupportIdCounts: summarizeSupportIdCounts(acceptedReflections),
 		coverageTransitionsByRelevance: summarizeCoverageTransitionsByRelevance(
 			observations,
@@ -425,5 +513,6 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 		acceptedSupersessions,
 		proposedObservationDrops,
 		maxObservationDrops > 0 && !streamError,
+		acceptedWorkingContextEdits,
 	);
 }

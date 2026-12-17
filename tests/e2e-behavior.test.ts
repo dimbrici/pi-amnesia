@@ -803,6 +803,8 @@ describe("pi-amnesia black-box behavioral contract (dist/index.ts in real Pi Age
 			expect(lastForeground.systemPrompt).toContain("Model-only scratch note 77");
 			expect(lastForeground.systemPrompt).toContain("Verify working context continuity");
 			expect(lastForeground.systemPrompt).toContain("Deploy via canary pipeline");
+			// Working-context curation runs inside Reflector — zero separate Curator LLM requests.
+			expect(harness.requests.filter((r) => r.kind === "curator")).toHaveLength(0);
 			expect(harness.extensionErrors).toEqual([]);
 		} finally {
 			await harness.dispose();

@@ -4,7 +4,7 @@ import { AGENT_LOOP_MAX_TOKENS, boundedMaxTokens } from "../model-budget.js";
 import { logAgentStreamError } from "./stream-errors.js";
 import { resolveWorkerStreamSimple, type StreamableModelRegistry, type WorkerStreamSimple } from "./worker-stream.js";
 
-export type WorkerAgentName = "observer" | "reflector" | "curator";
+export type WorkerAgentName = "observer" | "reflector";
 
 export interface WorkerRunBaseArgs {
 	model: Model<Api>;
@@ -126,14 +126,16 @@ export async function runWorkerLoop(options: {
 	agentName: WorkerAgentName;
 	systemPrompt: string;
 	userText: string;
-	tool: AgentTool;
+	tool?: AgentTool;
+	tools?: AgentTool[];
 	args: WorkerRunBaseArgs;
 }): Promise<WorkerLoopOutcome> {
-	const { agentName, systemPrompt, userText, tool, args } = options;
+	const { agentName, systemPrompt, userText, tool, tools, args } = options;
+	const resolvedTools = tools ?? (tool ? [tool] : []);
 	const prompts: Message[] = [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }];
 	const context: AgentContext = {
 		messages: [{ role: "system", content: systemPrompt, timestamp: Date.now() }],
-		tools: [tool],
+		tools: resolvedTools,
 	};
 	let truncatedByTurnLimit = false;
 	const config = buildWorkerLoopConfig(args, () => {

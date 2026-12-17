@@ -1,13 +1,12 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext, SessionCompactEvent } from "@earendil-works/pi-coding-agent";
-import { runCurator } from "../agents/curator/agent.js";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { ObserverStreamError, runObserver } from "../agents/observer/agent.js";
 import { type ReflectorResult, runReflector } from "../agents/reflector/agent.js";
 import { reflectionSupportCounts } from "../agents/reflector/coverage.js";
 import { observationPoolMetrics } from "../agents/reflector/pool.js";
 import { selectDropCandidates } from "../agents/reflector/pruning.js";
 import type { StreamableModelRegistry } from "../agents/worker-stream.js";
-import { resolveCompactAfterTokens, resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens } from "../config.js";
+import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens } from "../config.js";
 import { debugLog, withDebugLogContext } from "../debug-log.js";
 import type { ConsolidationPhase, ResolveCtx, ResolveResult, Runtime } from "../runtime.js";
 import { serializeSourceAddressedBranchEntries } from "../serialize.js";
@@ -28,7 +27,6 @@ import {
 	isSourceEntry,
 	latestCoverageIndex,
 	latestCoverageMarkerId,
-	latestReflectionCoverageIndex,
 	type Observation,
 	observationToSummaryLine,
 	observedTokensSinceReflectionCoverage,
@@ -45,11 +43,8 @@ import {
 	countRecallsByMemoryId,
 	type FoldedWorkingContext,
 	foldWorkingContext,
-	hasCuratorEditableLines,
-	isWorkingContextUpdatedEntry,
 	type WorkingContextEdit,
 } from "../working-context/index.js";
-import { compactionProgress } from "./compaction-trigger.js";
 import { isSessionContextActive } from "./session-context.js";
 
 type ResolvedModel = Extract<ResolveResult, { ok: true }>;
@@ -399,23 +394,6 @@ function handleAgentSettled(
 		});
 }
 
-type PendingCurator = { compactionId: string; coverageId: string };
-
-function latestCuratorWorkingContextIndex(entries: readonly Entry[]): number {
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index];
-		if (isWorkingContextUpdatedEntry(entry) && entry.data.author === "curator") return index;
-	}
-	return -1;
-}
-
-function isProactiveCompactionDue(runtime: Runtime, ctx: ExtensionContext, entries: Entry[]): boolean {
-	if (runtime.compactInFlight || runtime.compactHookInFlight) return true;
-	const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : undefined;
-	const threshold = resolveCompactAfterTokens(runtime.config, contextWindow);
-	return compactionProgress(runtime, entries) >= threshold;
-}
-
 function runWithConsolidationDebugLog(
 	runtime: Runtime,
 	ctx: ConsolidationCtx,
@@ -435,89 +413,12 @@ function runWithConsolidationDebugLog(
 	);
 }
 
-/** Queue the curator after Pi commits a compaction. Run it only while the host is idle and not about to compact. */
-function compactionCurator(pi: ExtensionAPI, runtime: Runtime) {
-	let pending: PendingCurator | undefined;
-	let completedCoverage: string | undefined;
-	let chainedPromise: Promise<void> | null = null;
-
-	function scheduleAfterInFlight(ctx: ExtensionContext): void {
-		const inFlight = runtime.consolidationPromise;
-		if (!inFlight || chainedPromise === inFlight) return;
-		chainedPromise = inFlight;
-		void inFlight.finally(() => {
-			if (chainedPromise === inFlight) chainedPromise = null;
-			launch(ctx);
-		});
-	}
-
-	function launch(ctx: ExtensionContext): void {
-		if (!pending || runtime.sessionClosed || !isSessionContextActive(ctx) || !ctx.isIdle?.()) return;
-		if (runtime.config.passive || runtime.config.reflectAfterTokens !== 0) return;
-		if (runtime.consolidationInFlight) {
-			scheduleAfterInFlight(ctx);
-			return;
-		}
-		const entries = ctx.sessionManager.getBranch() as Entry[];
-		if (isProactiveCompactionDue(runtime, ctx, entries)) return;
-		const work = pending;
-		if (!entries.some((entry) => entry.id === work.compactionId)) {
-			pending = undefined;
-			return;
-		}
-		pending = undefined;
-		const worker = toConsolidationCtx(ctx, runtime);
-		void runtime.launchConsolidationTask(worker, () =>
-			runWithConsolidationDebugLog(runtime, worker, "curator", async () => {
-				const result = await runGuardedStage(runtime, worker, "curator", () =>
-					runCuratorStage(pi, runtime, worker, makeModelResolver(runtime, worker), work.coverageId),
-				);
-				if (wasAborted(runtime, worker)) {
-					if (!runtime.sessionClosed && isSessionContextActive(ctx)) pending ??= work;
-					return;
-				}
-				if (result.ok && result.value === "continue") completedCoverage = work.coverageId;
-			}),
-		);
-	}
-
-	function afterCompaction(event: SessionCompactEvent, ctx: ExtensionContext): void {
-		if (runtime.sessionClosed || !isSessionContextActive(ctx)) return;
-		runtime.ensureConfig(ctx.cwd);
-		if (runtime.config.passive || runtime.config.reflectAfterTokens !== 0) return;
-		const entries = ctx.sessionManager.getBranch() as Entry[];
-		const reflectionIndex = latestReflectionCoverageIndex(entries);
-		if (reflectionIndex < 0) return;
-		// Skip when the ledger already has a curator write after the latest reflection (e.g. after pi --resume).
-		if (latestCuratorWorkingContextIndex(entries) > reflectionIndex) return;
-		const coverageId = entries[reflectionIndex]?.id;
-		if (!coverageId || coverageId === completedCoverage) return;
-		pending = { compactionId: event.compactionEntry.id, coverageId };
-		launch(ctx);
-		// Pi 1.8 emits `session_compact` before clearing its compacting flag (`isIdle()` becomes true on the next turn of the event loop).
-		if (pending && !event.willRetry && !ctx.isIdle?.()) {
-			setTimeout(() => launch(ctx), 0);
-		}
-	}
-
-	return { afterCompaction, launch };
-}
-
 export function registerConsolidationTrigger(
 	pi: ExtensionAPI,
 	runtime: Runtime,
 	hooks: ConsolidationTriggerHooks = {},
 ): void {
-	const curator = compactionCurator(pi, runtime);
-	pi.on("session_compact", curator.afterCompaction);
 	pi.on("agent_start", (_event: unknown, ctx: ConsolidationCtx) => {
-		if (
-			runtime.consolidationPhase === "curator" &&
-			runtime.config.reflectAfterTokens === 0 &&
-			runtime.abortConsolidation?.()
-		) {
-			debugLog("consolidation.aborted", { reason: "agent_start" });
-		}
 		handleAgentStart(pi, runtime, ctx);
 	});
 	pi.on("turn_end", (_event: unknown, ctx: ConsolidationCtx) => {
@@ -525,7 +426,6 @@ export function registerConsolidationTrigger(
 	});
 	pi.on("agent_settled", (_event, ctx) => {
 		handleAgentSettled(pi, runtime, ctx, hooks);
-		curator.launch(ctx);
 	});
 	pi.on("session_shutdown", () => {
 		runtime.sessionClosed = true;
@@ -612,13 +512,7 @@ export async function runConsolidationPipeline(
 	const observer = await runGuardedStage(runtime, ctx, "observer", () => runObserverStage(pi, runtime, ctx, resolver));
 	if (!observer.ok || observer.value === "abort" || runtime.config.reflectAfterTokens === 0) return;
 
-	const reflector = await runGuardedStage(runtime, ctx, "reflector", () =>
-		runReflectorStage(pi, runtime, ctx, resolver),
-	);
-	if (!reflector.ok || !reflector.value) return;
-
-	const coversUpToId = reflector.value;
-	await runGuardedStage(runtime, ctx, "curator", () => runCuratorStage(pi, runtime, ctx, resolver, coversUpToId));
+	await runGuardedStage(runtime, ctx, "reflector", () => runReflectorStage(pi, runtime, ctx, resolver));
 }
 
 async function resolveStageModel(
@@ -957,6 +851,8 @@ function invokeReflectorWorker(
 	resolver: ModelResolver,
 	folded: ReturnType<typeof foldLedger>,
 	maxObservationDrops: number | undefined,
+	workingContext: FoldedWorkingContext,
+	recallCounts: ReadonlyMap<string, number>,
 	signal: AbortSignal | undefined = consolidationSignal(runtime),
 ): Promise<ReflectorResult | undefined> {
 	return runStageWithFallback(
@@ -979,6 +875,8 @@ function invokeReflectorWorker(
 				reflections: reflectorMemory.reflections,
 				observations: reflectorMemory.observations,
 				...(maxObservationDrops !== undefined ? { maxObservationDrops } : {}),
+				workingContext,
+				recallCounts,
 				maxTurns: runtime.config.agentMaxTurns,
 				maxOutputTokens: runtime.config.agentMaxTokens,
 				signal,
@@ -1043,12 +941,24 @@ export async function runAndPersistReflector(options: {
 }): Promise<PersistedReflectionOutcome | undefined> {
 	const { pi, runtime, ctx, resolved, resolver, entries, observationCoverageId, allowDrops, signal } = options;
 	const folded = foldLedger(entries);
+	const workingContext = foldWorkingContext(entries);
+	const recallCounts = countRecallsByMemoryId(entries);
 	const targetTokens = runtime.config.observationsPoolTargetTokens;
 	const maxDropsAllowed = allowDrops
 		? observationPoolMetrics(folded.activeObservations, targetTokens).maxDropsAllowed
 		: undefined;
 	const originalTipId = entries.at(-1)?.id;
-	const result = await invokeReflectorWorker(runtime, ctx, resolved, resolver, folded, maxDropsAllowed, signal);
+	const result = await invokeReflectorWorker(
+		runtime,
+		ctx,
+		resolved,
+		resolver,
+		folded,
+		maxDropsAllowed,
+		workingContext,
+		recallCounts,
+		signal,
+	);
 	if (workerStopped(ctx, signal)) return undefined;
 	if (!result) return { recordedReflections: [], supersededCount: 0 };
 
@@ -1068,6 +978,14 @@ export async function runAndPersistReflector(options: {
 			observationCoverageId,
 			targetTokens,
 			maxDropsAllowed,
+		);
+	}
+	if (result.workingContextEdits?.length) {
+		persistCuratorEdits(
+			pi,
+			(ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? latestEntries,
+			result.workingContextEdits,
+			observationCoverageId,
 		);
 	}
 	return persisted;
@@ -1113,67 +1031,8 @@ async function runReflectorStage(
 	return persisted.coversUpToId;
 }
 
-type PreparedCuratorRun = {
-	workingContext: FoldedWorkingContext;
-	activeReflections: Reflection[];
-	recallCounts: Map<string, number>;
-};
-
-function prepareCuratorRun(ctx: ConsolidationCtx): PreparedCuratorRun | undefined {
-	const entries = ctx.sessionManager.getBranch() as Entry[];
-	const folded = foldLedger(entries);
-	const workingContext = foldWorkingContext(entries);
-	if (folded.activeReflections.length === 0 && !hasCuratorEditableLines(workingContext)) {
-		return undefined;
-	}
-	return {
-		workingContext,
-		activeReflections: folded.activeReflections,
-		recallCounts: countRecallsByMemoryId(entries),
-	};
-}
-
-function invokeCuratorWorker(
-	runtime: Runtime,
-	ctx: ConsolidationCtx,
-	resolved: ResolvedModel,
-	resolver: ModelResolver,
-	workingContext: FoldedWorkingContext,
-	activeReflections: Reflection[],
-	recallCounts: ReadonlyMap<string, number>,
-): Promise<WorkingContextEdit[] | undefined> {
-	return runStageWithFallback(
-		ctx,
-		"curator",
-		resolved,
-		resolver,
-		(worker) => {
-			const bounded = boundWorkerMemory(
-				activeReflections,
-				[],
-				resolveWorkerMemoryMaxTokens(runtime.config, (worker.model as { contextWindow?: number }).contextWindow),
-			);
-			return runCurator({
-				model: worker.model as Model<Api>,
-				apiKey: worker.apiKey,
-				headers: worker.headers,
-				env: worker.env,
-				workingContext,
-				activeReflections: bounded.reflections,
-				recallCounts,
-				maxTurns: runtime.config.agentMaxTurns,
-				maxOutputTokens: runtime.config.agentMaxTokens,
-				signal: consolidationSignal(runtime),
-				thinkingLevel: workerThinkingLevel(runtime, worker),
-				modelRegistry: ctx.modelRegistry as StreamableModelRegistry,
-			});
-		},
-		consolidationSignal(runtime),
-	);
-}
-
 /**
- * Re-validate curator edits against the latest branch state right before
+ * Re-validate automated working-context edits against the latest branch state right before
  * appending so concurrent main-model `working_context` edits always win (D-28)
  * and a `/tree` branch switch mid-run never leaks edits onto another branch.
  */
@@ -1208,42 +1067,4 @@ export function persistCuratorEdits(
 	});
 	if (data) appendEntry(pi, AMNESIA_WORKING_CONTEXT_UPDATED, data);
 	return revalidated.accepted;
-}
-
-async function runCuratorStage(
-	pi: ExtensionAPI,
-	runtime: Runtime,
-	ctx: ConsolidationCtx,
-	resolver: ModelResolver,
-	coversUpToId: string,
-): Promise<StageOutcome> {
-	const prepared = prepareCuratorRun(ctx);
-	if (!prepared) return "continue";
-
-	notifyWorker(runtime, ctx, "Amnesia: curator updating working context");
-	const resolved = await resolveStageModel(runtime, ctx, resolver, "curator");
-	if (!resolved) return "abort";
-
-	const edits = await invokeCuratorWorker(
-		runtime,
-		ctx,
-		resolved,
-		resolver,
-		prepared.workingContext,
-		prepared.activeReflections,
-		prepared.recallCounts,
-	);
-	if (wasAborted(runtime, ctx)) {
-		debugLog("curator.aborted", {});
-		return "abort";
-	}
-	const persisted = persistCuratorEdits(pi, ctx.sessionManager.getBranch() as Entry[], edits, coversUpToId);
-	if (persisted.length > 0) {
-		notifyWorker(
-			runtime,
-			ctx,
-			`Amnesia: curator applied ${persisted.length} working-context ${persisted.length === 1 ? "edit" : "edits"}`,
-		);
-	}
-	return "continue";
 }

@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mockAgents = vi.hoisted(() => ({
 	runObserver: vi.fn(),
 	runReflector: vi.fn(),
-	runCurator: vi.fn(),
 }));
 
 vi.mock("../src/agents/observer/agent.js", async (importOriginal) => ({
@@ -11,7 +10,6 @@ vi.mock("../src/agents/observer/agent.js", async (importOriginal) => ({
 	runObserver: mockAgents.runObserver,
 }));
 vi.mock("../src/agents/reflector/agent.js", () => ({ runReflector: mockAgents.runReflector }));
-vi.mock("../src/agents/curator/agent.js", () => ({ runCurator: mockAgents.runCurator }));
 
 import { ObserverStreamError } from "../src/agents/observer/agent.js";
 import { persistCuratorEdits, registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
@@ -38,10 +36,8 @@ import {
 beforeEach(() => {
 	mockAgents.runObserver.mockReset();
 	mockAgents.runReflector.mockReset();
-	mockAgents.runCurator.mockReset();
 	mockAgents.runObserver.mockResolvedValue(undefined);
 	mockAgents.runReflector.mockResolvedValue(undefined);
-	mockAgents.runCurator.mockResolvedValue(undefined);
 });
 
 function setup(args: {
@@ -110,11 +106,10 @@ function setup(args: {
 			runtime.consolidationAbortController.abort();
 			return true;
 		}),
-		consolidationPhase: undefined as "observer" | "reflector" | "curator" | undefined,
+		consolidationPhase: undefined as "observer" | "reflector" | undefined,
 		resolveFailureNotified: false,
 		lastObserverError: undefined as string | undefined,
 		lastReflectorError: undefined as string | undefined,
-		lastCuratorError: undefined as string | undefined,
 		ensureConfig: vi.fn(),
 		resolveModel: vi.fn(async () => ({ ok: true, model: { reasoning: true }, apiKey: "key", headers: { h: "v" } })),
 		resolveFallbackModel: vi.fn(async () => ({ ok: false, reason: "no fallback model configured" })),
@@ -130,11 +125,10 @@ function setup(args: {
 				};
 			});
 		}),
-		recordConsolidationStageError: vi.fn((ctx, phase: "observer" | "reflector" | "curator", error: unknown) => {
+		recordConsolidationStageError: vi.fn((ctx, phase: "observer" | "reflector", error: unknown) => {
 			const message = error instanceof Error ? error.message : String(error);
 			if (phase === "observer") runtime.lastObserverError = message;
 			if (phase === "reflector") runtime.lastReflectorError = message;
-			if (phase === "curator") runtime.lastCuratorError = message;
 			ctx.ui?.notify(`Amnesia: ${phase} failed: ${message}`, "warning");
 			return message;
 		}),
@@ -500,7 +494,6 @@ describe("V3 consolidation trigger", () => {
 			[expect.stringMatching(/^Amnesia: observer running on ~\d+-token chunk$/), "info"],
 			["Amnesia: 1 observation recorded", "info"],
 			["Amnesia: reflector running (~2 tokens)", "info"],
-			["Amnesia: curator updating working context", "info"],
 		]);
 	});
 
@@ -830,7 +823,6 @@ describe("V3 consolidation trigger", () => {
 
 		expect(mockAgents.runReflector).toHaveBeenCalledOnce();
 		expect(pi.appendEntry).not.toHaveBeenCalled();
-		expect(mockAgents.runCurator).not.toHaveBeenCalled();
 	});
 
 	it("does not launch pruning-only work when active pool is over target", () => {
@@ -1707,26 +1699,29 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 				},
 			},
 		];
-		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [refA], supersessions: [] });
-		mockAgents.runCurator.mockResolvedValueOnce([
-			{
-				kind: "add",
-				block: "project",
-				lineId,
-				content: "Tests run via npm test.",
-				timestamp: "2026-12-12 14:00",
-				sourceReflectionId: "111111111111",
-			},
-		]);
+		mockAgents.runReflector.mockResolvedValueOnce({
+			reflections: [refA],
+			supersessions: [],
+			workingContextEdits: [
+				{
+					kind: "add",
+					block: "project",
+					lineId,
+					content: "Tests run via npm test.",
+					timestamp: "2026-12-12 14:00",
+					sourceReflectionId: "111111111111",
+				},
+			],
+		});
 
 		const { fire, runLaunchedWork, pi } = setup({ entries, observeAfterTokens: 999, reflectAfterTokens: 1 });
 		fire();
 		await runLaunchedWork();
 
-		expect(mockAgents.runCurator).toHaveBeenCalledTimes(1);
-		const curatorArgs = mockAgents.runCurator.mock.calls[0][0];
-		expect(curatorArgs.activeReflections).toEqual([refA]);
-		expect(curatorArgs.recallCounts.get("111111111111")).toBe(1);
+		expect(mockAgents.runReflector).toHaveBeenCalledTimes(1);
+		const reflectorArgs = mockAgents.runReflector.mock.calls[0][0];
+		expect(reflectorArgs.recallCounts.get("111111111111")).toBe(1);
+		expect(reflectorArgs.workingContext).toBeDefined();
 		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_WORKING_CONTEXT_UPDATED, {
 			author: "curator",
 			edits: [
@@ -1743,47 +1738,28 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 		});
 	});
 
-	it("skips curator when reflector records no reflections or supersessions", async () => {
+	it("persists working-context edits even when reflector records no new reflections", async () => {
 		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
-		const entries: TestEntry[] = [
-			textCustomMessage("raw-1", "a".repeat(200)),
-			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
-		];
-		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [], supersessions: [] });
-
-		const { fire, runLaunchedWork } = setup({ entries, observeAfterTokens: 999, reflectAfterTokens: 1 });
-		fire();
-		await runLaunchedWork();
-
-		expect(mockAgents.runCurator).not.toHaveBeenCalled();
-	});
-
-	it("preserves the reflector's drops if the curator fails", async () => {
-		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], content: "x".repeat(200) });
-		const refA = reflection("111111111111", ["aaaaaaaaaaaa"]);
+		const lineId = lineIdForContent("task", "Retire stale task");
 		const entries: TestEntry[] = [
 			textCustomMessage("raw-1", "a".repeat(200)),
 			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
 		];
 		mockAgents.runReflector.mockResolvedValueOnce({
-			reflections: [refA],
+			reflections: [],
 			supersessions: [],
-			proposedObservationDropIds: [obsA.id],
+			workingContextEdits: [
+				{ kind: "add", block: "task", lineId, content: "Retire stale task", timestamp: "2026-12-12 14:00" },
+			],
 		});
-		mockAgents.runCurator.mockRejectedValueOnce(new Error("curator boom"));
 
-		const { fire, runLaunchedWork, runtime, pi } = setup({
-			entries,
-			observeAfterTokens: 999,
-			reflectAfterTokens: 1,
-			observationsPoolTargetTokens: 10,
-		});
+		const { fire, runLaunchedWork, pi } = setup({ entries, observeAfterTokens: 999, reflectAfterTokens: 1 });
 		fire();
 		await runLaunchedWork();
 
-		expect(runtime.recordConsolidationStageError).toHaveBeenCalledWith(expect.anything(), "curator", expect.any(Error));
-		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_OBSERVATIONS_DROPPED, {
-			observationIds: [obsA.id],
+		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_WORKING_CONTEXT_UPDATED, {
+			author: "curator",
+			edits: [{ kind: "add", block: "task", lineId, content: "Retire stale task", timestamp: "2026-12-12 14:00" }],
 			coversUpToId: "raw-1",
 		});
 	});
@@ -1860,7 +1836,7 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 		expect(pi.appendEntry).not.toHaveBeenCalled();
 	});
 
-	it("aborts curator without persisting edits when consolidation is aborted mid-curator", async () => {
+	it("aborts reflector without persisting working-context edits when aborted mid-run", async () => {
 		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
 		const refA = reflection("111111111111", ["aaaaaaaaaaaa"]);
 		const lineId = lineIdForContent("project", "Should not persist.");
@@ -1868,16 +1844,21 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 			textCustomMessage("raw-1", "a".repeat(200)),
 			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
 		];
-		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [refA], supersessions: [] });
 		const { fireAgentSettled, fireAgentStart, runLaunchedWork, pi } = setup({
 			entries,
 			observeAfterTokens: 999,
 			reflectAfterTokens: 1,
 			consolidateWhenIdle: true,
 		});
-		mockAgents.runCurator.mockImplementationOnce(async () => {
+		mockAgents.runReflector.mockImplementationOnce(async () => {
 			fireAgentStart();
-			return [{ kind: "add", block: "project", lineId, content: "Should not persist.", timestamp: "2026-12-12 14:00" }];
+			return {
+				reflections: [refA],
+				supersessions: [],
+				workingContextEdits: [
+					{ kind: "add", block: "project", lineId, content: "Should not persist.", timestamp: "2026-12-12 14:00" },
+				],
+			};
 		});
 
 		fireAgentSettled();
@@ -1885,130 +1866,4 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 
 		expect(pi.appendEntry).not.toHaveBeenCalledWith(AMNESIA_WORKING_CONTEXT_UPDATED, expect.anything());
 	});
-});
-
-it("runs the curator only after a persisted Amnesia compaction and foreground settlement", async () => {
-	const observed = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 30 });
-	const durable = reflection("bbbbbbbbbbbb", [observed.id]);
-	const compacted = { ...rawMessage("cut-1", ""), type: "compaction" };
-	const harness = setup({
-		entries: [
-			rawMessage("raw-1", "project fact"),
-			observationsRecordedEntry("obs-1", { observations: [observed], coversUpToId: "raw-1" }),
-			reflectionsRecordedEntry("ref-1", { reflections: [durable], coversUpToId: "raw-1" }),
-		],
-		observeAfterTokens: 10000,
-		reflectAfterTokens: 0,
-	});
-	harness.fireTurnEnd();
-	expect(harness.runtime.launchConsolidationTask).not.toHaveBeenCalled();
-	harness.addEntries(compacted);
-	harness.ctx.isIdle.mockReturnValue(false);
-	harness.fire("session_compact", { fromExtension: true, compactionEntry: compacted });
-	expect(harness.runtime.launchConsolidationTask).not.toHaveBeenCalled();
-	harness.ctx.isIdle.mockReturnValue(true);
-	harness.fireAgentSettled();
-	expect(harness.runtime.launchConsolidationTask).toHaveBeenCalledTimes(1);
-	await harness.runLaunchedWork();
-	expect(mockAgents.runCurator).toHaveBeenCalledTimes(1);
-	harness.fire("session_compact", { fromExtension: true, compactionEntry: compacted });
-	harness.fireAgentSettled();
-	expect(harness.runtime.launchConsolidationTask).toHaveBeenCalledTimes(1);
-});
-
-it("defers pending compaction curator when proactive compaction is already due on agent_settled", () => {
-	const observed = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 30 });
-	const durable = reflection("bbbbbbbbbbbb", [observed.id]);
-	const compacted = { ...rawMessage("cut-1", ""), type: "compaction" };
-	const harness = setup({
-		entries: [
-			rawMessage("raw-1", "x".repeat(400)),
-			observationsRecordedEntry("obs-1", { observations: [observed], coversUpToId: "raw-1" }),
-			reflectionsRecordedEntry("ref-1", { reflections: [durable], coversUpToId: "raw-1" }),
-			compacted,
-			rawMessage("raw-2", "y".repeat(400)),
-			observationsRecordedEntry("obs-2", { observations: [observed], coversUpToId: "raw-2" }),
-		],
-		observeAfterTokens: 10_000,
-		reflectAfterTokens: 0,
-	});
-	Object.assign(harness.runtime.config, { compactAfterTokens: 10 });
-	harness.ctx.isIdle.mockReturnValue(false);
-	harness.fire("session_compact", { fromExtension: true, compactionEntry: compacted });
-	harness.ctx.isIdle.mockReturnValue(true);
-	harness.fireAgentSettled();
-	expect(harness.runtime.launchConsolidationTask).not.toHaveBeenCalled();
-});
-
-it("drains pending compaction curator once an in-flight observer finishes without waiting for another turn", async () => {
-	const observed = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 30 });
-	const durable = reflection("bbbbbbbbbbbb", [observed.id]);
-	const compacted = { ...rawMessage("cut-1", ""), type: "compaction" };
-	const harness = setup({
-		entries: [
-			rawMessage("raw-1", "project fact"),
-			observationsRecordedEntry("obs-1", { observations: [observed], coversUpToId: "raw-1" }),
-			reflectionsRecordedEntry("ref-1", { reflections: [durable], coversUpToId: "raw-1" }),
-			compacted,
-		],
-		observeAfterTokens: 10_000,
-		reflectAfterTokens: 0,
-	});
-	let finishObserver!: () => void;
-	const observerPromise = new Promise<void>((resolve) => {
-		finishObserver = () => {
-			harness.runtime.consolidationInFlight = false;
-			harness.runtime.consolidationPromise = null;
-			resolve();
-		};
-	});
-	harness.runtime.consolidationInFlight = true;
-	harness.runtime.consolidationPromise = observerPromise;
-
-	// Manual or delegated compaction arrives while observer is in flight.
-	harness.fire("session_compact", { fromExtension: false, compactionEntry: compacted });
-	expect(harness.runtime.launchConsolidationTask).not.toHaveBeenCalled();
-
-	// Finishing the observer immediately drains the pending curator.
-	finishObserver();
-	await observerPromise;
-	await Promise.resolve();
-	expect(harness.runtime.launchConsolidationTask).toHaveBeenCalledTimes(1);
-	await harness.runLaunchedWork();
-	expect(mockAgents.runCurator).toHaveBeenCalledTimes(1);
-});
-
-it("skips compaction curator after resume when a curator edit already follows the latest reflection", () => {
-	const observed = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 30 });
-	const durable = reflection("bbbbbbbbbbbb", [observed.id]);
-	const compacted = { ...rawMessage("cut-1", ""), type: "compaction" };
-	const harness = setup({
-		entries: [
-			rawMessage("raw-1", "project fact"),
-			observationsRecordedEntry("obs-1", { observations: [observed], coversUpToId: "raw-1" }),
-			reflectionsRecordedEntry("ref-1", { reflections: [durable], coversUpToId: "raw-1" }),
-			{
-				type: "custom",
-				id: "wc-1",
-				customType: AMNESIA_WORKING_CONTEXT_UPDATED,
-				data: {
-					author: "curator",
-					edits: [
-						{
-							kind: "add",
-							block: "project",
-							lineId: lineIdForContent("project", "Already curated"),
-							content: "Already curated",
-							timestamp: "2026-12-12 14:00",
-						},
-					],
-				},
-			},
-			compacted,
-		],
-		observeAfterTokens: 10_000,
-		reflectAfterTokens: 0,
-	});
-	harness.fire("session_compact", { fromExtension: true, compactionEntry: compacted });
-	expect(harness.runtime.launchConsolidationTask).not.toHaveBeenCalled();
 });
