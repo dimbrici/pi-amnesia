@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ARCHIVE_READ_CHARS } from "../src/archive/storage.js";
 import piAmnesia from "../src/index.js";
+import { createArchiveSaveTool, createArchiveSearchTool } from "../src/tools/archive.js";
 
 describe("project archive tools", () => {
 	it("registers model-owned save and search tools beside current-session recall", () => {
@@ -14,13 +19,6 @@ describe("project archive tools", () => {
 		expect(names).toContain("recall");
 	});
 });
-
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeEach } from "vitest";
-import { ARCHIVE_READ_CHARS } from "../src/archive/storage.js";
-import { createArchiveSaveTool, createArchiveSearchTool } from "../src/tools/archive.js";
 
 let project: string;
 beforeEach(() => {
@@ -38,9 +36,13 @@ const text = (result: { content: { type: string; text?: string }[] }) =>
 	result.content.map((block) => block.text ?? "").join("\n");
 
 describe("archive tool caller contract", () => {
-	it("saves and searches across newly created tool instances", async () => {
+	it("saves, lists, and searches across newly created tool instances", async () => {
+		expect(text(await search({ list: true }))).toBe("archive_search: no saved pages in this project");
 		const saved = await save({ id: "rollout", title: "Rollout decision", content: "Use signed_probe with port 1700." });
 		expect(saved.details).toMatchObject({ status: "saved", id: "rollout", indexUpdated: true });
+		const listed = await search({ list: true });
+		expect(listed.details).toMatchObject({ status: "listed", more: false });
+		expect(text(listed)).toContain("[rollout] Rollout decision");
 		const found = await search({ query: "SIGNED_PROBE" });
 		expect(text(found)).toContain("[rollout] Rollout decision");
 		expect(found.details).toMatchObject({ status: "searched", more: false });
@@ -60,17 +62,28 @@ describe("archive tool caller contract", () => {
 		expect(last.details).toMatchObject({ status: "found", nextOffset: undefined });
 	});
 
+	it("reads a manually edited empty-body page cleanly at offset 0", async () => {
+		await save({ id: "seed", title: "Seed", content: "seed" });
+		writeFileSync(join(project, ".pi/amnesia/archive/empty.md"), "# Empty Page\n\n");
+		const res = await search({ id: "empty" });
+		expect(res.details).toMatchObject({ status: "found", id: "empty", offset: 0, nextOffset: undefined });
+		expect(text(res)).toBe("Archive [empty] Empty Page\n\n");
+	});
+
 	it("distinguishes no matches and missing ids without creating pages", async () => {
 		expect(text(await search({ query: "missing" }))).toBe("archive_search: no matching pages in this project");
 		expect(text(await search({ id: "missing" }))).toBe("archive_search: no page missing in this project");
 	});
 
 	it.each([
-		[{}, "either query or id"],
-		[{ query: "needle", id: "page" }, "either query or id"],
+		[{}, "exactly one of query, id, or list=true"],
+		[{ query: "needle", id: "page" }, "exactly one of query, id, or list=true"],
+		[{ query: "needle", list: true }, "exactly one of query, id, or list=true"],
 		[{ query: "needle", offset: 0 }, "offset requires id"],
+		[{ list: true, offset: 0 }, "offset requires id"],
 		[{ query: " " }, "query must"],
 		[{ id: "../outside" }, "id must"],
+		[{ id: "index" }, "reserved"],
 		[{ id: "page", offset: -1 }, "non-negative integer"],
 	])("rejects invalid requests %j", async (params, reason) => {
 		const result = await search(params as never);

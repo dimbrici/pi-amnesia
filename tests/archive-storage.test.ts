@@ -11,7 +11,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { MAX_ARCHIVE_BYTES, readArchivePage, saveArchivePage, searchArchive } from "../src/archive/storage.js";
+import {
+	listArchivePages,
+	MAX_ARCHIVE_BYTES,
+	readArchivePage,
+	saveArchivePage,
+	searchArchive,
+} from "../src/archive/storage.js";
 
 let project: string;
 const page = {
@@ -72,10 +78,30 @@ describe("project archive persistence", () => {
 		const next = { id: "task-handoff", title: "Task handoff", content: "The next action is fixture verification." };
 		expect(saveArchivePage(project, next).indexUpdated).toBe(false);
 		expect(readArchivePage(project, next.id)).toEqual(next);
-		rmSync(join(folder(), "oversized.md"));
+		// One oversized file must not hide healthy pages from search or list.
 		expect(searchArchive(project, "fixture verification").matches.map((match) => match.id)).toEqual([next.id]);
+		expect(listArchivePages(project).pages.map((entry) => entry.id)).toEqual([page.id, next.id]);
+		rmSync(join(folder(), "oversized.md"));
 		expect(readFileSync(join(folder(), "INDEX.md"), "utf8")).not.toContain(next.id);
 		expect(saveArchivePage(project, next).indexUpdated).toBe(true);
+	});
+
+	it("handles CRLF Markdown files edited on Windows without leaking carriage returns", () => {
+		saveArchivePage(project, page);
+		writeFileSync(join(folder(), "win-notes.md"), "# Windows Note\r\n\r\nLine with NEEDLE_CRLF\r\nSecond line\r\n");
+		const read = readArchivePage(project, "win-notes");
+		expect(read).toEqual({
+			id: "win-notes",
+			title: "Windows Note",
+			content: "Line with NEEDLE_CRLF\r\nSecond line\r\n",
+		});
+		const found = searchArchive(project, "needle_crlf");
+		expect(found.matches[0]).toEqual({ id: "win-notes", title: "Windows Note", excerpt: "Line with NEEDLE_CRLF" });
+	});
+
+	it("escapes backslashes and pipes in INDEX.md titles", () => {
+		saveArchivePage(project, { id: "pipes", title: "a\\|b", content: "body" });
+		expect(readFileSync(join(folder(), "INDEX.md"), "utf8")).toContain("| pipes | a\\\\\\|b |");
 	});
 
 	it("can search Markdown pages edited outside the tool", () => {
@@ -86,6 +112,12 @@ describe("project archive persistence", () => {
 });
 
 describe("project archive validation and path boundaries", () => {
+	it("reserves id 'index' so INDEX.md cannot overwrite a saved page on case-insensitive filesystems", () => {
+		expect(() => saveArchivePage(project, { ...page, id: "index" })).toThrow(/reserved/);
+		expect(() => readArchivePage(project, "index")).toThrow(/reserved/);
+		expect(existsSync(join(project, ".pi"))).toBe(false);
+	});
+
 	it.each(["../escape", "notes/one", "UPPER", "..", "-start", "one..two", "a\u0000b", "x".repeat(81)])(
 		"refuses unsafe id %j before creating archive directories",
 		(id) => {
@@ -132,7 +164,9 @@ describe("project archive validation and path boundaries", () => {
 		symlinkSync(outside, join(folder(), "linked.md"));
 		expect(() => readArchivePage(project, "linked")).toThrow(/regular files/);
 		expect(() => saveArchivePage(project, { ...page, id: "linked" })).toThrow(/regular files/);
-		expect(() => searchArchive(project, "PRIVATE")).toThrow(/regular files/);
+		// Search skips symlinked files without reading or leaking their target, while still returning healthy pages.
+		expect(searchArchive(project, "PRIVATE").matches).toEqual([]);
+		expect(searchArchive(project, "signed_probe").matches.map((match) => match.id)).toEqual([page.id]);
 		expect(readFileSync(outside, "utf8")).toBe("PRIVATE external content");
 	});
 
