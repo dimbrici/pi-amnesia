@@ -768,34 +768,55 @@ describe("pi-amnesia black-box behavioral contract (dist/index.ts in real Pi Age
 					};
 				}
 				if (req.kind === "reflector") {
-					if (req.messages.some((m) => m.role === "toolResult")) return { kind: "text", text: "done" };
+					const recToolResult = req.messages.find(
+						(m) => m.role === "toolResult" && m.toolName === "record_reflections",
+					);
+					const editToolResult = req.messages.find(
+						(m) => m.role === "toolResult" && m.toolName === "edit_working_context",
+					);
+					if (editToolResult) return { kind: "text", text: "done" };
+					if (recToolResult && req.toolNames.includes("edit_working_context") && !curated) {
+						curated = true;
+						const newRefId = extractObservationIdsFromPrompt(extractText(recToolResult.content))[0];
+						return {
+							kind: "toolCalls",
+							calls: [
+								{
+									name: "edit_working_context",
+									arguments: {
+										edits: [
+											{
+												action: "add",
+												block: "project",
+												content: "Deploy via canary pipeline",
+												...(newRefId ? { sourceReflectionId: newRefId } : {}),
+											},
+										],
+									},
+								},
+							],
+						};
+					}
+					if (recToolResult) return { kind: "text", text: "done" };
 					const userText = extractText(req.messages.at(-1)?.content);
 					const obsIds = extractObservationIdsFromPrompt(userText);
-					const calls: Array<{ name: string; arguments: Record<string, unknown> }> = [
-						{
-							name: "record_reflections",
-							arguments: {
-								reflections: [
-									{
-										content: "Project deploys via canary pipeline.",
-										supportingObservationIds: obsIds.slice(0, 1),
-										date: "2026-12-17",
-									},
-								],
+					return {
+						kind: "toolCalls",
+						calls: [
+							{
+								name: "record_reflections",
+								arguments: {
+									reflections: [
+										{
+											content: "Project deploys via canary pipeline.",
+											supportingObservationIds: obsIds.slice(0, 1),
+											date: "2026-12-17",
+										},
+									],
+								},
 							},
-						},
-					];
-					// Supports both separate Curator (baseline) AND merged Reflector+Curator (#3)!
-					if (req.toolNames.includes("edit_working_context") && !curated) {
-						curated = true;
-						calls.push({
-							name: "edit_working_context",
-							arguments: {
-								edits: [{ action: "add", block: "project", content: "Deploy via canary pipeline" }],
-							},
-						});
-					}
-					return { kind: "toolCalls", calls };
+						],
+					};
 				}
 				if (req.kind === "curator") {
 					if (req.messages.some((m) => m.role === "toolResult") || curated) return { kind: "text", text: "done" };

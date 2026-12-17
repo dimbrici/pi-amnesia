@@ -47,7 +47,11 @@ describe("archive tool caller contract", () => {
 		expect(text(found)).toContain("[rollout] Rollout decision");
 		expect(found.details).toMatchObject({ status: "searched", more: false });
 		const exact = await search({ id: "rollout" });
-		expect(text(exact)).toBe("Archive [rollout] Rollout decision\n\nUse signed_probe with port 1700.");
+		expect(exact.details).toMatchObject({ status: "found", id: "rollout" });
+		expect(typeof (exact.details as { savedAt?: string }).savedAt).toBe("string");
+		expect(text(exact)).toMatch(
+			/^Archive \[rollout\] Rollout decision \(saved \d{4}-\d{2}-\d{2}\)\n\nUse signed_probe with port 1700\.$/,
+		);
 	});
 
 	it("pages exact content with reusable offsets and returns the final page without a trailer", async () => {
@@ -58,7 +62,7 @@ describe("archive tool caller contract", () => {
 		expect(text(first)).not.toContain("FINAL exact text");
 		expect(text(first)).toContain(`offset=${ARCHIVE_READ_CHARS}`);
 		const last = await search({ id: "handoff", offset: ARCHIVE_READ_CHARS });
-		expect(text(last)).toBe("Archive [handoff] Handoff\n\nFINAL exact text\n");
+		expect(text(last)).toMatch(/^Archive \[handoff\] Handoff \(saved \d{4}-\d{2}-\d{2}\)\n\nFINAL exact text\n$/);
 		expect(last.details).toMatchObject({ status: "found", nextOffset: undefined });
 	});
 
@@ -67,7 +71,7 @@ describe("archive tool caller contract", () => {
 		writeFileSync(join(project, ".pi/amnesia/archive/empty.md"), "# Empty Page\n\n");
 		const res = await search({ id: "empty" });
 		expect(res.details).toMatchObject({ status: "found", id: "empty", offset: 0, nextOffset: undefined });
-		expect(text(res)).toBe("Archive [empty] Empty Page\n\n");
+		expect(text(res)).toMatch(/^Archive \[empty\] Empty Page \(saved \d{4}-\d{2}-\d{2}\)\n\n$/);
 	});
 
 	it("distinguishes no matches and missing ids without creating pages", async () => {

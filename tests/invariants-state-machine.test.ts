@@ -3,7 +3,7 @@ import { selectDropCandidates } from "../src/agents/reflector/pruning.js";
 import { DEFAULTS } from "../src/config.js";
 import { resolveCompactionCut } from "../src/hooks/compaction-hook.js";
 import { registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
-import { registerMemoryPressureHook } from "../src/hooks/memory-pressure-hook.js";
+import { registerMemoryPressureHook, stripPreCompactionPressureWarnings } from "../src/hooks/memory-pressure-hook.js";
 import { Runtime } from "../src/runtime.js";
 import {
 	AMNESIA_OBSERVATIONS_DROPPED,
@@ -321,10 +321,28 @@ describe("formal state-machine invariants (bounded exhaustive)", () => {
 					entries = [];
 				}
 
-				// Property 2a: At most ONE warning inside the active compaction window after every step.
+				// Property 2a: At most ONE warning emitted after the latest compaction cut, and at most ONE
+				// warning remains visible in outgoing context once pre-compaction warnings are stripped.
+				let latestCutIdx = -1;
+				for (let i = entries.length - 1; i >= 0; i--) {
+					if (entries[i].type === "compaction") {
+						latestCutIdx = i;
+						break;
+					}
+				}
+				const postCutWarnings = entries
+					.slice(latestCutIdx + 1)
+					.filter((e) => e.type === "custom_message" && e.customType === WARNING).length;
+				expect(postCutWarnings, `duplicate post-cut warning on steps=${steps.join(",")}`).toBeLessThanOrEqual(1);
+
 				const activeWindow = entries.slice(compactionRangeStartIndex(entries));
-				const warningCount = activeWindow.filter((e) => e.type === "custom_message" && e.customType === WARNING).length;
-				expect(warningCount, `duplicate warning on steps=${steps.join(",")}`).toBeLessThanOrEqual(1);
+				const projected = activeWindow.map((e) =>
+					e.type === "custom_message" ? { role: "custom", customType: e.customType } : { role: "user" },
+				);
+				const visibleWarnings = stripPreCompactionPressureWarnings(projected, entries).filter(
+					(m) => m.role === "custom" && m.customType === WARNING,
+				).length;
+				expect(visibleWarnings, `lingering pre-cut warning on steps=${steps.join(",")}`).toBe(postCutWarnings);
 			}
 		}
 

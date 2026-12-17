@@ -2,18 +2,18 @@
 
 MemGPT-style memory for [pi](https://pi.dev). The agent can recover old tool output and conversation text by id or by searching the current session branch.
 
-pi-amnesia is a fork of [pi-observational-memory](https://github.com/elpapi42/pi-observational-memory) (observer, reflector, dropper, compaction rendering) with the request guard from [yet-another-harness](https://github.com/dimbrici/yet-another-harness) folded in, plus reversible tool-output compression.
+pi-amnesia is a fork of [pi-observational-memory](https://github.com/elpapi42/pi-observational-memory) (observer, reflector, compaction rendering) with reversible arrival compression, working-context blocks, and a project archive.
 
 ## How it works
 
-| MemGPT tier     | pi-amnesia                                                                                                                             |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| Working context | Four persistent system-prompt blocks (`project`, `user`, `task`, and model-only `notes`) plus recent turns and compressed tool results |
-| Compression     | Large output is compressed before the first model request. The session keeps the original.                                             |
-| Recall storage  | Search the original session text with `query` or retrieve an entry by `id` with `lines`, `grep`, and `offset`.                         |
-| Consolidation   | Observer, reflector with observation pruning, and background working-context curator                                                   |
-| Backstop        | Pi compaction with a bounded summary from the memory ledger                                                                            |
-| Safety net      | The request guard (off by default) for providers with a hard body size limit                                                           |
+| MemGPT tier     | pi-amnesia                                                                                                                                     |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Working context | Four persistent system-prompt blocks (`project`, `user`, `task`, and model-only `notes`) plus recent turns and compressed tool results         |
+| Compression     | Large output is compressed before the first model request (failed results stay intact up to 4× the threshold). The session keeps the original. |
+| Recall storage  | Search the original session text with `query` or retrieve an entry by `id` with `lines`, `grep`, and `offset`.                                 |
+| Consolidation   | Background observer plus a reflector that prunes covered observations and curates working-context blocks in one pass                           |
+| Backstop        | Pi compaction with a bounded summary from the memory ledger and a proactive memory-pressure warning                                            |
+| Project archive | Durable Markdown pages under `.pi/amnesia/archive/` searchable across sessions                                                                 |
 
 ### Large tool results
 
@@ -27,13 +27,13 @@ Four bounded blocks ride inside pi 1.8's native `systemPromptOptions.sections` s
 
 | Block     | Section name      | Budget     | Editors                               |
 | --------- | ----------------- | ---------- | ------------------------------------- |
-| `project` | `amnesia_project` | 500 tokens | background curator and main model     |
-| `user`    | `amnesia_user`    | 300 tokens | background curator and main model     |
-| `task`    | `amnesia_task`    | 500 tokens | background curator and main model     |
+| `project` | `amnesia_project` | 500 tokens | reflector curation and main model     |
+| `user`    | `amnesia_user`    | 300 tokens | reflector curation and main model     |
+| `task`    | `amnesia_task`    | 500 tokens | reflector curation and main model     |
 | `notes`   | `amnesia_notes`   | 500 tokens | main model only (free-use scratchpad) |
 
-- **Model wins.** The main model edits blocks directly via the `working_context` tool (`add`, `update`, `retire`). Lines added, updated, or retired by the main model are never overwritten or re-added by the curator, and `notes` is completely hidden from the curator.
-- **Reflection-driven curator.** The curator runs in the background after Pi commits a compaction and is idle. A positive `reflectAfterTokens` keeps the older background reflector and curator cadence. It reads only the three managed blocks, their recent edit history, active post-supersession reflections, and `recall` hit counts — never raw turns.
+- **Model wins.** The main model edits blocks directly via the `working_context` tool (`add`, `update`, `retire`). Lines added, updated, or retired by the main model are never overwritten or re-added by the reflector, and `notes` is completely hidden from the reflector.
+- **Reflector-driven curation.** By default (`reflectAfterTokens: 0`), the reflector runs synchronously right before compaction (`session_before_compact`), recording durable reflections, superseding stale ones, pruning covered observations, and updating `project`, `user`, and `task` in the same pass. Setting a positive `reflectAfterTokens` runs that reflector pass in the background instead. Automatic lines linked to a superseded reflection are automatically hidden from the prompt on `before_agent_start`.
 
 ## One recall tool
 
@@ -45,7 +45,7 @@ Use `recall` with `query` to find an exact phrase without an id. A query like `{
 | ------------ | --------------------------------------- | -------------------------------------------------- |
 | 12 hex chars | compacted memory, `/amnesia:view`       | the observation or reflection with its evidence    |
 | 8 hex chars  | a search result or `[amnesia …]` marker | original entry text (`lines`, `grep`, `offset`)    |
-| 10 hex chars | a compression or request-guard marker   | the original tool text (`lines`, `grep`, `offset`) |
+| 10 hex chars | an arrival-compression marker           | the original tool text (`lines`, `grep`, `offset`) |
 
 ## Project archive
 
@@ -61,7 +61,7 @@ pi install git:github.com/dimbrici/pi-amnesia@build/dist
 
 The `build/dist` branch is rebuilt automatically by CI on every push to `main` with a single bundled `dist/index.ts` for fast startup. Installing `git:github.com/dimbrici/pi-amnesia` without `@build/dist` also works directly from `src/index.ts`.
 
-Remove `pi-observational-memory` first: both register a `recall` tool and compaction hooks. Ledger entries use the `amnesia.*` prefix (`amnesia.observations.recorded`, `amnesia.reflections.recorded`, `amnesia.reflections.superseded`, `amnesia.observations.dropped`, `amnesia.working_context.updated`, `amnesia.folded`).
+Remove `pi-observational-memory` first: both register a `recall` tool and compaction hooks. Ledger entries use the `amnesia.*` prefix (`amnesia.observations.recorded`, `amnesia.reflections.recorded`, `amnesia.reflections.superseded`, `amnesia.observations.dropped`, `amnesia.working_context.updated`, `amnesia.folded`, `amnesia.output.compressed`, `amnesia.compaction.pressure`).
 
 Developed and tested against Pi 1.8.
 
@@ -77,9 +77,10 @@ In `~/.pi/agent/settings.json` or `.pi/settings.json`, under `"pi-amnesia"`. The
 }
 ```
 
-| Key                          | Default | Meaning                                                                                          |
-| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------ |
-| `arrivalCompressAfterTokens` | 10000   | Estimated text tokens above which to compress a new result. Set `0` to stop recording new plans. |
+| Key                          | Default | Meaning                                                                                                            |
+| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------ |
+| `arrivalCompressAfterTokens` | 10000   | Estimated text tokens above which to compress a new result (4× for failed results). Set `0` to disable new plans.  |
+| `memoryPressureRatio`        | 0.75    | Fraction of the proactive compaction threshold at which to inject a one-shot warning. Set `0` to disable warnings. |
 
 See [configuration](docs/configuration.md) for memory settings such as `observeAfterTokens`, `reflectAfterTokens`, `compactAfterTokens`, pool budgets, and model selection. `PI_AMNESIA_PASSIVE` replaces `PI_OBSERVATIONAL_MEMORY_PASSIVE` (both are read).
 
@@ -95,7 +96,7 @@ npm run typecheck
 npm run build     # build local dist/index.ts (ignored by git; CI publishes it to build/dist)
 ```
 
-The guard under `src/guard/` is ported as-is from yet-another-harness and is not typed yet (`// @ts-nocheck`); its behaviour is pinned by `tests/guard-*.test.ts`.
+The deterministic compressors under `src/guard/compress/` and `src/guard/router.ts` are ported from yet-another-harness and covered by `tests/arrival-compression.test.ts`, `tests/compression-text.test.ts`, and `tests/guard-json.test.ts` / `tests/guard-listing.test.ts`.
 
 ## License
 

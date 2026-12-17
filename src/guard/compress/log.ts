@@ -14,7 +14,7 @@ const ERROR_CAP = 400;
 const ERROR_KEEP = 150;
 
 export const ERROR_RE =
-	/\b(error|errors|fail|failed|failure|failing|warn|warning|exception|panic|fatal|traceback|assert(ion)?)\b|^\s+at |✖|✗|not ok|exit code [1-9]/i;
+	/\b(error|errors|fail|failed|failure|failing|warn|warning|exception|panic|fatal|traceback|assert(ion)?|eacces|enoent|econnrefused|denied)\b|permission denied|no such file|command not found|timed out|\bcannot\s+|^\s+at |✖|✗|not ok|exit (?:code|status) [1-9]/i;
 
 const normalise = (line) => line.replace(/\d+/g, "#").trim();
 const gapLine = (n) => `… ${n} lines …`;

@@ -216,13 +216,21 @@ function recordReflectionBatch(options: {
 	accumulated: Map<string, Reflection>;
 	supersessionsById: Map<string, ReflectionSupersession>;
 	observationsById: ReadonlyMap<string, Pick<Observation, "timestamp">>;
-}): { added: number; duplicates: number; rejected: number; superseded: number; rejectedSupersessions: number } {
+}): {
+	added: number;
+	addedIds: string[];
+	duplicates: number;
+	rejected: number;
+	superseded: number;
+	rejectedSupersessions: number;
+} {
 	const { proposals, allowedObservationIds, existingReflectionIds, accumulated, supersessionsById, observationsById } =
 		options;
 	if (!proposals || proposals.length === 0) {
-		return { added: 0, duplicates: 0, rejected: 0, superseded: 0, rejectedSupersessions: 0 };
+		return { added: 0, addedIds: [], duplicates: 0, rejected: 0, superseded: 0, rejectedSupersessions: 0 };
 	}
 	let added = 0;
+	const addedIds: string[] = [];
 	let duplicates = 0;
 	let rejected = 0;
 	let superseded = 0;
@@ -251,6 +259,7 @@ function recordReflectionBatch(options: {
 			...(timestamp ? { timestamp } : {}),
 		});
 		added++;
+		addedIds.push(id);
 		const sup = recordReplacementSupersessions({
 			supersedeIds: proposal.supersedes,
 			replacedById: id,
@@ -261,7 +270,7 @@ function recordReflectionBatch(options: {
 		superseded += sup.accepted;
 		rejectedSupersessions += sup.rejected;
 	}
-	return { added, duplicates, rejected, superseded, rejectedSupersessions };
+	return { added, addedIds, duplicates, rejected, superseded, rejectedSupersessions };
 }
 
 function buildRecordReflectionsTool(options: {
@@ -314,15 +323,17 @@ function buildRecordReflectionsTool(options: {
 			const totalRejectedSup = batch.rejectedSupersessions + retractions.rejected;
 			stats.acceptedSupersessionCount += totalSuperseded;
 			stats.rejectedSupersessionCount += totalRejectedSup;
+			const recordedIdsNote = batch.addedIds.length > 0 ? ` Recorded ids: ${batch.addedIds.join(", ")}.` : "";
 			return {
 				content: [
 					{
 						type: "text",
-						text: `Recorded ${batch.added} ${pluralize(batch.added, "reflection")}; ${totalSuperseded} ${pluralize(totalSuperseded, "supersession")}; ${batch.duplicates} ${pluralize(batch.duplicates, "duplicate")}; ${batch.rejected + totalRejectedSup} rejected. Total this run: ${accumulated.size} reflections, ${supersessionsById.size} supersessions.`,
+						text: `Recorded ${batch.added} ${pluralize(batch.added, "reflection")}; ${totalSuperseded} ${pluralize(totalSuperseded, "supersession")}; ${batch.duplicates} ${pluralize(batch.duplicates, "duplicate")}; ${batch.rejected + totalRejectedSup} rejected. Total this run: ${accumulated.size} reflections, ${supersessionsById.size} supersessions.${recordedIdsNote}`,
 					},
 				],
 				details: {
 					added: batch.added,
+					acceptedIds: batch.addedIds,
 					superseded: totalSuperseded,
 					duplicates: batch.duplicates,
 					rejected: batch.rejected + totalRejectedSup,
@@ -363,8 +374,9 @@ function buildReflectorUserPrompt(options: {
 			observationToReflectorLine(observation, coverageTierForObservation(observation, coverageById)),
 		),
 	);
+	const activeReflectionIds = new Set(reflections.map((reflection) => reflection.id));
 	const workingContextBlock = workingContext
-		? `\n\nCURRENT WORKING CONTEXT:\n${formatWorkingContextSection(workingContext, workingContextLimits)}`
+		? `\n\nCURRENT WORKING CONTEXT:\n${formatWorkingContextSection(workingContext, workingContextLimits, activeReflectionIds)}`
 		: "";
 	const pruning =
 		maxObservationDrops > 0

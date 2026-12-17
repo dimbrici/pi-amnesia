@@ -42,7 +42,7 @@ const WorkingContextToolSchema = Type.Object({
 	reason: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "Optional brief reason; helps the background curator respect retirements and overrides.",
+			description: "Optional brief reason; helps the background reflector respect retirements and overrides.",
 		}),
 	),
 });
@@ -80,8 +80,8 @@ export function createWorkingContextTool(pi: ExtensionAPI) {
 		description:
 			"Edit working-context blocks that stay visible in your system prompt across turns and compactions. " +
 			"Blocks: `project` (project-specific context), `user` (user-specific context), `task` (current task state), " +
-			"and `notes` (your own free-use working memory, never edited by the background curator). " +
-			"Your edits take precedence over the background curator.",
+			"and `notes` (your own free-use working memory, never edited by the background reflector). " +
+			"Your edits take precedence over the background reflector.",
 		parameters: WorkingContextToolSchema,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const entries = ctx.sessionManager.getBranch() as Entry[];

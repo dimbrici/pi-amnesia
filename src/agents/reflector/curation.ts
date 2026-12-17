@@ -8,6 +8,7 @@ import {
 	CURATOR_MANAGED_BLOCKS,
 	type FoldedWorkingContext,
 	formatWorkingContextForPrompt,
+	isCuratorManagedBlock,
 	parseWorkingContextEditInput,
 	type WorkingContextEdit,
 } from "../../working-context/index.js";
@@ -22,10 +23,10 @@ export const REFLECTOR_CURATION_SYSTEM = `
 
 Working-context curation:
 - You may also call edit_working_context to keep three small system-prompt blocks current across turns and compactions: project, user, and task.
-- Promote only durable, currently active facts from reflections — prioritize items recalled repeatedly ([recalls: N]) and corrections that prevent repeating mistakes.
+- Promote only durable, currently active facts from reflections — prioritize items recalled repeatedly ([recalls: N]) and corrections that prevent repeating mistakes. Always set sourceReflectionId to the supporting active reflection id when adding a line.
 - Respect model ownership: lines marked [model] and content retired by [model] in recent history belong to the main agent and cannot be overwritten or re-added.
 - Respect per-block token limits. When a block is near its limit, retire stale or least-useful lines before adding new ones; edits in one call apply sequentially.
-- Retire lines in task, project, or user when reflections show they are completed, superseded, or no longer relevant.
+- Retire lines in task, project, or user when they are marked [ref:... superseded] or when reflections show they are completed, superseded, or no longer relevant.
 - If the current working-context blocks are already accurate, do not call edit_working_context.`;
 
 const WorkingContextEditItemSchema = Type.Object({
@@ -106,6 +107,15 @@ function parseEditBatch(options: {
 			rejections.push(parsed.reason);
 			continue;
 		}
+		if (
+			parsed.edit.kind === "add" &&
+			isCuratorManagedBlock(parsed.edit.block) &&
+			activeReflectionIds.size > 0 &&
+			!parsed.edit.sourceReflectionId
+		) {
+			rejections.push("add requires a valid active sourceReflectionId");
+			continue;
+		}
 		if (parsed.edit.kind === "add") knownIds[parsed.edit.block].add(parsed.edit.lineId);
 		candidateEdits.push(parsed.edit);
 	}
@@ -115,10 +125,12 @@ function parseEditBatch(options: {
 export function formatWorkingContextSection(
 	workingContext: FoldedWorkingContext,
 	limits: Readonly<Record<BlockName, number>> = BLOCK_LIMITS_TOKENS,
+	activeReflectionIds?: ReadonlySet<string>,
 ): string {
 	return formatWorkingContextForPrompt(workingContext, {
 		limits,
 		blocks: CURATOR_MANAGED_BLOCKS,
+		activeReflectionIds,
 	});
 }
 
