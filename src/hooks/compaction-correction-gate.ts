@@ -8,8 +8,9 @@ import {
 	latestCoverageMarkerId,
 	observedTokensSinceReflectionCoverage,
 } from "../session-ledger/index.js";
-import { makeModelResolver, runAndPersistReflector, toConsolidationCtx } from "./consolidation-trigger.js";
+import { runAndPersistReflector } from "./reflector-stage.js";
 import { isSessionContextActive } from "./session-context.js";
+import { makeModelResolver, toConsolidationCtx } from "./worker-runner.js";
 
 export type CorrectionGateArgs = {
 	pi: ExtensionAPI;
