@@ -4,7 +4,15 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { activationAtCut, cases, meteredUsage, scoreWrites, sourceText, validateArmCut } from "./scoring.mjs";
+import {
+	activationAtCut,
+	cases,
+	inspectVisibleFixtureSignals,
+	meteredUsage,
+	scoreWrites,
+	sourceText,
+	validateArmCut,
+} from "./scoring.mjs";
 
 const provider = process.env.PI_EVAL_PROVIDER || "github-copilot";
 const modelId = process.env.PI_EVAL_MODEL || "gpt-6-luna";
@@ -54,11 +62,7 @@ function instrument(runtime, arm, requests, currentStep) {
 			const stage = stageOf(context);
 			const row = { id: requests.length + 1, arm, stage, step: currentStep(), started: Date.now(), settled: false };
 			if (stage === "foreground") {
-				const text = (context.messages ?? [])
-					.map((message) => `${sourceText(message)}\n${Object.values(message.sections ?? {}).join("\n")}`)
-					.join("\n");
-				row.visibleEvidence = cases.filter((fixture) => text.includes(fixture.evidence)).map((fixture) => fixture.id);
-				row.warning = text.includes("Amnesia: compaction is approaching");
+				Object.assign(row, inspectVisibleFixtureSignals(context.messages ?? []));
 			}
 			requests.push(row);
 			const failed = (error) =>
@@ -146,6 +150,7 @@ async function run(commit) {
 	let primerSections = maxSections;
 	let primerTokens = 0;
 	let primerCutCount = 0;
+	let primerAmnesiaCutCount = 0;
 	let activated = [];
 
 	async function arm(name, warmup) {
@@ -306,6 +311,7 @@ async function run(commit) {
 				primerFile = manager.getSessionFile();
 				primerTokens = sourceTokens;
 				primerCutCount = manager.getBranch().filter((entry) => entry.type === "compaction").length;
+				primerAmnesiaCutCount = amnesiaCuts().length;
 				activated = activationAtCut(manager.getBranch(), sourceIds);
 			} else {
 				const firstCut = currentCut()?.id;
@@ -401,11 +407,13 @@ async function run(commit) {
 					}));
 		const cutValidation =
 			name === "primer"
-				? validateArmCut({ arm: name, compactions, priorCutCount: 0 })
+				? validateArmCut({ arm: name, compactions, priorCutCount: 0, priorAmnesiaCutCount: 0, requireAmnesiaCut: true })
 				: validateArmCut({
 						arm: name,
 						compactions,
 						priorCutCount: name === "plain" ? 0 : primerCutCount,
+						priorAmnesiaCutCount: name === "plain" ? 0 : primerAmnesiaCutCount,
+						requireAmnesiaCut: name !== "plain",
 						score,
 					});
 		if (!fatal && !cutValidation.valid) {
@@ -447,10 +455,30 @@ async function run(commit) {
 		const usage = Object.fromEntries(
 			Object.keys(results).map((arm) => [arm, meteredUsage(requests.filter((request) => request.arm === arm))]),
 		);
+		const primerRequests = requests.filter((request) => request.arm === "primer");
+		const fullSessionUsage = Object.fromEntries(
+			Object.keys(results)
+				.filter((arm) => arm !== "primer")
+				.map((arm) => {
+					const armRequests = requests.filter((request) => request.arm === arm);
+					return [arm, meteredUsage(arm === "plain" ? armRequests : [...primerRequests, ...armRequests])];
+				}),
+		);
 		await writeFile(
 			join(root, "result.json"),
 			JSON.stringify(
-				{ manifest, commit, pi: VERSION, primerSections, postSections, activated, results, usage, requests },
+				{
+					manifest,
+					commit,
+					pi: VERSION,
+					primerSections,
+					postSections,
+					activated,
+					results,
+					usage,
+					fullSessionUsage,
+					requests,
+				},
 				null,
 				2,
 			),
@@ -459,6 +487,7 @@ async function run(commit) {
 			JSON.stringify({
 				root,
 				usage,
+				fullSessionUsage,
 				outcomes: Object.fromEntries(
 					Object.entries(results).map(([name, result]) => [name, result.fatal ?? result.score ?? activated]),
 				),
