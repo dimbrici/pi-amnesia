@@ -19,6 +19,10 @@ function errorResult(tool: string, error: unknown) {
 	};
 }
 
+function formatSavedTag(savedAt?: string): string {
+	return savedAt ? ` (saved ${savedAt.slice(0, 10)})` : "";
+}
+
 function readPageResult(cwd: string, id: string, rawOffset: number | undefined) {
 	const offset = rawOffset ?? 0;
 	if (!Number.isInteger(offset) || offset < 0) throw new Error("offset must be a non-negative integer");
@@ -37,16 +41,22 @@ function readPageResult(cwd: string, id: string, rawOffset: number | undefined) 
 		content: [
 			{
 				type: "text" as const,
-				text: `Archive [${page.id}] ${page.title}\n\n${page.content.slice(offset, end)}${trailer}`,
+				text: `Archive [${page.id}] ${page.title}${formatSavedTag(page.savedAt)}\n\n${page.content.slice(offset, end)}${trailer}`,
 			},
 		],
-		details: { status: "found" as const, id: page.id, offset, nextOffset },
+		details: {
+			status: "found" as const,
+			id: page.id,
+			offset,
+			nextOffset,
+			...(page.savedAt ? { savedAt: page.savedAt } : {}),
+		},
 	};
 }
 
 function listPagesResult(cwd: string) {
 	const result = listArchivePages(cwd);
-	const rows = result.pages.map((page) => `[${page.id}] ${page.title}`);
+	const rows = result.pages.map((page) => `[${page.id}] ${page.title}${formatSavedTag(page.savedAt)}`);
 	if (result.more) rows.push("More pages exist. Use query to narrow down.");
 	return {
 		content: [
@@ -63,7 +73,9 @@ function listPagesResult(cwd: string) {
 
 function searchPagesResult(cwd: string, query: string) {
 	const result = searchArchive(cwd, query);
-	const rows = result.matches.map((match) => `[${match.id}] ${match.title}\n${match.excerpt}`);
+	const rows = result.matches.map(
+		(match) => `[${match.id}] ${match.title}${formatSavedTag(match.savedAt)}\n${match.excerpt}`,
+	);
 	if (result.more) rows.push("More pages matched. Narrow the query.");
 	return {
 		content: [
@@ -133,7 +145,8 @@ export function createArchiveSearchTool() {
 			"Search, list, or read this project's saved archive pages. " +
 			"Pass query for a literal case-insensitive search (up to ten matching ids and excerpts in id order), " +
 			"list=true to list saved page ids and titles, or id to read one page (with optional offset). " +
-			"Search reads the Markdown pages directly, so an outdated index does not hide saved knowledge.",
+			"Search reads the Markdown pages directly, so an outdated index does not hide saved knowledge. " +
+			"Pages are manual project files (not auto-updated by session supersessions); check each page's saved date before relying on it.",
 		promptSnippet:
 			"Find durable knowledge from earlier sessions with archive_search, then read the matching page by id.",
 		parameters: Type.Object({

@@ -25,9 +25,9 @@ const INDEX_FILE = "INDEX.md";
 const RESERVED_INDEX_ID = "index";
 const ID_PATTERN = /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/;
 
-export type ArchivePage = { id: string; title: string; content: string };
-export type ArchivePageSummary = { id: string; title: string };
-export type ArchiveMatch = { id: string; title: string; excerpt: string };
+export type ArchivePage = { id: string; title: string; content: string; savedAt?: string };
+export type ArchivePageSummary = { id: string; title: string; savedAt?: string };
+export type ArchiveMatch = { id: string; title: string; excerpt: string; savedAt?: string };
 export type ArchiveSaveResult = { page: ArchivePage; indexUpdated: boolean };
 
 function errorCode(error: unknown): string | undefined {
@@ -93,20 +93,25 @@ function checkFile(path: string): void {
 	}
 }
 
-function readText(path: string): string {
+function readTextWithMtime(path: string): { text: string; savedAt: string } {
 	const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
 	try {
 		const stat = fstatSync(fd);
 		if (!stat.isFile() || stat.size > MAX_ARCHIVE_BYTES + 1024) throw new Error("archive page exceeds the read limit");
-		return readFileSync(fd, "utf8");
+		return { text: readFileSync(fd, "utf8"), savedAt: stat.mtime.toISOString() };
 	} finally {
 		closeSync(fd);
 	}
 }
 
-function parsePage(id: string, text: string): ArchivePage {
+function parsePage(id: string, text: string, savedAt?: string): ArchivePage {
 	const heading = /^# ([^\r\n]+)\r?\n\r?\n/.exec(text);
-	return { id, title: heading?.[1] ?? id, content: heading ? text.slice(heading[0].length) : text };
+	return {
+		id,
+		title: heading?.[1] ?? id,
+		content: heading ? text.slice(heading[0].length) : text,
+		...(savedAt ? { savedAt } : {}),
+	};
 }
 
 function validPageEntryId(name: string): string | undefined {
@@ -119,7 +124,8 @@ function validPageEntryId(name: string): string | undefined {
 function readPageStrict(directory: string, name: string, id: string): ArchivePage {
 	const path = join(directory, name);
 	checkFile(path);
-	return parsePage(id, readText(path));
+	const { text, savedAt } = readTextWithMtime(path);
+	return parsePage(id, text, savedAt);
 }
 
 function pagesInStrict(directory: string): ArchivePage[] {
@@ -212,7 +218,8 @@ export function readArchivePage(cwd: string, id: string): ArchivePage | undefine
 	const path = join(directory, `${id}.md`);
 	checkFile(path);
 	try {
-		return parsePage(id, readText(path));
+		const { text, savedAt } = readTextWithMtime(path);
+		return parsePage(id, text, savedAt);
 	} catch (error) {
 		if (missing(error)) return undefined;
 		throw error;
@@ -243,7 +250,7 @@ export function listArchivePages(cwd: string): { pages: ArchivePageSummary[]; mo
 	if (!directory) return { pages, more: false };
 	for (const page of iterPagesSafe(directory)) {
 		if (pages.length === MAX_ARCHIVE_LIST) return { pages, more: true };
-		pages.push({ id: page.id, title: page.title });
+		pages.push({ id: page.id, title: page.title, ...(page.savedAt ? { savedAt: page.savedAt } : {}) });
 	}
 	return { pages, more: false };
 }
@@ -258,7 +265,12 @@ export function searchArchive(cwd: string, query: string): { matches: ArchiveMat
 		const match = pattern.exec(text);
 		if (!match) continue;
 		if (matches.length === MAX_ARCHIVE_MATCHES) return { matches, more: true };
-		matches.push({ id: page.id, title: page.title, excerpt: excerpt(text, match.index) });
+		matches.push({
+			id: page.id,
+			title: page.title,
+			excerpt: excerpt(text, match.index),
+			...(page.savedAt ? { savedAt: page.savedAt } : {}),
+		});
 	}
 	return { matches, more: false };
 }

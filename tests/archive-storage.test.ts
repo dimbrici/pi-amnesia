@@ -39,7 +39,8 @@ describe("project archive persistence", () => {
 		expect(saveArchivePage(project, page)).toEqual({ page, indexUpdated: true });
 		expect(readFileSync(join(folder(), `${page.id}.md`), "utf8")).toBe(`# ${page.title}\n\n${page.content}`);
 		expect(readFileSync(join(folder(), "INDEX.md"), "utf8")).toContain("| deployment-notes | Deployment notes |");
-		expect(readArchivePage(project, page.id)).toEqual(page);
+		expect(readArchivePage(project, page.id)).toMatchObject(page);
+		expect(readArchivePage(project, page.id)?.savedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
 		expect(readdirSync(folder()).sort()).toEqual(["INDEX.md", "deployment-notes.md"]);
 	});
 
@@ -47,7 +48,7 @@ describe("project archive persistence", () => {
 		saveArchivePage(project, page);
 		const replacement = { ...page, title: "Current deployment", content: "Use only blue_probe with port 1900." };
 		saveArchivePage(project, replacement);
-		expect(readArchivePage(project, page.id)).toEqual(replacement);
+		expect(readArchivePage(project, page.id)).toMatchObject(replacement);
 		expect(searchArchive(project, "signed_probe").matches).toEqual([]);
 		expect(readFileSync(join(folder(), "INDEX.md"), "utf8")).not.toContain("Deployment notes");
 	});
@@ -59,7 +60,8 @@ describe("project archive persistence", () => {
 		expect(readArchivePage(other, page.id)).toBeUndefined();
 		expect(searchArchive(other, "signed_probe").matches).toEqual([]);
 		saveArchivePage(other, { ...page, content: "Another project's private deployment." });
-		expect(readArchivePage(project, page.id)).toEqual(page);
+		expect(readArchivePage(project, page.id)).toMatchObject(page);
+		expect(readArchivePage(project, page.id)?.savedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
 		expect(readArchivePage(other, page.id)?.content).not.toContain("signed_probe");
 	});
 
@@ -77,7 +79,7 @@ describe("project archive persistence", () => {
 		writeFileSync(join(folder(), "oversized.md"), "x".repeat(MAX_ARCHIVE_BYTES + 1025));
 		const next = { id: "task-handoff", title: "Task handoff", content: "The next action is fixture verification." };
 		expect(saveArchivePage(project, next).indexUpdated).toBe(false);
-		expect(readArchivePage(project, next.id)).toEqual(next);
+		expect(readArchivePage(project, next.id)).toMatchObject(next);
 		// One oversized file must not hide healthy pages from search or list.
 		expect(searchArchive(project, "fixture verification").matches.map((match) => match.id)).toEqual([next.id]);
 		expect(listArchivePages(project).pages.map((entry) => entry.id)).toEqual([page.id, next.id]);
@@ -90,13 +92,17 @@ describe("project archive persistence", () => {
 		saveArchivePage(project, page);
 		writeFileSync(join(folder(), "win-notes.md"), "# Windows Note\r\n\r\nLine with NEEDLE_CRLF\r\nSecond line\r\n");
 		const read = readArchivePage(project, "win-notes");
-		expect(read).toEqual({
+		expect(read).toMatchObject({
 			id: "win-notes",
 			title: "Windows Note",
 			content: "Line with NEEDLE_CRLF\r\nSecond line\r\n",
 		});
 		const found = searchArchive(project, "needle_crlf");
-		expect(found.matches[0]).toEqual({ id: "win-notes", title: "Windows Note", excerpt: "Line with NEEDLE_CRLF" });
+		expect(found.matches[0]).toMatchObject({
+			id: "win-notes",
+			title: "Windows Note",
+			excerpt: "Line with NEEDLE_CRLF",
+		});
 	});
 
 	it("escapes backslashes and pipes in INDEX.md titles", () => {
@@ -141,7 +147,7 @@ describe("project archive validation and path boundaries", () => {
 	it("accepts the exact UTF-8 byte limit and rejects an oversized stored page", () => {
 		const boundary = { ...page, content: "x".repeat(MAX_ARCHIVE_BYTES) };
 		saveArchivePage(project, boundary);
-		expect(readArchivePage(project, page.id)).toEqual(boundary);
+		expect(readArchivePage(project, page.id)).toMatchObject(boundary);
 		writeFileSync(join(folder(), `${page.id}.md`), "x".repeat(MAX_ARCHIVE_BYTES + 1025));
 		expect(() => readArchivePage(project, page.id)).toThrow(/read limit/);
 	});
@@ -223,7 +229,7 @@ describe("literal project archive search", () => {
 			const content = `${"αβ".repeat(state % 20)}\n${literal} → café 日本語\n${"line\n".repeat(state % 7)}`;
 			const generated = { id: `generated-${index}`, title: `Fixture ${index}`, content };
 			saveArchivePage(project, generated);
-			expect(readArchivePage(project, generated.id)).toEqual(generated);
+			expect(readArchivePage(project, generated.id)).toMatchObject(generated);
 			const result = searchArchive(project, literal.toLowerCase());
 			expect(result.matches.map((match) => match.id)).toEqual([generated.id]);
 			expect(result.matches[0].excerpt).toContain(literal);
