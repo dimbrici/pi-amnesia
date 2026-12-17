@@ -42,6 +42,8 @@ export interface Config {
 	compactAfterTokens: number;
 	compactAfterTokensMode: CompactAfterTokensMode;
 	compactAfterTokensRatio: number;
+	/** Fraction of the proactive compaction threshold at which to warn; zero disables warnings. */
+	memoryPressureRatio: number;
 	/**
 	 * Maximum estimated source tokens the compaction hook may keep in context
 	 * when it moves Pi's retention boundary back to the observer frontier so
@@ -138,6 +140,7 @@ export const DEFAULTS: Config = {
 	compactAfterTokens: 81_000,
 	compactAfterTokensMode: "calibrated",
 	compactAfterTokensRatio: 0.68,
+	memoryPressureRatio: 0.75,
 	observationsPoolMaxTokens: 20_000,
 	observationsPoolTargetTokens: 10_000,
 	agentMaxTurns: 16,
@@ -425,6 +428,8 @@ function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config
 	}
 	const ratio = validRatioOrUndefined(value.compactAfterTokensRatio);
 	if (ratio !== undefined) normalized.compactAfterTokensRatio = ratio;
+	const pressureRatio = value.memoryPressureRatio === 0 ? 0 : validRatioOrUndefined(value.memoryPressureRatio);
+	if (pressureRatio !== undefined) normalized.memoryPressureRatio = pressureRatio;
 	return normalized;
 }
 

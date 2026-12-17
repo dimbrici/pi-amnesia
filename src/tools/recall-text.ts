@@ -1,7 +1,7 @@
 import { originalTextOf } from "../evict/edits.js";
 import { escapeRegExp, normalizeId, retrieve, selectText } from "../guard/retrieve.js";
 import type { Store } from "../guard/store.js";
-import type { Entry } from "../session-ledger/index.js";
+import { type Entry, isAmnesiaInternalMessage } from "../session-ledger/index.js";
 
 /** pi session entry id: what an eviction marker names. */
 export const ENTRY_ID_PATTERN = /^[a-f0-9]{8}$/;
@@ -77,6 +77,7 @@ export function recallText(params: TextRecallParams, entries: Entry[], store: St
 
 function searchableText(entry: Entry): string | undefined {
 	if (!ENTRY_ID_PATTERN.test(entry.id)) return undefined;
+	if (isAmnesiaInternalMessage(entry)) return undefined;
 	const message = entry.message as { role?: string; toolName?: string } | undefined;
 	if (message?.role === "system" || message?.toolName === RECALL_TOOL_NAME) return undefined;
 	// Use the same text as entry-id recall so returned line numbers open the excerpt's source.
