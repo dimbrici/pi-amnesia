@@ -3,7 +3,12 @@ import { pathToFileURL } from "node:url";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { applyWorkingContextToSections, registerWorkingContextHook } from "../src/hooks/working-context-hook.js";
-import type { Entry } from "../src/session-ledger/types.js";
+import {
+	AMNESIA_OBSERVATIONS_RECORDED,
+	AMNESIA_REFLECTIONS_RECORDED,
+	AMNESIA_REFLECTIONS_SUPERSEDED,
+	type Entry,
+} from "../src/session-ledger/types.js";
 import {
 	AMNESIA_WORKING_CONTEXT_UPDATED,
 	BLOCK_SECTION_NAMES,
@@ -127,5 +132,152 @@ describe("working-context before_agent_start hook (D-51)", () => {
 		expect(systemPromptMod.diffSystemPromptSections(built, builtAfterRetire)).toEqual({
 			[BLOCK_SECTION_NAMES.task]: null,
 		});
+	});
+
+	it("hides automatic reminders linked to superseded reflections while preserving manual notes and restoring exact-ID reverted corrections", () => {
+		const obsId = "cccccccccccc";
+		const refBlueId = "aaaaaaaaaaaa";
+		const refGreenId = "bbbbbbbbbbbb";
+		const taskLinkedId = lineIdForContent("task", "Deploy to blue");
+		const taskUnlinkedId = lineIdForContent("task", "Legacy unlinked reminder");
+		const notesId = lineIdForContent("notes", "Deploy to blue");
+
+		const baseEntries: Entry[] = [
+			{
+				type: "message",
+				id: "src-1",
+				message: { role: "user", content: "Deploy to blue" },
+			},
+			{
+				type: "custom",
+				id: "obs-1",
+				customType: AMNESIA_OBSERVATIONS_RECORDED,
+				data: {
+					coversUpToId: "src-1",
+					observations: [
+						{
+							id: obsId,
+							content: "Deploy to blue",
+							timestamp: "2026-12-17 10:00",
+							relevance: "high",
+							sourceEntryIds: ["src-1"],
+							tokenCount: 10,
+						},
+					],
+				},
+			},
+			{
+				type: "custom",
+				id: "ref-1",
+				customType: AMNESIA_REFLECTIONS_RECORDED,
+				data: {
+					coversUpToId: "src-1",
+					reflections: [
+						{
+							id: refBlueId,
+							content: "Deploy to blue",
+							supportingObservationIds: [obsId],
+							tokenCount: 10,
+							timestamp: "2026-12-17 10:00",
+						},
+					],
+				},
+			},
+			wcEntry("wc-1", "curator", [
+				{
+					kind: "add",
+					block: "task",
+					lineId: taskLinkedId,
+					content: "Deploy to blue",
+					timestamp: "2026-12-17 10:00",
+					sourceReflectionId: refBlueId,
+				},
+				{
+					kind: "add",
+					block: "task",
+					lineId: taskUnlinkedId,
+					content: "Legacy unlinked reminder",
+					timestamp: "2026-12-17 10:00",
+				},
+			]),
+			wcEntry("wc-2", "model", [
+				{
+					kind: "add",
+					block: "notes",
+					lineId: notesId,
+					content: "Deploy to blue",
+					timestamp: "2026-12-17 10:01",
+				},
+			]),
+		];
+
+		// Before supersession: linked reminder and manual note both render.
+		const beforeSections: Record<string, string> = {};
+		applyWorkingContextToSections(baseEntries, beforeSections);
+		expect(beforeSections[BLOCK_SECTION_NAMES.task]).toContain("Deploy to blue");
+		expect(beforeSections[BLOCK_SECTION_NAMES.task]).toContain("Legacy unlinked reminder");
+		expect(beforeSections[BLOCK_SECTION_NAMES.notes]).toContain("Deploy to blue");
+
+		// Supersede refBlue with refGreen without retiring the task line.
+		const afterCancel: Entry[] = [
+			...baseEntries,
+			{
+				type: "custom",
+				id: "ref-2",
+				customType: AMNESIA_REFLECTIONS_RECORDED,
+				data: {
+					coversUpToId: "src-1",
+					reflections: [
+						{
+							id: refGreenId,
+							content: "Deploy to green (blue cancelled)",
+							supportingObservationIds: [obsId],
+							tokenCount: 10,
+							timestamp: "2026-12-17 10:05",
+						},
+					],
+				},
+			},
+			{
+				type: "custom",
+				id: "sup-1",
+				customType: AMNESIA_REFLECTIONS_SUPERSEDED,
+				data: {
+					coversUpToId: "src-1",
+					supersessions: [{ supersededId: refBlueId, replacedById: refGreenId, reason: "cancelled" }],
+				},
+			},
+		];
+
+		const cancelledSections: Record<string, string> = {};
+		applyWorkingContextToSections(afterCancel, cancelledSections);
+		expect(cancelledSections[BLOCK_SECTION_NAMES.task]).not.toContain("Deploy to blue");
+		expect(cancelledSections[BLOCK_SECTION_NAMES.task]).toContain("Legacy unlinked reminder");
+		expect(cancelledSections[BLOCK_SECTION_NAMES.notes]).toContain("Deploy to blue");
+
+		// Exact-ID reverted correction reactivates refBlue and restores the linked reminder.
+		const afterRevert: Entry[] = [
+			...afterCancel,
+			{
+				type: "custom",
+				id: "ref-3",
+				customType: AMNESIA_REFLECTIONS_RECORDED,
+				data: {
+					coversUpToId: "src-1",
+					reflections: [
+						{
+							id: refBlueId,
+							content: "Deploy to blue",
+							supportingObservationIds: [obsId],
+							tokenCount: 10,
+							timestamp: "2026-12-17 10:10",
+						},
+					],
+				},
+			},
+		];
+		const revertedSections: Record<string, string> = {};
+		applyWorkingContextToSections(afterRevert, revertedSections);
+		expect(revertedSections[BLOCK_SECTION_NAMES.task]).toContain("Deploy to blue");
 	});
 });

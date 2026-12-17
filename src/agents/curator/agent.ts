@@ -11,6 +11,7 @@ import {
 	type FoldedWorkingContext,
 	formatWorkingContextForPrompt,
 	hasCuratorEditableLines,
+	isCuratorManagedBlock,
 	parseWorkingContextEditInput,
 	type WorkingContextEdit,
 } from "../../working-context/index.js";
@@ -70,9 +71,11 @@ export function buildCuratorUserPrompt(options: {
 	limits?: Readonly<Record<BlockName, number>>;
 }): string {
 	const limits = options.limits ?? BLOCK_LIMITS_TOKENS;
+	const activeReflectionIds = new Set(options.activeReflections.map((reflection) => reflection.id));
 	const blocksText = formatWorkingContextForPrompt(options.workingContext, {
 		limits,
 		blocks: CURATOR_MANAGED_BLOCKS,
+		activeReflectionIds,
 	});
 	const reflectionsText = joinOrEmpty(
 		options.activeReflections.map((reflection) => formatReflectionWithRecall(reflection, options.recallCounts)),
@@ -134,6 +137,15 @@ function parseCuratorBatch(options: {
 		});
 		if (!parsed.ok) {
 			rejections.push(parsed.reason);
+			continue;
+		}
+		if (
+			parsed.edit.kind === "add" &&
+			isCuratorManagedBlock(parsed.edit.block) &&
+			activeReflectionIds.size > 0 &&
+			!parsed.edit.sourceReflectionId
+		) {
+			rejections.push("add requires a valid active sourceReflectionId");
 			continue;
 		}
 		if (parsed.edit.kind === "add") knownIds[parsed.edit.block].add(parsed.edit.lineId);

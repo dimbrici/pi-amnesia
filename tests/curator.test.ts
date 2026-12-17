@@ -102,7 +102,7 @@ describe("background curator worker (D-26..D-30, D-52)", () => {
 		expect(invoked).toBe(false);
 	});
 
-	it("promotes reflections, keeps valid sourceReflectionId, and drops invented sourceReflectionId", async () => {
+	it("promotes reflections with valid sourceReflectionId and rejects invented or missing sourceReflectionId", async () => {
 		const r1 = reflection("111111111111", ["aaaaaaaaaaaa"], { content: "OAuth providers return headers-only auth." });
 		let toolReplyText = "";
 		const result = await runCurator({
@@ -128,14 +128,20 @@ describe("background curator worker (D-26..D-30, D-52)", () => {
 							content: "Prefers concise summaries.",
 							sourceReflectionId: "ffffffffffff",
 						},
+						{
+							action: "add",
+							block: "task",
+							content: "Unlinked automatic task.",
+						},
 					],
 				});
 				toolReplyText = res.content[0].text;
 			}),
 		});
 
-		expect(toolReplyText).toContain("Accepted 2 edits; rejected 0.");
-		expect(result).toHaveLength(2);
+		expect(toolReplyText).toContain("Accepted 1 edit; rejected 2.");
+		expect(toolReplyText).toContain("add requires a valid active sourceReflectionId");
+		expect(result).toHaveLength(1);
 		expect(result?.[0]).toMatchObject({
 			kind: "add",
 			block: "project",
@@ -143,12 +149,36 @@ describe("background curator worker (D-26..D-30, D-52)", () => {
 			sourceReflectionId: "111111111111",
 			reason: "frequently recalled invariant",
 		});
-		expect(result?.[1]).toMatchObject({
-			kind: "add",
-			block: "user",
-			content: "Prefers concise summaries.",
+	});
+
+	it("marks curator lines linked to inactive reflections as superseded in buildCuratorUserPrompt", () => {
+		const staleTaskId = lineIdForContent("task", "Deploy to blue");
+		const workingContext = foldWorkingContext([
+			{
+				type: "custom",
+				id: "wc-1",
+				customType: AMNESIA_WORKING_CONTEXT_UPDATED,
+				data: {
+					author: "curator",
+					edits: [
+						{
+							kind: "add",
+							block: "task",
+							lineId: staleTaskId,
+							content: "Deploy to blue",
+							timestamp: "2026-12-17 10:00",
+							sourceReflectionId: "aaaaaaaaaaaa",
+						},
+					],
+				},
+			},
+		]);
+		const rGreen = reflection("bbbbbbbbbbbb", ["cccccccccccc"], { content: "Deploy to green." });
+		const prompt = buildCuratorUserPrompt({
+			workingContext,
+			activeReflections: [rGreen],
 		});
-		expect(result?.[1] && "sourceReflectionId" in result[1] ? result[1].sourceReflectionId : undefined).toBeUndefined();
+		expect(prompt).toContain(`[${staleTaskId}] [ref:aaaaaaaaaaaa superseded] Deploy to blue`);
 	});
 
 	it("rejects curator edits targeting model-owned lines, model-rejected content, or the notes block", async () => {
@@ -212,7 +242,7 @@ describe("background curator worker (D-26..D-30, D-52)", () => {
 				const res = await tool.execute("call-1", {
 					edits: [
 						{ action: "update", block: "project", lineId: modelLineId, content: "Overwritten by curator" },
-						{ action: "add", block: "user", content: "dislikes   emojis." },
+						{ action: "add", block: "user", content: "dislikes   emojis.", sourceReflectionId: "111111111111" },
 						{ action: "add", block: "notes", content: "Curator trying to write notes" },
 						{ action: "retire", block: "project", lineId: "bad-id" },
 						{ action: "update", block: "task", content: "missing lineId" },
@@ -271,13 +301,15 @@ describe("background curator worker (D-26..D-30, D-52)", () => {
 			agentLoop: fakeAgentLoop(async (_prompts, context) => {
 				const tool = context.tools[0];
 				const r1 = await tool.execute("call-1", {
-					edits: [{ action: "add", block: "task", content: "New M2 curator task." }],
+					edits: [
+						{ action: "add", block: "task", content: "New M2 curator task.", sourceReflectionId: "111111111111" },
+					],
 				});
 				firstReply = r1.content[0].text;
 				const r2 = await tool.execute("call-2", {
 					edits: [
 						{ action: "retire", block: "task", lineId: oldId, reason: "completed" },
-						{ action: "add", block: "task", content: "New M2 curator task." },
+						{ action: "add", block: "task", content: "New M2 curator task.", sourceReflectionId: "111111111111" },
 					],
 				});
 				secondReply = r2.content[0].text;
