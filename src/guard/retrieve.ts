@@ -1,6 +1,9 @@
 // @ts-nocheck -- ported untyped from yet-another-harness PR #16 (context-guard); behaviour is pinned by tests/guard-*.test.ts. Typing it is a follow-up.
 /** Serves text that compressed out of older messages back to the model (recall). */
+import { escapeRegExp } from "../text-search.js";
 import { hashId } from "./store.js";
+
+export { escapeRegExp };
 
 export const RETRIEVE_MAX_CHARS = 20_000;
 const CONTEXT = 3;
@@ -13,10 +16,6 @@ export function normalizeId(id) {
 		.trim()
 		.toLowerCase();
 	return trimmed.startsWith("id=") ? trimmed.slice(3).trim() : trimmed;
-}
-
-export function escapeRegExp(text: string): string {
-	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function makeRegExp(grep) {

@@ -14,7 +14,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { escapeRegExp } from "../guard/retrieve.js";
+import { compileLiteralQuery, formatMatchExcerpt } from "../text-search.js";
 
 export const MAX_ARCHIVE_BYTES = 64 * 1024;
 export const MAX_ARCHIVE_QUERY_LENGTH = 200;
@@ -220,21 +220,9 @@ export function readArchivePage(cwd: string, id: string): ArchivePage | undefine
 }
 
 function queryPattern(query: string): RegExp {
-	const term = query.trim();
-	if (!term || term.length > MAX_ARCHIVE_QUERY_LENGTH || /[\r\n\u2028\u2029]/u.test(term)) {
-		throw new Error(`query must be a non-empty single line of at most ${MAX_ARCHIVE_QUERY_LENGTH} characters`);
-	}
-	return new RegExp(escapeRegExp(term), "iu");
-}
-
-function excerpt(text: string, index: number): string {
-	const lineStart = text.lastIndexOf("\n", index) + 1;
-	const nextLine = text.indexOf("\n", index);
-	const rawLineEnd = nextLine === -1 ? text.length : nextLine;
-	const lineEnd = rawLineEnd > lineStart && text[rawLineEnd - 1] === "\r" ? rawLineEnd - 1 : rawLineEnd;
-	const from = Math.max(lineStart, index - 40);
-	const to = Math.min(lineEnd, from + 240);
-	return `${from > lineStart ? "…" : ""}${text.slice(from, to)}${to < lineEnd ? "…" : ""}`;
+	const compiled = compileLiteralQuery(query, MAX_ARCHIVE_QUERY_LENGTH);
+	if (!compiled.ok) throw new Error(compiled.error);
+	return compiled.pattern;
 }
 
 export function listArchivePages(cwd: string): { pages: ArchivePageSummary[]; more: boolean } {
@@ -258,7 +246,7 @@ export function searchArchive(cwd: string, query: string): { matches: ArchiveMat
 		const match = pattern.exec(text);
 		if (!match) continue;
 		if (matches.length === MAX_ARCHIVE_MATCHES) return { matches, more: true };
-		matches.push({ id: page.id, title: page.title, excerpt: excerpt(text, match.index) });
+		matches.push({ id: page.id, title: page.title, excerpt: formatMatchExcerpt(text, match.index) });
 	}
 	return { matches, more: false };
 }

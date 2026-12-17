@@ -1,8 +1,9 @@
 import { arrivalPlans } from "../compression/arrival.js";
 import { originalTextOf } from "../evict/edits.js";
-import { escapeRegExp, normalizeId, retrieve, selectText } from "../guard/retrieve.js";
+import { normalizeId, retrieve, selectText } from "../guard/retrieve.js";
 import type { Store } from "../guard/store.js";
 import { type Entry, isAmnesiaInternalMessage } from "../session-ledger/index.js";
+import { compileLiteralQuery, formatMatchExcerpt } from "../text-search.js";
 
 /** pi session entry id: what an eviction marker names. */
 export const ENTRY_ID_PATTERN = /^[a-f0-9]{8}$/;
@@ -11,7 +12,6 @@ export const GUARD_ID_PATTERN = /^[a-f0-9]{10}$/;
 export const RECALL_TOOL_NAME = "recall";
 export const MAX_RECALL_QUERY_LENGTH = 200;
 const MAX_SEARCH_RESULTS = 10;
-const MAX_EXCERPT_LENGTH = 240;
 
 export type TextRecallParams = { id: string; lines?: string; grep?: string; offset?: number };
 
@@ -88,37 +88,24 @@ function searchableText(entry: Entry): string | undefined {
 	return originalTextOf(entry);
 }
 
-function matchingLine(text: string, matchIndex: number): string {
-	const lineStart = text.lastIndexOf("\n", matchIndex) + 1;
-	const newline = text.indexOf("\n", matchIndex);
-	const lineEnd = newline === -1 ? text.length : newline;
-	const excerptStart = Math.max(lineStart, matchIndex - 40);
-	const excerptEnd = Math.min(lineEnd, excerptStart + MAX_EXCERPT_LENGTH);
-	const lineNumber = text.slice(0, lineStart).split("\n").length;
-	const before = excerptStart > lineStart ? "…" : "";
-	const after = excerptEnd === lineEnd ? "" : "…";
-	return `L${lineNumber}: ${before}${text.slice(excerptStart, excerptEnd).trimEnd()}${after}`;
-}
-
 export function searchRecallText(query: string, entries: readonly Entry[]): string {
-	const term = query.trim();
-	if (!term || term.length > MAX_RECALL_QUERY_LENGTH || /[\r\n\u2028\u2029]/u.test(term)) {
-		return `recall: query must be a non-empty single line of at most ${MAX_RECALL_QUERY_LENGTH} characters`;
-	}
+	const compiled = compileLiteralQuery(query, MAX_RECALL_QUERY_LENGTH);
+	if (!compiled.ok) return `recall: ${compiled.error}`;
 
-	const pattern = new RegExp(escapeRegExp(term), "iu");
 	const rows: string[] = [];
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
 		const text = searchableText(entry);
 		if (!text) continue;
-		const match = pattern.exec(text);
+		const match = compiled.pattern.exec(text);
 		if (!match) continue;
 		if (rows.length === MAX_SEARCH_RESULTS) {
 			rows.push("More entries matched. Narrow the query to find older results.");
 			break;
 		}
-		rows.push(`[${entry.id}] ${matchingLine(text, match.index)}`);
+		rows.push(
+			`[${entry.id}] ${formatMatchExcerpt(text, match.index, { includeLineNumber: true, trimTrailing: true })}`,
+		);
 	}
 
 	if (rows.length === 0) return "recall: no matching text on the current branch";
