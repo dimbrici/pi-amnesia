@@ -112,11 +112,6 @@ export interface Config {
 	fallbackModel?: ConfiguredModel;
 	showWorkerNotifications: boolean;
 	passive: boolean;
-	/**
-	 * Request-time safety net (the context guard): serialized message characters each request is
-	 * shrunk to. 0 turns it off. PI_REQUEST_GUARD_TARGET_CHARS overrides it.
-	 */
-	guardTargetChars: number;
 	debugLog: boolean;
 	/**
 	 * Pi's own `compaction.enabled` setting, read from the same settings files
@@ -143,7 +138,6 @@ export const DEFAULTS: Config = {
 	consolidateWhenIdle: false,
 	showWorkerNotifications: true,
 	passive: false,
-	guardTargetChars: 0,
 	debugLog: false,
 	piAutoCompactionEnabled: true,
 };
@@ -399,7 +393,6 @@ const CONFIG_PARSERS: ConfigParsers = {
 	showWorkerNotifications: booleanOrUndefined,
 	passive: booleanOrUndefined,
 	arrivalCompressAfterTokens: nonNegativeIntegerOrUndefined,
-	guardTargetChars: nonNegativeIntegerOrUndefined,
 	debugLog: booleanOrUndefined,
 };
 
@@ -412,8 +405,6 @@ function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config
 	return normalized;
 }
 
-const GUARD_TARGET_ENV = "PI_REQUEST_GUARD_TARGET_CHARS";
-
 export function readEnvConfig(env: NodeJS.ProcessEnv = process.env): Partial<Config> {
 	const config: Partial<Config> = {};
 	const rawPassive = env[PASSIVE_ENV] ?? env[LEGACY_PASSIVE_ENV];
@@ -421,11 +412,6 @@ export function readEnvConfig(env: NodeJS.ProcessEnv = process.env): Partial<Con
 		const passive = rawPassive.trim().toLowerCase();
 		if (["1", "true", "yes", "on"].includes(passive)) config.passive = true;
 		if (["0", "false", "no", "off"].includes(passive)) config.passive = false;
-	}
-	const rawGuard = env[GUARD_TARGET_ENV]?.trim();
-	if (rawGuard) {
-		const n = Number(rawGuard);
-		if (Number.isInteger(n) && n >= 0) config.guardTargetChars = n;
 	}
 	return config;
 }

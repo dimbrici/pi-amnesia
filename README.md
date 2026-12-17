@@ -72,16 +72,14 @@ In `~/.pi/agent/settings.json` or `.pi/settings.json`, under `"pi-amnesia"`. The
 ```json
 {
 	"pi-amnesia": {
-		"arrivalCompressAfterTokens": 10000,
-		"guardTargetChars": 0
+		"arrivalCompressAfterTokens": 10000
 	}
 }
 ```
 
-| Key                          | Default | Meaning                                                                                                                         |
-| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `arrivalCompressAfterTokens` | 10000   | Estimated text tokens above which to compress a new result. Set `0` to stop recording new plans.                                |
-| `guardTargetChars`           | 0 (off) | Request guard target in serialized characters. `PI_REQUEST_GUARD_TARGET_CHARS` overrides it. Use 150000 for api.commandcode.ai. |
+| Key                          | Default | Meaning                                                                                          |
+| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------ |
+| `arrivalCompressAfterTokens` | 10000   | Estimated text tokens above which to compress a new result. Set `0` to stop recording new plans. |
 
 See [configuration](docs/configuration.md) for memory settings such as `observeAfterTokens`, `reflectAfterTokens`, `compactAfterTokens`, pool budgets, and model selection. `PI_AMNESIA_PASSIVE` replaces `PI_OBSERVATIONAL_MEMORY_PASSIVE` (both are read).
 

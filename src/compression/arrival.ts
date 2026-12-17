@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { compress as compressLog, ERROR_RE } from "../guard/compress/log.js";
-import { compressText, marker } from "../guard/guard.js";
 import { route } from "../guard/router.js";
 import { hashId, Store } from "../guard/store.js";
 import type { Entry } from "../session-ledger/index.js";
 import { estimateStringTokens } from "../tokens.js";
+import { compressText, marker } from "./text.js";
 
 export const ARRIVAL_COMPRESSED = "amnesia.output.compressed";
 const KEEP_RATIO = 0.8;

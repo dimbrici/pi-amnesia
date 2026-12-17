@@ -269,7 +269,7 @@ When `false`, the extension hides routine observer, reflector, and curator progr
 
 Defaults to `10000` estimated text tokens per new tool result. Set `0` to stop recording new compression plans. Passive mode also skips new plans. Previously recorded plans continue to replay so changing the setting leaves existing prompt bytes stable.
 
-Fresh file reads, recall results, and Codemode output from an incomplete nested trace or a nested read are exempt. Existing `evict*` settings no longer schedule new between-run edits. Existing session edits and their recall markers remain readable. The request guard still handles explicitly configured provider limits.
+Fresh file reads, recall results, and Codemode output from an incomplete nested trace or a nested read are exempt. Existing `evict*` settings no longer schedule new between-run edits. Existing session edits and their recall markers remain readable.
 
 ## `memoryPressureRatio`
 

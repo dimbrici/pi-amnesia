@@ -51,7 +51,6 @@ describe("V3 config", () => {
 			consolidateWhenIdle: false,
 			showWorkerNotifications: true,
 			passive: false,
-			guardTargetChars: 0,
 			debugLog: false,
 			piAutoCompactionEnabled: true,
 		});
@@ -64,25 +63,16 @@ describe("V3 config", () => {
 			"pi-amnesia": {
 				observeAfterTokens: 22,
 				arrivalCompressAfterTokens: 0,
-				guardTargetChars: 150000,
 			},
 		});
 		const config = loadConfig(cwd, {});
 		expect(config.observeAfterTokens).toBe(22);
 		expect(config.arrivalCompressAfterTokens).toBe(0);
-		expect(config.guardTargetChars).toBe(150000);
 	});
 
 	it("falls back to the legacy observational-memory key when pi-amnesia is absent", () => {
 		writeJson(join(agentDir, "settings.json"), { "observational-memory": { observeAfterTokens: 11 } });
 		expect(loadConfig(cwd, {}).observeAfterTokens).toBe(11);
-	});
-
-	it("lets PI_REQUEST_GUARD_TARGET_CHARS override guardTargetChars, including 0", () => {
-		writeJson(join(agentDir, "settings.json"), { "pi-amnesia": { guardTargetChars: 150000 } });
-		expect(loadConfig(cwd, { PI_REQUEST_GUARD_TARGET_CHARS: "120000" }).guardTargetChars).toBe(120000);
-		expect(loadConfig(cwd, { PI_REQUEST_GUARD_TARGET_CHARS: "0" }).guardTargetChars).toBe(0);
-		expect(loadConfig(cwd, { PI_REQUEST_GUARD_TARGET_CHARS: "junk" }).guardTargetChars).toBe(150000);
 	});
 
 	it("reads PI_AMNESIA_PASSIVE and still honours the legacy passive env var", () => {

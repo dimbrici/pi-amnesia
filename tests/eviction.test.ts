@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import {
 	editedEntryTokens,
@@ -11,7 +11,6 @@ import { AMNESIA_PREFIX } from "../src/evict/markers.js";
 import { dropSignedThinkingAfterMarkers } from "../src/guard/after-edits.js";
 import { hashId, Store } from "../src/guard/store.js";
 import { registerGuardHook } from "../src/hooks/guard-hook.js";
-import { Runtime } from "../src/runtime.js";
 import type { Entry } from "../src/session-ledger/index.js";
 import { recallText } from "../src/tools/recall-text.js";
 import { observation, observationsRecordedEntry, type TestEntry } from "./fixtures/session.js";
@@ -320,45 +319,17 @@ function hook(handlers: Map<string, Handler>, name: string): Handler {
 	return handler;
 }
 
-function runtimeWith(overrides: Partial<Runtime["config"]> = {}): Runtime {
-	const runtime = new Runtime();
-	runtime.ensureConfig("/nonexistent-cwd-for-tests");
-	Object.assign(runtime.config, overrides);
-	runtime.ensureConfig = vi.fn();
-	return runtime;
-}
-
-describe("guard hook", () => {
-	it("leaves requests alone when the guard is off and no marker is present", () => {
+describe("guard hook (legacy signed-thinking cleanup)", () => {
+	it("leaves requests alone when no legacy eviction marker is present", () => {
 		const { pi, handlers } = fakePi();
-		registerGuardHook(pi as never, runtimeWith({ guardTargetChars: 0 }), new Store());
+		registerGuardHook(pi as never);
 		const messages = [{ role: "user", content: "x".repeat(500_000) }];
 		expect(hook(handlers, "context")({ messages }, { cwd: "/x" })).toBeUndefined();
 	});
 
-	it("shrinks old tool output when a target is set", () => {
+	it("strips stale signed thinking after a legacy eviction marker and leaves earlier turns as they were", () => {
 		const { pi, handlers } = fakePi();
-		registerGuardHook(pi as never, runtimeWith({ guardTargetChars: 20_000 }), new Store());
-		const big = (n: number) => ({
-			role: "toolResult",
-			toolCallId: `c${n}`,
-			toolName: "read",
-			content: [{ type: "text", text: "line of code\n".repeat(3_000) }],
-		});
-		const messages = [
-			{ role: "user", content: "q" },
-			big(1),
-			big(2),
-			...Array.from({ length: 6 }, (_, i) => ({ role: "user", content: `tail ${i}` })),
-		];
-		const result = hook(handlers, "context")({ messages }, { cwd: "/x" });
-		expect(JSON.stringify(result.messages).length).toBeLessThan(JSON.stringify(messages).length);
-		expect(JSON.stringify(result.messages)).toContain("recall id=");
-	});
-
-	it("with the guard off, strips stale signed thinking after an eviction marker and leaves earlier turns as they were", () => {
-		const { pi, handlers } = fakePi();
-		registerGuardHook(pi as never, runtimeWith({ guardTargetChars: 0 }), new Store());
+		registerGuardHook(pi as never);
 		const signed = { type: "thinking", thinking: "plan", thinkingSignature: "sig" };
 		const marked = {
 			role: "toolResult",
@@ -383,19 +354,5 @@ describe("guard hook", () => {
 		expect(result.messages).toHaveLength(5);
 		expect(result.messages[1]).toBe(messages[1]);
 		expect(result.messages[3].content).toEqual([{ type: "text", text: "done" }]);
-	});
-
-	it("sends the request as it is when it already fits the target", () => {
-		const { pi, handlers } = fakePi();
-		registerGuardHook(pi as never, runtimeWith({ guardTargetChars: 20_000 }), new Store());
-		const messages = [{ role: "user", content: "short question" }];
-		expect(hook(handlers, "context")({ messages }, { cwd: "/x" })).toBeUndefined();
-	});
-
-	it("sends an over-limit request unchanged when nothing in it can be cut", () => {
-		const { pi, handlers } = fakePi();
-		registerGuardHook(pi as never, runtimeWith({ guardTargetChars: 20_000 }), new Store());
-		const messages = [{ role: "user", content: "x".repeat(500_000) }];
-		expect(hook(handlers, "context")({ messages }, { cwd: "/x" })).toBeUndefined();
 	});
 });

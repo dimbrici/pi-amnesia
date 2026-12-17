@@ -23,8 +23,7 @@ import { registerWorkingContextTool } from "./tools/working-context.js";
  *   - arrival compression: stores an outgoing view alongside the original tool output;
  *   - recall storage: the session file, searched and retrieved through `recall`;
  *   - consolidation: the observer, reflector with observation pruning, and background working-context curator;
- *   - compaction: drops old turns once the covered context reaches the configured threshold;
- *   - request guard: a per-request safety net for provider size limits (off unless configured).
+ *   - compaction: drops old turns once the covered context reaches the configured threshold.
  */
 export default function piAmnesia(pi: ExtensionAPI) {
 	setAgentLog(debugLog);
@@ -38,7 +37,7 @@ export default function piAmnesia(pi: ExtensionAPI) {
 	registerCompactionTrigger(pi, runtime);
 	registerCompactionHook(pi, runtime);
 	registerArrivalCompressionHook(pi, runtime, guardStore);
-	registerGuardHook(pi, runtime, guardStore);
+	registerGuardHook(pi);
 	registerWorkingContextHook(pi);
 	registerMemoryPressureHook(pi, runtime);
 

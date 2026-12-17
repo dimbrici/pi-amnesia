@@ -188,7 +188,7 @@ describe("arrival plans", () => {
 		expect(jsonPlan?.blocks[0].text.trimEnd().endsWith(`recall id=${hashId(jsonBody)}]`)).toBe(true);
 	});
 
-	it("shares guardStore so guard-hook never double-compresses arrival output and recall resolves in O(1)", async () => {
+	it("shares guardStore so arrival output is remembered and recall resolves in O(1)", async () => {
 		const store = new Store();
 		const message = resultMessage();
 		const plan = planArrivalCompression(message, 10_000, store);
@@ -197,18 +197,10 @@ describe("arrival plans", () => {
 		expect(store.isForm("out", compressed)).toBe(true);
 		expect(store.original(hashId(output))).toBe(output);
 
-		// Running through extension hooks with guardTargetChars > 0 must not produce a second compressed marker.
-		const { session, emit } = harness(undefined, { guardTargetChars: 8_000 });
+		const { session, emit } = harness();
 		const m1 = resultMessage(output, "bash", "c1");
 		await emit("message_end", { type: "message_end", message: m1 });
 		session.appendMessage(m1);
-		for (let i = 0; i < 6; i++) {
-			session.appendMessage({
-				role: "user",
-				content: [{ type: "text", text: `tail ${i}` }],
-				timestamp: i + 2,
-			} as never);
-		}
 		const projected = await emit("context", { messages: structuredClone(session.buildSessionProjection().messages) });
 		const text = toolText(projected.messages[0]);
 		expect(text).toContain(`recall id=${hashId(output)}`);
