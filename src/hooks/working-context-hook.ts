@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { fullProjection } from "../session-ledger/projection.js";
 import type { Entry } from "../session-ledger/types.js";
 import {
 	BLOCK_SECTION_NAMES,
@@ -13,9 +14,16 @@ import {
  * against what the model currently has, appends one mid-conversation system
  * message patching only changed sections, and folds them into the leading
  * `systemMessage` at compaction.
+ *
+ * Automatic (`author: "curator"`) lines linked to a superseded/inactive
+ * reflection are filtered out before rendering so cancelled instructions never
+ * linger in the prompt even if the worker has not yet retired them.
  */
 export function applyWorkingContextToSections(entries: readonly Entry[], sections: Record<string, string>): void {
-	const rendered = renderWorkingContextSections(foldWorkingContext(entries));
+	const activeReflectionIds = new Set(
+		fullProjection(entries as Entry[]).reflections.map((reflection) => reflection.id),
+	);
+	const rendered = renderWorkingContextSections(foldWorkingContext(entries), { activeReflectionIds });
 	for (const block of WORKING_CONTEXT_BLOCKS) {
 		const sectionName = BLOCK_SECTION_NAMES[block];
 		const text = rendered[sectionName];
