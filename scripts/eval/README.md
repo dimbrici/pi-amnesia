@@ -1,0 +1,18 @@
+This benchmark compares native Pi with two Pi + Amnesia continuations on GitHub Copilot Luna. Both Amnesia variants fork the same session history. One keeps the shipping pressure warning and the other disables it. All variants use their normal compaction cadence.
+
+```sh
+node scripts/eval/run.mjs --plan
+npx vitest run tests/eval-scoring.test.ts
+```
+
+The plan and scorer tests run offline. The live run defaults to `github-copilot/gpt-6-luna` using the configured Pi credential file (`PI_CODING_AGENT_DIR/auth.json` or `~/.pi/agent/auth.json`) and requires a full 40-character commit SHA for a bundle containing compression, archival, and pressure warnings. Override the provider, model, or credential path with `PI_EVAL_PROVIDER`, `PI_EVAL_MODEL`, and `PI_EVAL_AUTH_FILE`. Use a commit with the new worker scheduling too when measuring shipping defaults. Run from this repository with its locked dependencies installed.
+
+```sh
+node scripts/eval/run.mjs --run COMMIT_SHA
+```
+
+The command prints the isolated temporary directory and writes `result.json` there. The run can start up to 225 model requests across the primer and arms. Each complete session has a 220,000-token input fixture limit, estimated from prompt text. An arm that finishes without producing a new compaction cut (amnesia-owned for Amnesia arms) or that leaves original or correction fixture prompts raw past the cut fails loudly instead of publishing an invalid score. A request accepted by Copilot can consume account credits. The report's `sdkCatalogEstimatedUsd` field comes from the pinned Pi SDK's model catalog rates and is separate from GitHub Copilot's request-based account charges; compare `requestsByStage` alongside tokens. A request with unavailable usage is counted separately.
+
+The three cases exercise a replacement, a scoped change, and a retraction. The scorer records `firstWriteCorrect`, whether any accepted write was stale even if a later write fixed it, the final object, an exact source literal, and a short review checklist. Each foreground request records `visibleEvidence`, `visibleStale`, `visibleExpected`, `visibleStaleInWorkingContext` (respecting `sections` `null` deletions), and whether the warning was visible.
+
+`usage` reports continuation-only totals per arm; `fullSessionUsage` adds the shared `primer` requests once to each Amnesia continuation for direct comparison against `plain`. Avoid adding `primer` twice when totaling the overall bill for one benchmark run. Note that models with very large context windows (such as 1M-token models) may not hit native compaction within `maxSourceTokens` on the `plain` arm.
