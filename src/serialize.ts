@@ -1,4 +1,5 @@
 import type { Message, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
+import { isAmnesiaInternalMessage } from "./session-ledger/progress.js";
 import { estimateStringTokens } from "./tokens.js";
 
 function pad(n: number): string {
@@ -216,6 +217,7 @@ function truncateSourceBlockToTokenBudget(label: string, rendered: string, maxTo
 }
 
 function isSourceRenderableEntry(entry: RenderableEntry): boolean {
+	if (isAmnesiaInternalMessage({ type: entry.type, customType: entry.customType })) return false;
 	return entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary";
 }
 

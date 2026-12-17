@@ -40,10 +40,9 @@ Keep the output's `.ts` extension and the host packages external — `scripts/bu
 
 ## Reflector pruning
 
-The background reflector proposes drops in the same pass as new reflections. Append reflections
-and supersessions before tombstones. Each proposed drop needs an active covering reflection
-visible through the drop's `coversUpToId` and still active at the branch tip. A partial stream may
-record reflections but never drops. The pre-compaction correction gate runs without pruning.
+With `reflectAfterTokens: 0`, reflect inside `session_before_compact` and start the curator only after Pi persists the compaction and is idle. Positive thresholds keep the legacy background cadence and its correction-only pre-compaction gate.
+
+Append reflections and supersessions before tombstones. Each proposed drop needs an active covering reflection visible through the drop's `coversUpToId` and still active at the branch tip. A partial stream may record reflections but never drops. The legacy correction-only pass runs without pruning.
 
 ## Pi session teardown
 
@@ -69,17 +68,11 @@ in `.pre-commit-config.yaml` and `.github/workflows/pr-text.yml`; do not copy it
 `npm install` invokes the imported hook installer, including full-ref push validation. Install
 pre-commit first; `CONTRIBUTING.md` has setup and the project-specific checks.
 
-## Eviction (pi-amnesia)
+## Tool output compression and legacy edits
 
-`src/evict/plan.ts` is pure: it reads the branch and returns `context_edit` drafts; `src/hooks/eviction-hook.ts`
-appends them at `agent_before_settle` only (between runs, so signed thinking of a running turn never depends on
-changed bytes). Invariants, each pinned by `tests/eviction*.test.ts`: evict only `toolResult` entries (an assistant
-replacement drops its tool calls; pi's `context_edit` does not target user bash entries), only behind the
-observation coverage marker, only entries no edit targets yet, never the newest `evictProtectTurns` user turns.
-Markers start with `AMNESIA_PREFIX`; `src/guard/after-edits.ts` keys off it to strip stale signed thinking, so do
-not change the prefix without a migration. With `evict` on, the compaction trigger counts tokens after edits
-(`observedContextTokensSinceLastCompaction`). `recall` dispatches by id length: 12 memory, 10 guard, 8 entry.
-`tests/eviction-pi-session.test.ts` drives pi's real `SessionManager`: keep it when touching the draft shape.
+Arrival plans (`amnesia.output.compressed`) persist before the original tool result. Replay the plan only on its matching result in the outgoing `context`, including after reload and config changes. The observer and recall read the original branch. Do not use the legacy `AMNESIA_PREFIX` for arrival markers: `src/guard/after-edits.ts` uses it to strip thinking invalidated by edits to previously sent bytes.
+
+Pi 1.8 keeps Codemode's outer result and bounded nested-call metadata. Nested results reach Codemode directly and never become transcript messages. Keep detectable fresh reads and recall results intact. Pi exposes no reliable cold-cache signal, so do not restore automatic mid-session edits using elapsed time. Existing `context_edit` entries still project in Pi and retain their 8-character recall path. Arrival and guard markers use 10-character text IDs.
 
 ## Maintaining this file
 

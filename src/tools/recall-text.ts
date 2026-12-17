@@ -1,7 +1,8 @@
+import { arrivalPlans } from "../compression/arrival.js";
 import { originalTextOf } from "../evict/edits.js";
 import { escapeRegExp, normalizeId, retrieve, selectText } from "../guard/retrieve.js";
 import type { Store } from "../guard/store.js";
-import type { Entry } from "../session-ledger/index.js";
+import { type Entry, isAmnesiaInternalMessage } from "../session-ledger/index.js";
 
 /** pi session entry id: what an eviction marker names. */
 export const ENTRY_ID_PATTERN = /^[a-f0-9]{8}$/;
@@ -35,6 +36,9 @@ function* blockTexts(content: unknown): Generator<string> {
  * resolve after a reload, when the in-memory store no longer has the original.
  */
 export function* branchTexts(entries: Entry[]): Generator<string> {
+	for (const plan of arrivalPlans(entries)) {
+		for (const block of plan.blocks) yield block.text;
+	}
 	for (const entry of entries) {
 		if (entry.type === "compaction" || entry.type === "branch_summary") {
 			if (typeof entry.summary === "string") yield entry.summary;
@@ -77,6 +81,7 @@ export function recallText(params: TextRecallParams, entries: Entry[], store: St
 
 function searchableText(entry: Entry): string | undefined {
 	if (!ENTRY_ID_PATTERN.test(entry.id)) return undefined;
+	if (isAmnesiaInternalMessage(entry)) return undefined;
 	const message = entry.message as { role?: string; toolName?: string } | undefined;
 	if (message?.role === "system" || message?.toolName === RECALL_TOOL_NAME) return undefined;
 	// Use the same text as entry-id recall so returned line numbers open the excerpt's source.

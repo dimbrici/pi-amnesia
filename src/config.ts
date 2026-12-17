@@ -31,7 +31,10 @@ export interface ConfiguredModel {
 export type CompactAfterTokensMode = "calibrated" | "ratio";
 
 export interface Config {
+	/** Compress new tool output above this estimated text-token size; 0 disables new plans. */
+	arrivalCompressAfterTokens: number;
 	observeAfterTokens: number;
+	/** Zero reflects at compaction. A positive threshold keeps background reflection. */
 	reflectAfterTokens: number;
 	/**
 	 * Maximum estimated source tokens serialized into a single observer chunk.
@@ -42,6 +45,8 @@ export interface Config {
 	compactAfterTokens: number;
 	compactAfterTokensMode: CompactAfterTokensMode;
 	compactAfterTokensRatio: number;
+	/** Fraction of the proactive compaction threshold at which to warn; zero disables warnings. */
+	memoryPressureRatio: number;
 	/**
 	 * Maximum estimated source tokens the compaction hook may keep in context
 	 * when it moves Pi's retention boundary back to the observer frontier so
@@ -107,16 +112,6 @@ export interface Config {
 	fallbackModel?: ConfiguredModel;
 	showWorkerNotifications: boolean;
 	passive: boolean;
-	/** Replace observed tool output in context with recall markers (MemGPT-style eviction). */
-	evict: boolean;
-	/** High watermark: evict when in-context source passes this many estimated tokens. */
-	evictAboveTokens: number;
-	/** Low watermark: evict down to this many estimated tokens. Must be below evictAboveTokens. */
-	evictTargetTokens: number;
-	/** Tool results under this many estimated tokens are never evicted. */
-	evictMinTokens: number;
-	/** The newest user turns left untouched by eviction. */
-	evictProtectTurns: number;
 	/**
 	 * Request-time safety net (the context guard): serialized message characters each request is
 	 * shrunk to. 0 turns it off. PI_REQUEST_GUARD_TARGET_CHARS overrides it.
@@ -133,11 +128,13 @@ export interface Config {
 }
 
 export const DEFAULTS: Config = {
+	arrivalCompressAfterTokens: 10_000,
 	observeAfterTokens: 10_000,
-	reflectAfterTokens: 20_000,
+	reflectAfterTokens: 0,
 	compactAfterTokens: 81_000,
 	compactAfterTokensMode: "calibrated",
 	compactAfterTokensRatio: 0.68,
+	memoryPressureRatio: 0.75,
 	observationsPoolMaxTokens: 20_000,
 	observationsPoolTargetTokens: 10_000,
 	agentMaxTurns: 16,
@@ -146,11 +143,6 @@ export const DEFAULTS: Config = {
 	consolidateWhenIdle: false,
 	showWorkerNotifications: true,
 	passive: false,
-	evict: true,
-	evictAboveTokens: 60_000,
-	evictTargetTokens: 45_000,
-	evictMinTokens: 500,
-	evictProtectTurns: 2,
 	guardTargetChars: 0,
 	debugLog: false,
 	piAutoCompactionEnabled: true,
@@ -367,7 +359,6 @@ function normalizeModel(value: unknown): ConfiguredModel | undefined {
 
 const POSITIVE_INTEGER_KEYS = [
 	"observeAfterTokens",
-	"reflectAfterTokens",
 	"observerChunkMaxTokens",
 	"compactAfterTokens",
 	"compactionMaxRetainedTokens",
@@ -377,14 +368,16 @@ const POSITIVE_INTEGER_KEYS = [
 	"observationsPoolTargetTokens",
 	"agentMaxTurns",
 	"agentMaxTokens",
-	"evictAboveTokens",
-	"evictTargetTokens",
-	"evictMinTokens",
 ] as const;
 
-const NON_NEGATIVE_INTEGER_KEYS = ["compactionCatchUpMaxChunks", "evictProtectTurns", "guardTargetChars"] as const;
+const NON_NEGATIVE_INTEGER_KEYS = [
+	"arrivalCompressAfterTokens",
+	"reflectAfterTokens",
+	"compactionCatchUpMaxChunks",
+	"guardTargetChars",
+] as const;
 
-const BOOLEAN_KEYS = ["consolidateWhenIdle", "showWorkerNotifications", "passive", "evict", "debugLog"] as const;
+const BOOLEAN_KEYS = ["consolidateWhenIdle", "showWorkerNotifications", "passive", "debugLog"] as const;
 
 function copyPositiveIntegers(value: Record<string, unknown>, target: Partial<Config>): void {
 	for (const key of POSITIVE_INTEGER_KEYS) {
@@ -425,6 +418,8 @@ function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config
 	}
 	const ratio = validRatioOrUndefined(value.compactAfterTokensRatio);
 	if (ratio !== undefined) normalized.compactAfterTokensRatio = ratio;
+	const pressureRatio = value.memoryPressureRatio === 0 ? 0 : validRatioOrUndefined(value.memoryPressureRatio);
+	if (pressureRatio !== undefined) normalized.memoryPressureRatio = pressureRatio;
 	return normalized;
 }
 
@@ -489,12 +484,8 @@ export function loadConfig(cwd: string, env: NodeJS.ProcessEnv = process.env): C
 	const piAutoCompactionEnabled =
 		readPiCompactionEnabled(projectPath) ?? readPiCompactionEnabled(globalPath) ?? DEFAULTS.piAutoCompactionEnabled;
 
-	// An inverted watermark pair would evict on every turn: fall back to the defaults.
-	const watermarksValid = merged.evictTargetTokens < merged.evictAboveTokens;
 	return {
 		...merged,
-		evictAboveTokens: watermarksValid ? merged.evictAboveTokens : DEFAULTS.evictAboveTokens,
-		evictTargetTokens: watermarksValid ? merged.evictTargetTokens : DEFAULTS.evictTargetTokens,
 		observationsPoolTargetTokens: target,
 		piAutoCompactionEnabled,
 	};

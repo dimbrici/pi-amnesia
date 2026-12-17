@@ -4,24 +4,26 @@ import { registerStatusCommand } from "./commands/status.js";
 import { registerViewCommand } from "./commands/view.js";
 import { debugLog } from "./debug-log.js";
 import { Store } from "./guard/store.js";
+import { registerArrivalCompressionHook } from "./hooks/arrival-compression-hook.js";
 import { registerCompactionHook } from "./hooks/compaction-hook.js";
 import { maybeTriggerCompaction, registerCompactionTrigger } from "./hooks/compaction-trigger.js";
 import { registerConsolidationTrigger } from "./hooks/consolidation-trigger.js";
-import { registerEvictionHook } from "./hooks/eviction-hook.js";
 import { registerGuardHook } from "./hooks/guard-hook.js";
+import { registerMemoryPressureHook } from "./hooks/memory-pressure-hook.js";
 import { registerWorkingContextHook } from "./hooks/working-context-hook.js";
 import { Runtime } from "./runtime.js";
+import { registerArchiveTools } from "./tools/archive.js";
 import { registerRecallTool } from "./tools/recall.js";
 import { registerWorkingContextTool } from "./tools/working-context.js";
 
 /**
  * pi-amnesia, as MemGPT's tiers:
  *   - working context: persistent system-prompt blocks (`project`, `user`, `task`, model-only `notes`)
- *     plus recent turns and eviction markers that quote observations;
- *   - eviction: observed tool output is swapped for a marker between runs (context_edit), never lost;
- *   - recall storage: the session file, reached by entry id through `recall`;
+ *     plus recent turns and compressed tool output;
+ *   - arrival compression: stores an outgoing view alongside the original tool output;
+ *   - recall storage: the session file, searched and retrieved through `recall`;
  *   - consolidation: the observer, reflector with observation pruning, and background working-context curator;
- *   - compaction: the backstop for what eviction cannot shrink;
+ *   - compaction: drops old turns once the covered context reaches the configured threshold;
  *   - request guard: a per-request safety net for provider size limits (off unless configured).
  */
 export default function piAmnesia(pi: ExtensionAPI) {
@@ -35,12 +37,14 @@ export default function piAmnesia(pi: ExtensionAPI) {
 	});
 	registerCompactionTrigger(pi, runtime);
 	registerCompactionHook(pi, runtime);
-	registerEvictionHook(pi, runtime);
+	registerArrivalCompressionHook(pi, runtime, guardStore);
 	registerGuardHook(pi, runtime, guardStore);
 	registerWorkingContextHook(pi);
+	registerMemoryPressureHook(pi, runtime);
 
 	registerStatusCommand(pi, runtime);
 	registerViewCommand(pi, runtime);
 	registerRecallTool(pi, guardStore);
+	registerArchiveTools(pi);
 	registerWorkingContextTool(pi);
 }

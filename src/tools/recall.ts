@@ -601,7 +601,7 @@ export function createRecallTool(store: Store) {
 		label: "Recall memory evidence",
 		description:
 			"Recover evidence by id or search original session text with query. Search takes a literal, case-insensitive phrase and returns up to ten matching entry ids and line numbers. " +
-			"A 12-character memory id returns an observation or reflection with its evidence. An 8-character session entry id returns original text. A 10-character context-guard id returns text that was hidden. " +
+			"A 12-character memory id returns an observation or reflection with its evidence. An 8-character session entry id returns original text. A 10-character text id returns the full output behind a [compressed …] arrival marker or a context-guard cut. " +
 			'For 8- and 10-character ids, use lines ("120-200", "120-") or grep to select text. Continue a paged result by repeating the call with its offset.',
 		promptSnippet:
 			"Use recall with an id to recover exact evidence, or query to find original text on this session branch.",
@@ -610,7 +610,7 @@ export function createRecallTool(store: Store) {
 			"Use recall when you need exact wording, rationale, file paths, commands, errors, commits, user constraints, or provenance behind a remembered claim.",
 			"Use recall when a broad reflection is relevant but you need its supporting observations or raw sources to continue safely.",
 			"Use recall when the user asks why you believe something, what supports a memory, or what was decided earlier.",
-			"An [amnesia …] marker already lists what the evicted output showed; recall its id only when you need the exact output, and prefer grep or lines over the whole text.",
+			"A [compressed …] or legacy [amnesia …] marker summarizes hidden output; recall its id only when you need exact lines, and prefer grep or lines over the whole text.",
 			"If a summary or marker says text is hidden and the user asks about something you don't see, search it with recall (grep) before answering that you don't know.",
 			"When you lack an id, use query with a distinctive literal phrase, path, command, or error. Search hits are historical evidence. Check their context before acting.",
 		],
@@ -618,7 +618,7 @@ export function createRecallTool(store: Store) {
 			id: Type.Optional(
 				Type.String({
 					description:
-						"An id from memory, an eviction or guard marker, or a previous recall result. Supply either id or query.",
+						"An id from memory, a [compressed …] or guard marker, a legacy eviction marker, or a previous recall result. Supply either id or query.",
 				}),
 			),
 			query: Type.Optional(

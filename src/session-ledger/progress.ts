@@ -15,8 +15,15 @@ import {
 
 const SOURCE_ENTRY_TYPES = new Set(["message", "custom_message", "branch_summary"]);
 
+/** Internal Amnesia `custom_message` entries (such as compaction pressure warnings) are not user/session source turns. */
+export function isAmnesiaInternalMessage(entry: Pick<Entry, "type" | "customType">): boolean {
+	return (
+		entry.type === "custom_message" && typeof entry.customType === "string" && entry.customType.startsWith("amnesia.")
+	);
+}
+
 export function isSourceEntry(entry: Entry): boolean {
-	return SOURCE_ENTRY_TYPES.has(entry.type);
+	return SOURCE_ENTRY_TYPES.has(entry.type) && !isAmnesiaInternalMessage(entry);
 }
 
 export function entryIndexById(entries: Entry[]): Map<string, number> {
