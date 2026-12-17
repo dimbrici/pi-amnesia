@@ -47,6 +47,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: node scripts/prepare-dist.mjs --in-place
       - name: Inspect publishable package
         run: |
           package_json="$(npm pack --ignore-scripts --dry-run --json)"
@@ -55,10 +56,14 @@ jobs:
           import { readFileSync } from "node:fs";
 
           const [pack] = JSON.parse(readFileSync("package-dry-run.json", "utf8"));
+          const pkg = JSON.parse(readFileSync("package.json", "utf8"));
           const files = new Set(pack.files.map((file) => file.path));
           const fail = (message) => { throw new Error(message); };
-          for (const required of ["package.json", "README.md", "LICENSE"]) {
+          for (const required of ["package.json", "README.md", "LICENSE", "dist/index.ts"]) {
             if (!files.has(required)) fail(`Package is missing ${required}.`);
+          }
+          if (!pkg.pi?.extensions?.includes("./dist/index.ts")) {
+            fail("Published package.json must point pi.extensions at ./dist/index.ts.");
           }
           if (![...files].some((file) => file.startsWith("src/"))) fail("Package is missing source files.");
           for (const file of files) {
@@ -104,6 +109,8 @@ jobs:
             throw new Error(`npm ${npmVersion} is below the required 11.5.1.`);
           }
           NODE
+      - run: npm ci
+      - run: node scripts/prepare-dist.mjs --in-place
       - name: Pack and publish exact artifact
         env:
           PACKAGE_NAME: pi-amnesia
