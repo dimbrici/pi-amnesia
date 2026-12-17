@@ -36,9 +36,11 @@ cleanup enabled.
 
 ## Project checks
 
-Local hooks retain Biome, secretlint, typecheck, the extension build, commitlint,
-and the application tests. When a pre-commit check changes a file, review and
-stage its changes before retrying the commit. This includes rebuilt `dist/` output.
+Local hooks retain Biome, secretlint, typecheck, commitlint, and the application
+tests. When a pre-commit check changes a file, review and stage its changes
+before retrying the commit. `dist/` is git-ignored; CI verifies `npm run build`
+on pull requests and publishes the prebuilt bundle to the `build/dist` branch on
+pushes to `main`.
 
 ```sh
 pre-commit run --all-files

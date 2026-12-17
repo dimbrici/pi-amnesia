@@ -31,10 +31,12 @@ must be byte-for-byte unchanged (covered by `tests/runtime.test.ts` and `tests/c
 
 ## Prebuilt extension entry
 
-`pi.extensions` loads the committed prebuilt module at `dist/index.ts`, so `src/` edits need
-`npm run build` before committing; CI rebuilds the module and fails when `dist/` is stale (a base
-branch that moved and changed `src/` also needs a merge + rebuild). Keep the output's `.ts`
-extension and the host packages external — `scripts/build.js` explains why.
+`dist/` is git-ignored on `main` (`package.json` points `pi.extensions` at `./src/index.ts` so local
+checkouts and bare git installs work without a build step). `.github/workflows/build-dist.yml` runs
+`scripts/prepare-dist.mjs --out` on pushes to `main` to publish the prebuilt `dist/index.ts` module
+to the `build/dist` branch (`pi install git:github.com/dimbrici/pi-amnesia@build/dist`), and
+`.github/workflows/npm-publish.yml` runs `scripts/prepare-dist.mjs --in-place` before `npm pack`.
+Keep the output's `.ts` extension and the host packages external — `scripts/build.js` explains why.
 
 ## Reflector pruning
 

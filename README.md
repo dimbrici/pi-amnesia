@@ -61,8 +61,10 @@ Use `recall` with `query` to find an exact phrase without an id. A query like `{
 ## Install
 
 ```bash
-pi install git:github.com/dimbrici/pi-amnesia
+pi install git:github.com/dimbrici/pi-amnesia@build/dist
 ```
+
+The `build/dist` branch is rebuilt automatically by CI on every push to `main` with a single bundled `dist/index.ts` for fast startup. Installing `git:github.com/dimbrici/pi-amnesia` without `@build/dist` also works directly from `src/index.ts`.
 
 Remove `pi-observational-memory` first: both register a `recall` tool and compaction hooks. Ledger entries use the `amnesia.*` prefix (`amnesia.observations.recorded`, `amnesia.reflections.recorded`, `amnesia.reflections.superseded`, `amnesia.observations.dropped`, `amnesia.working_context.updated`, `amnesia.folded`).
 
@@ -104,7 +106,7 @@ Commands: `/amnesia:view [full]`, `/amnesia:status`.
 npm install
 npm test          # vitest
 npm run typecheck
-npm run build     # rebuild dist/index.ts, which pi loads; CI fails when it is stale
+npm run build     # build local dist/index.ts (ignored by git; CI publishes it to build/dist)
 ```
 
 The guard under `src/guard/` is ported as-is from yet-another-harness and is not typed yet (`// @ts-nocheck`); its behaviour is pinned by `tests/guard-*.test.ts`.

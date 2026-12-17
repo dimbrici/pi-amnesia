@@ -1,0 +1,60 @@
+name: Build dist branch
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-dist
+  cancel-in-progress: false
+
+jobs:
+  build-dist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Prepare prebuilt package
+        run: node scripts/prepare-dist.mjs --out "$RUNNER_TEMP/pi-amnesia-dist"
+      - name: Publish to build/dist branch
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          DIST_DIR: ${{ runner.temp }}/pi-amnesia-dist
+          WORK_DIR: ${{ runner.temp }}/pi-amnesia-dist-worktree
+        run: |
+          set -euo pipefail
+          rm -rf "$WORK_DIR"
+          if git ls-remote --exit-code --heads origin build/dist >/dev/null 2>&1; then
+            git fetch --depth=1 origin build/dist:refs/heads/build/dist
+            git worktree add "$WORK_DIR" build/dist
+          else
+            git worktree add --detach "$WORK_DIR"
+            git -C "$WORK_DIR" checkout --orphan build/dist
+          fi
+
+          trap 'git worktree remove --force "$WORK_DIR" >/dev/null 2>&1 || true' EXIT
+
+          git -C "$WORK_DIR" config user.name "github-actions[bot]"
+          git -C "$WORK_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git -C "$WORK_DIR" rm -rf --ignore-unmatch .
+          cp -R "$DIST_DIR"/. "$WORK_DIR"/
+          git -C "$WORK_DIR" add -A
+
+          if git -C "$WORK_DIR" diff --cached --quiet; then
+            echo "build/dist is already up to date for ${SOURCE_SHA:0:7}."
+            exit 0
+          fi
+
+          git -C "$WORK_DIR" commit -m "chore(dist): build for ${SOURCE_SHA:0:7}"
+          git -C "$WORK_DIR" push origin HEAD:refs/heads/build/dist

@@ -31,7 +31,6 @@ jobs:
             npx biome ci --changed --since="$BASE" --no-errors-on-unmatched
           fi
       - run: npm run build
-      - run: git diff --exit-code -- dist
       - run: npm run typecheck
       - run: npm test
 

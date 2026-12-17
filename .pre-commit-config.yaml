@@ -30,13 +30,6 @@ repos:
         files: '\.ts$'
         pass_filenames: false
         stages: [pre-commit]
-      - id: build
-        name: Rebuild extension
-        entry: npm run --silent build
-        language: system
-        files: '^src/.*\.ts$'
-        pass_filenames: false
-        stages: [pre-commit]
       - id: commitlint
         name: Conventional Commit
         entry: npx commitlint --edit
