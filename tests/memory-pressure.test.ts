@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
 import { DEFAULTS } from "../src/config.js";
+import { stripPreCompactionPressureWarnings } from "../src/hooks/memory-pressure-hook.js";
 import piAmnesia from "../src/index.js";
 import { Runtime } from "../src/runtime.js";
 import { serializeSourceAddressedBranchEntries } from "../src/serialize.js";
@@ -57,7 +58,7 @@ function prepare(
 	return { session, startRun, user };
 }
 
-it("warns once at the default threshold and rearms only once the prior warning is compacted away", () => {
+it("warns once per compaction cycle, strips retained pre-compaction warnings, and rearms after compaction", () => {
 	const { session, startRun, user } = prepare();
 	const first = user(292);
 	expect(startRun()).toBeUndefined();
@@ -65,14 +66,30 @@ it("warns once at the default threshold and rearms only once the prior warning i
 	expect(startRun()).toContain("compaction is approaching");
 	expect(startRun()).toBeUndefined();
 
-	// If compaction retains the earlier warning (firstKeptEntryId <= warning), do not emit a duplicate.
+	// Even when compaction retains the turn containing the earlier warning (firstKeptEntryId <= warning),
+	// outgoing context strips the stale pre-compaction warning and the hook rearms for the new cycle.
 	session.appendCompaction("Previous context", first, 100);
+	const branchAfterCut = session.getBranch() as Entry[];
+	const projectedMessages = session.buildSessionProjection().messages as Array<{
+		role?: unknown;
+		customType?: unknown;
+	}>;
+	expect(projectedMessages.some((m) => m.role === "custom" && m.customType === WARNING)).toBe(true);
+	const stripped = stripPreCompactionPressureWarnings(projectedMessages, branchAfterCut);
+	expect(stripped.some((m) => m.role === "custom" && m.customType === WARNING)).toBe(false);
+
+	// The new cycle warns again once post-compaction progress crosses the threshold, then dedupes.
+	expect(startRun()).toContain("compaction is approaching");
 	expect(startRun()).toBeUndefined();
 
-	// Once a later compaction drops the earlier warning before firstKeptEntryId, the hook rearms.
-	const cut = user(300);
-	session.appendCompaction("Later context", cut, 100);
-	expect(startRun()).toContain("compaction is approaching");
+	// Stripping still preserves the new post-compaction warning while dropping only the stale pre-cut one.
+	const branchWithNewWarning = session.getBranch() as Entry[];
+	const projectedWithBoth = session.buildSessionProjection().messages as Array<{
+		role?: unknown;
+		customType?: unknown;
+	}>;
+	const strippedWithNew = stripPreCompactionPressureWarnings(projectedWithBoth, branchWithNewWarning);
+	expect(strippedWithNew.filter((m) => m.role === "custom" && m.customType === WARNING)).toHaveLength(1);
 });
 
 it("uses the configured fraction of the resolved ratio-mode threshold", () => {
