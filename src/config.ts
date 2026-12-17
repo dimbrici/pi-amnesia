@@ -31,6 +31,8 @@ export interface ConfiguredModel {
 export type CompactAfterTokensMode = "calibrated" | "ratio";
 
 export interface Config {
+	/** Compress new tool output above this estimated text-token size; 0 disables new plans. */
+	arrivalCompressAfterTokens: number;
 	observeAfterTokens: number;
 	reflectAfterTokens: number;
 	/**
@@ -107,16 +109,6 @@ export interface Config {
 	fallbackModel?: ConfiguredModel;
 	showWorkerNotifications: boolean;
 	passive: boolean;
-	/** Replace observed tool output in context with recall markers (MemGPT-style eviction). */
-	evict: boolean;
-	/** High watermark: evict when in-context source passes this many estimated tokens. */
-	evictAboveTokens: number;
-	/** Low watermark: evict down to this many estimated tokens. Must be below evictAboveTokens. */
-	evictTargetTokens: number;
-	/** Tool results under this many estimated tokens are never evicted. */
-	evictMinTokens: number;
-	/** The newest user turns left untouched by eviction. */
-	evictProtectTurns: number;
 	/**
 	 * Request-time safety net (the context guard): serialized message characters each request is
 	 * shrunk to. 0 turns it off. PI_REQUEST_GUARD_TARGET_CHARS overrides it.
@@ -133,6 +125,7 @@ export interface Config {
 }
 
 export const DEFAULTS: Config = {
+	arrivalCompressAfterTokens: 10_000,
 	observeAfterTokens: 10_000,
 	reflectAfterTokens: 20_000,
 	compactAfterTokens: 81_000,
@@ -146,11 +139,6 @@ export const DEFAULTS: Config = {
 	consolidateWhenIdle: false,
 	showWorkerNotifications: true,
 	passive: false,
-	evict: true,
-	evictAboveTokens: 60_000,
-	evictTargetTokens: 45_000,
-	evictMinTokens: 500,
-	evictProtectTurns: 2,
 	guardTargetChars: 0,
 	debugLog: false,
 	piAutoCompactionEnabled: true,
@@ -377,14 +365,15 @@ const POSITIVE_INTEGER_KEYS = [
 	"observationsPoolTargetTokens",
 	"agentMaxTurns",
 	"agentMaxTokens",
-	"evictAboveTokens",
-	"evictTargetTokens",
-	"evictMinTokens",
 ] as const;
 
-const NON_NEGATIVE_INTEGER_KEYS = ["compactionCatchUpMaxChunks", "evictProtectTurns", "guardTargetChars"] as const;
+const NON_NEGATIVE_INTEGER_KEYS = [
+	"arrivalCompressAfterTokens",
+	"compactionCatchUpMaxChunks",
+	"guardTargetChars",
+] as const;
 
-const BOOLEAN_KEYS = ["consolidateWhenIdle", "showWorkerNotifications", "passive", "evict", "debugLog"] as const;
+const BOOLEAN_KEYS = ["consolidateWhenIdle", "showWorkerNotifications", "passive", "debugLog"] as const;
 
 function copyPositiveIntegers(value: Record<string, unknown>, target: Partial<Config>): void {
 	for (const key of POSITIVE_INTEGER_KEYS) {
@@ -489,12 +478,8 @@ export function loadConfig(cwd: string, env: NodeJS.ProcessEnv = process.env): C
 	const piAutoCompactionEnabled =
 		readPiCompactionEnabled(projectPath) ?? readPiCompactionEnabled(globalPath) ?? DEFAULTS.piAutoCompactionEnabled;
 
-	// An inverted watermark pair would evict on every turn: fall back to the defaults.
-	const watermarksValid = merged.evictTargetTokens < merged.evictAboveTokens;
 	return {
 		...merged,
-		evictAboveTokens: watermarksValid ? merged.evictAboveTokens : DEFAULTS.evictAboveTokens,
-		evictTargetTokens: watermarksValid ? merged.evictTargetTokens : DEFAULTS.evictTargetTokens,
 		observationsPoolTargetTokens: target,
 		piAutoCompactionEnabled,
 	};

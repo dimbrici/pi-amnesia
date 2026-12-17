@@ -2,35 +2,24 @@
 
 MemGPT-style memory for [pi](https://pi.dev). The agent can recover old tool output and conversation text by id or by searching the current session branch.
 
-pi-amnesia is a fork of [pi-observational-memory](https://github.com/elpapi42/pi-observational-memory) (observer, reflector, dropper, compaction rendering) with the request guard from [yet-another-harness](https://github.com/dimbrici/yet-another-harness) folded in, plus one new piece: **eviction**.
+pi-amnesia is a fork of [pi-observational-memory](https://github.com/elpapi42/pi-observational-memory) (observer, reflector, dropper, compaction rendering) with the request guard from [yet-another-harness](https://github.com/dimbrici/yet-another-harness) folded in, plus reversible tool-output compression.
 
 ## How it works
 
-| MemGPT tier     | pi-amnesia                                                                                                                                                 |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Working context | Four persistent system-prompt blocks (`project`, `user`, `task`, and model-only `notes`) plus recent turns and eviction markers                            |
-| Eviction        | Between agent runs, observed tool output is replaced in context by an `[amnesia …]` marker (a pi `context_edit` entry). The session file is never changed. |
-| Recall storage  | Search the original session text with `query` or retrieve an entry by `id` with `lines`, `grep`, and `offset`.                                             |
-| Consolidation   | Observer, reflector with observation pruning, and background working-context curator                                                                       |
-| Backstop        | Compaction, counted on what is still in context, so eviction keeps sessions under it                                                                       |
-| Safety net      | The request guard (off by default) for providers with a hard body size limit                                                                               |
+| MemGPT tier     | pi-amnesia                                                                                                                             |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Working context | Four persistent system-prompt blocks (`project`, `user`, `task`, and model-only `notes`) plus recent turns and compressed tool results |
+| Compression     | Large output is compressed before the first model request. The session keeps the original.                                             |
+| Recall storage  | Search the original session text with `query` or retrieve an entry by `id` with `lines`, `grep`, and `offset`.                         |
+| Consolidation   | Observer, reflector with observation pruning, and background working-context curator                                                   |
+| Backstop        | Pi compaction with a bounded summary from the memory ledger                                                                            |
+| Safety net      | The request guard (off by default) for providers with a hard body size limit                                                           |
 
-An evicted tool result looks like this to the model:
+### Large tool results
 
-```text
-[amnesia read output evicted: 412 lines, 18233 chars · recall id=3f9a1c2e]
-What it showed:
-- [a1b2c3d4e5f6] src/parser.ts exports parse(); it throws on empty input
-Also covered by: 0c9d8e7f6a5b
-```
+Amnesia compresses eligible tool results before the model first sees them. The original remains in the session for `recall` by id or phrase. Subsequent requests replay the same compressed text, including after reload. Fresh `read` and `recall` results stay intact. Codemode scripts receive their nested results before Amnesia considers compressing the outer result.
 
-### Eviction rules
-
-- **Only observed output.** An entry is evictable only behind the observer's coverage marker, so whatever it showed already lives in an observation.
-- **Only tool results.** Replacing an assistant entry would drop its tool calls and orphan their results. User messages are never evicted.
-- **Only between runs.** Edits are appended at `agent_before_settle`, so no signed thinking of a running turn depends on the bytes they change. Signed thinking in finished turns after the first marker is stripped from requests, deterministically.
-- **Watermarks.** Nothing happens until in-context source passes `evictAboveTokens`; then the oldest large outputs go, in one batch, down to `evictTargetTokens`. The prompt prefix changes in rare jumps, so the cache holds.
-- **Never revisited.** An entry that already has an edit is left alone, and the newest `evictProtectTurns` user turns are never touched.
+Old sessions can still contain `[amnesia …]` eviction markers. The old between-run eviction cycle no longer creates new ones.
 
 ### Working-context blocks
 
@@ -56,7 +45,7 @@ Use `recall` with `query` to find an exact phrase without an id. A query like `{
 | ------------ | --------------------------------------- | -------------------------------------------------- |
 | 12 hex chars | compacted memory, `/amnesia:view`       | the observation or reflection with its evidence    |
 | 8 hex chars  | a search result or `[amnesia …]` marker | original entry text (`lines`, `grep`, `offset`)    |
-| 10 hex chars | a request-guard marker                  | the text the guard cut (`lines`, `grep`, `offset`) |
+| 10 hex chars | a compression or request-guard marker   | the original tool text (`lines`, `grep`, `offset`) |
 
 ## Install
 
@@ -68,7 +57,7 @@ The `build/dist` branch is rebuilt automatically by CI on every push to `main` w
 
 Remove `pi-observational-memory` first: both register a `recall` tool and compaction hooks. Ledger entries use the `amnesia.*` prefix (`amnesia.observations.recorded`, `amnesia.reflections.recorded`, `amnesia.reflections.superseded`, `amnesia.observations.dropped`, `amnesia.working_context.updated`, `amnesia.folded`).
 
-Requires pi 0.87 or newer (`context_edit` entries and the `agent_before_settle` boundary); developed and tested against pi 1.8.
+Developed and tested against Pi 1.8.
 
 ## Settings
 
@@ -77,24 +66,16 @@ In `~/.pi/agent/settings.json` or `.pi/settings.json`, under `"pi-amnesia"`. The
 ```json
 {
 	"pi-amnesia": {
-		"evict": true,
-		"evictAboveTokens": 60000,
-		"evictTargetTokens": 45000,
-		"evictMinTokens": 500,
-		"evictProtectTurns": 2,
+		"arrivalCompressAfterTokens": 10000,
 		"guardTargetChars": 0
 	}
 }
 ```
 
-| Key                 | Default | Meaning                                                                                                                         |
-| ------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `evict`             | `true`  | Turn eviction on or off                                                                                                         |
-| `evictAboveTokens`  | 60000   | High watermark (estimated in-context source tokens)                                                                             |
-| `evictTargetTokens` | 45000   | Low watermark; must be below the high one                                                                                       |
-| `evictMinTokens`    | 500     | Tool results smaller than this stay                                                                                             |
-| `evictProtectTurns` | 2       | Newest user turns never evicted                                                                                                 |
-| `guardTargetChars`  | 0 (off) | Request guard target in serialized characters. `PI_REQUEST_GUARD_TARGET_CHARS` overrides it. Use 150000 for api.commandcode.ai. |
+| Key                          | Default | Meaning                                                                                                                         |
+| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `arrivalCompressAfterTokens` | 10000   | Estimated text tokens above which to compress a new result. Set `0` to stop recording new plans.                                |
+| `guardTargetChars`           | 0 (off) | Request guard target in serialized characters. `PI_REQUEST_GUARD_TARGET_CHARS` overrides it. Use 150000 for api.commandcode.ai. |
 
 See [configuration](docs/configuration.md) for memory settings such as `observeAfterTokens`, `reflectAfterTokens`, `compactAfterTokens`, pool budgets, and model selection. `PI_AMNESIA_PASSIVE` replaces `PI_OBSERVATIONAL_MEMORY_PASSIVE` (both are read).
 
