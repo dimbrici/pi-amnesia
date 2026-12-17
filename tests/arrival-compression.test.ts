@@ -167,6 +167,54 @@ describe("arrival plans", () => {
 		expect(planArrivalCompression(resultMessage(original), 10_000)).toBeUndefined();
 	});
 
+	it("keeps collapsed error runs deduplicated, puts the recall marker at the end, and does not misfire on JSON", () => {
+		const repeatedErrors = Array.from({ length: 500 }, () => "ERROR E-999: repeated transient timeout").join("\n");
+		const logText = `${output}\n${repeatedErrors}\n${output}`;
+		const logPlan = planArrivalCompression(resultMessage(logText), 10_000);
+		expect(logPlan).toBeDefined();
+		const summary = logPlan?.blocks[0].text ?? "";
+		expect(summary).toContain("ERROR E-999: repeated transient timeout  (×500)");
+		expect(summary).not.toContain("Additional diagnostics:");
+		expect(summary.trimEnd().endsWith(`recall id=${hashId(logText)}]`)).toBe(true);
+
+		const jsonBody = JSON.stringify(
+			Array.from({ length: 800 }, (_, i) => ({ id: i, status: "ok", error: null, warning: null })),
+			null,
+			2,
+		);
+		const jsonPlan = planArrivalCompression(resultMessage(jsonBody), 10_000);
+		expect(jsonPlan).toBeDefined();
+		expect(jsonPlan?.blocks[0].text).not.toContain("Additional diagnostics:");
+		expect(jsonPlan?.blocks[0].text.trimEnd().endsWith(`recall id=${hashId(jsonBody)}]`)).toBe(true);
+	});
+
+	it("shares guardStore so guard-hook never double-compresses arrival output and recall resolves in O(1)", async () => {
+		const store = new Store();
+		const message = resultMessage();
+		const plan = planArrivalCompression(message, 10_000, store);
+		expect(plan).toBeDefined();
+		const compressed = plan?.blocks[0].text ?? "";
+		expect(store.isForm("out", compressed)).toBe(true);
+		expect(store.original(hashId(output))).toBe(output);
+
+		// Running through extension hooks with guardTargetChars > 0 must not produce a second compressed marker.
+		const { session, emit } = harness(undefined, { guardTargetChars: 8_000 });
+		const m1 = resultMessage(output, "bash", "c1");
+		await emit("message_end", { type: "message_end", message: m1 });
+		session.appendMessage(m1);
+		for (let i = 0; i < 6; i++) {
+			session.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: `tail ${i}` }],
+				timestamp: i + 2,
+			} as never);
+		}
+		const projected = await emit("context", { messages: structuredClone(session.buildSessionProjection().messages) });
+		const text = toolText(projected.messages[0]);
+		expect(text).toContain(`recall id=${hashId(output)}`);
+		expect(text.match(/recall id=/g)?.length).toBe(1);
+	});
+
 	it("preserves images, assistant tool calls, signed thinking, metadata, and the original objects", () => {
 		const tool = {
 			...resultMessage(),

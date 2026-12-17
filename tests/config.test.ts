@@ -9,7 +9,7 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
 	getAgentDir: () => mock.agentDir,
 }));
 
-import { DEFAULTS, loadConfig, readEnvConfig, resolveCompactAfterTokens } from "../src/config.js";
+import { type Config, DEFAULTS, loadConfig, readEnvConfig, resolveCompactAfterTokens } from "../src/config.js";
 
 function writeJson(path: string, value: unknown) {
 	mkdirSync(join(path, ".."), { recursive: true });
@@ -50,11 +50,6 @@ describe("V3 config", () => {
 			consolidateWhenIdle: false,
 			showWorkerNotifications: true,
 			passive: false,
-			evict: true,
-			evictAboveTokens: 60000,
-			evictTargetTokens: 45000,
-			evictMinTokens: 500,
-			evictProtectTurns: 2,
 			guardTargetChars: 0,
 			debugLog: false,
 			piAutoCompactionEnabled: true,
@@ -67,32 +62,19 @@ describe("V3 config", () => {
 			"observational-memory": { observeAfterTokens: 11 },
 			"pi-amnesia": {
 				observeAfterTokens: 22,
-				evictAboveTokens: 90000,
-				evictTargetTokens: 70000,
-				evictProtectTurns: 0,
+				arrivalCompressAfterTokens: 0,
 				guardTargetChars: 150000,
-				evict: false,
 			},
 		});
 		const config = loadConfig(cwd, {});
 		expect(config.observeAfterTokens).toBe(22);
-		expect(config.evict).toBe(false);
-		expect(config.evictAboveTokens).toBe(90000);
-		expect(config.evictTargetTokens).toBe(70000);
-		expect(config.evictProtectTurns).toBe(0);
+		expect(config.arrivalCompressAfterTokens).toBe(0);
 		expect(config.guardTargetChars).toBe(150000);
 	});
 
 	it("falls back to the legacy observational-memory key when pi-amnesia is absent", () => {
 		writeJson(join(agentDir, "settings.json"), { "observational-memory": { observeAfterTokens: 11 } });
 		expect(loadConfig(cwd, {}).observeAfterTokens).toBe(11);
-	});
-
-	it("resets an inverted eviction watermark pair to the defaults", () => {
-		writeJson(join(agentDir, "settings.json"), { "pi-amnesia": { evictAboveTokens: 30000, evictTargetTokens: 40000 } });
-		const config = loadConfig(cwd, {});
-		expect(config.evictAboveTokens).toBe(DEFAULTS.evictAboveTokens);
-		expect(config.evictTargetTokens).toBe(DEFAULTS.evictTargetTokens);
 	});
 
 	it("lets PI_REQUEST_GUARD_TARGET_CHARS override guardTargetChars, including 0", () => {
@@ -329,12 +311,12 @@ describe("V3 config", () => {
 
 	describe("resolveCompactAfterTokens", () => {
 		it("returns the calibrated value in calibrated mode", () => {
-			const config = { ...DEFAULTS, compactAfterTokensMode: "calibrated", compactAfterTokens: 81000 } as any;
+			const config = { ...DEFAULTS, compactAfterTokensMode: "calibrated", compactAfterTokens: 81000 } as Config;
 			expect(resolveCompactAfterTokens(config, 1_000_000)).toBe(81000);
 		});
 
 		it("returns calibrated value regardless of context window in calibrated mode", () => {
-			const config = { ...DEFAULTS, compactAfterTokensMode: "calibrated", compactAfterTokens: 81000 } as any;
+			const config = { ...DEFAULTS, compactAfterTokensMode: "calibrated", compactAfterTokens: 81000 } as Config;
 			expect(resolveCompactAfterTokens(config, undefined)).toBe(81000);
 			expect(resolveCompactAfterTokens(config, 0)).toBe(81000);
 		});
@@ -345,7 +327,7 @@ describe("V3 config", () => {
 				compactAfterTokensMode: "ratio",
 				compactAfterTokensRatio: 0.5,
 				compactAfterTokens: 81000,
-			} as any;
+			} as Config;
 			expect(resolveCompactAfterTokens(config, 1_000_000)).toBe(500_000);
 			expect(resolveCompactAfterTokens(config, 200_000)).toBe(100_000);
 		});
@@ -356,7 +338,7 @@ describe("V3 config", () => {
 				compactAfterTokensMode: "ratio",
 				compactAfterTokensRatio: 0.5,
 				compactAfterTokens: 81000,
-			} as any;
+			} as Config;
 			expect(resolveCompactAfterTokens(config, 3)).toBe(1);
 			expect(resolveCompactAfterTokens(config, 1)).toBe(1);
 		});
@@ -367,7 +349,7 @@ describe("V3 config", () => {
 				compactAfterTokensMode: "ratio",
 				compactAfterTokensRatio: 0.5,
 				compactAfterTokens: 81000,
-			} as any;
+			} as Config;
 			expect(resolveCompactAfterTokens(config, undefined)).toBe(81000);
 			expect(resolveCompactAfterTokens(config, 0)).toBe(81000);
 			expect(resolveCompactAfterTokens(config, -1)).toBe(81000);

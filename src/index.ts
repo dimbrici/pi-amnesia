@@ -35,7 +35,7 @@ export default function piAmnesia(pi: ExtensionAPI) {
 	});
 	registerCompactionTrigger(pi, runtime);
 	registerCompactionHook(pi, runtime);
-	registerArrivalCompressionHook(pi, runtime);
+	registerArrivalCompressionHook(pi, runtime, guardStore);
 	registerGuardHook(pi, runtime, guardStore);
 	registerWorkingContextHook(pi);
 

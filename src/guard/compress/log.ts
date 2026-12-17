@@ -37,8 +37,8 @@ function emitCollapsed(lines, from, to, out) {
 	}
 }
 
-/** Indices of the error lines and of CONTEXT_LINES around each, ascending. Capped to the first and last ERROR_KEEP when over ERROR_CAP. */
-function errorContext(lines) {
+/** Indices of the error lines and of CONTEXT_LINES around each, ascending. Capped to the first and last ERROR_KEEP when over ERROR_CAP unless capErrors is false. */
+function errorContext(lines, capErrors = true) {
 	const n = lines.length;
 	const errorSet = new Set();
 	for (let i = 0; i < n; i++) {
@@ -48,7 +48,9 @@ function errorContext(lines) {
 		for (let j = from; j <= to; j++) errorSet.add(j);
 	}
 	const sorted = [...errorSet].sort((a, b) => a - b);
-	return sorted.length > ERROR_CAP ? [...sorted.slice(0, ERROR_KEEP), ...sorted.slice(-ERROR_KEEP)] : sorted;
+	return capErrors && sorted.length > ERROR_CAP
+		? [...sorted.slice(0, ERROR_KEEP), ...sorted.slice(-ERROR_KEEP)]
+		: sorted;
 }
 
 /** Ascending indices of every line to keep: the error context, the head and the tail. */
@@ -79,8 +81,8 @@ function emitRegions(lines, order) {
 	return out;
 }
 
-export function compress(text) {
+export function compress(text, { capErrors = true } = {}) {
 	const lines = text.split("\n");
 	if (lines.length < MIN_LINES) return text;
-	return emitRegions(lines, keptLines(lines.length, errorContext(lines))).join("\n");
+	return emitRegions(lines, keptLines(lines.length, errorContext(lines, capErrors))).join("\n");
 }

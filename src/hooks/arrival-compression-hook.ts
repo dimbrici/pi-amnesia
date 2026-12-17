@@ -6,15 +6,16 @@ import {
 	projectArrivalCompression,
 } from "../compression/arrival.js";
 import { debugLog } from "../debug-log.js";
+import type { Store } from "../guard/store.js";
 import type { Runtime } from "../runtime.js";
 import type { Entry } from "../session-ledger/index.js";
 
-export function registerArrivalCompressionHook(pi: ExtensionAPI, runtime: Runtime): void {
+export function registerArrivalCompressionHook(pi: ExtensionAPI, runtime: Runtime, store?: Store): void {
 	pi.on("message_end", (event, ctx) => {
 		if (event.message.role !== "toolResult") return;
 		runtime.ensureConfig(ctx.cwd);
 		if (runtime.config.passive) return;
-		const plan = planArrivalCompression(event.message, runtime.config.arrivalCompressAfterTokens);
+		const plan = planArrivalCompression(event.message, runtime.config.arrivalCompressAfterTokens, store);
 		if (!plan) return;
 		const entries = ctx.sessionManager.getBranch() as Entry[];
 		if (
@@ -29,7 +30,7 @@ export function registerArrivalCompressionHook(pi: ExtensionAPI, runtime: Runtim
 		}
 	});
 	pi.on("context", (event, ctx) => {
-		const messages = projectArrivalCompression(event.messages, ctx.sessionManager.getBranch() as Entry[]);
+		const messages = projectArrivalCompression(event.messages, ctx.sessionManager.getBranch() as Entry[], store);
 		return messages === event.messages ? undefined : { messages };
 	});
 }

@@ -81,19 +81,12 @@ export function editedEntryTokens(entry: Entry, edits: Map<string, EditReplaceme
 	return replacement ? estimateStringTokens(textOfContent(replacement.content)) : 0;
 }
 
-/**
- * Observed source tokens since the last compaction, counted after context edits and arrival compression. With eviction on,
- * this is what the proactive compaction trigger measures: evicted output no longer fills the
- * context, so it must not push the session toward compaction either.
- */
-export function observedContextTokensSinceLastCompaction(entries: Entry[], includeLegacyEdits = true): number {
-	const start = compactionRangeStartIndex(entries);
-	const coverageIndex = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
-	if (coverageIndex < start) return 0;
-	const edits = includeLegacyEdits ? latestEdits(entries) : new Map<string, EditReplacement>();
+function sumContextTokensInRange(entries: Entry[], start: number, end: number): number {
+	if (end < start) return 0;
+	const edits = latestEdits(entries);
 	const plans = indexArrivalPlans(entries);
 	let total = 0;
-	for (let i = start; i <= coverageIndex; i++) {
+	for (let i = start; i <= end; i++) {
 		const entry = entries[i];
 		if (!isSourceEntry(entry)) continue;
 		const message = messageOf(entry);
@@ -104,4 +97,23 @@ export function observedContextTokensSinceLastCompaction(entries: Entry[], inclu
 		total += estimateEntryTokens({ ...entry, message: applyArrivalPlan({ ...message, role: "toolResult" }, plans) });
 	}
 	return total;
+}
+
+/**
+ * Observed source tokens since the last compaction, counted after legacy context edits and
+ * arrival compression. This is what the proactive compaction trigger measures when Pi's
+ * automatic compaction backstops unobserved history.
+ */
+export function observedContextTokensSinceLastCompaction(entries: Entry[]): number {
+	const start = compactionRangeStartIndex(entries);
+	const coverageIndex = latestCoverageIndex(entries, AMNESIA_OBSERVATIONS_RECORDED);
+	return sumContextTokensInRange(entries, start, coverageIndex);
+}
+
+/**
+ * All source tokens since the last compaction, counted after legacy context edits and
+ * arrival compression. Used when Pi's automatic compaction is disabled.
+ */
+export function contextTokensSinceLastCompaction(entries: Entry[]): number {
+	return sumContextTokensInRange(entries, compactionRangeStartIndex(entries), entries.length - 1);
 }

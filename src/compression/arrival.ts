@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
-import { ERROR_RE } from "../guard/compress/log.js";
-import { compressText } from "../guard/guard.js";
-import { Store } from "../guard/store.js";
+import { compress as compressLog, ERROR_RE } from "../guard/compress/log.js";
+import { compressText, marker } from "../guard/guard.js";
+import { route } from "../guard/router.js";
+import { hashId, Store } from "../guard/store.js";
 import type { Entry } from "../session-ledger/index.js";
 import { estimateStringTokens } from "../tokens.js";
 
 export const ARRIVAL_COMPRESSED = "amnesia.output.compressed";
+const KEEP_RATIO = 0.8;
 type TextBlock = { type: "text"; text: string };
 type Block = { type: string; text?: string };
 type ArrivalMessage = {
@@ -28,20 +30,35 @@ function mayCompress(message: ArrivalMessage): boolean {
 	if (message.role !== "toolResult" || !message.toolCallId || !message.toolName) return false;
 	if (message.toolName === "read" || message.toolName === "recall") return false;
 	const nested = message.nestedCalls;
-	return !nested || (nested.complete && !nested.calls.some((call) => call.name === "read" || call.name === "recall"));
+	if (!nested) return true;
+	return (
+		nested.complete &&
+		Array.isArray(nested.calls) &&
+		!nested.calls.some((call) => call?.name === "read" || call?.name === "recall")
+	);
 }
 
-function compressPreservingErrors(text: string, toolName: string): string {
-	const summary = compressText(text, toolName, new Store()) as string;
-	if (summary === text) return text;
-	const kept = new Set(summary.split("\n"));
-	const missing = text.split("\n").filter((line) => ERROR_RE.test(line) && !kept.has(line));
-	const result = missing.length ? `${summary}\nAdditional diagnostics:\n${missing.join("\n")}` : summary;
-	return result.length < text.length * 0.8 ? result : text;
+function compressArrivalText(text: string, toolName: string, store: Store): string {
+	const kind = route(text, toolName) as string;
+	if (kind === "log") {
+		const body = compressLog(text, { capErrors: false }) as string;
+		if (body !== text) {
+			const summary = body + (marker(hashId(text), "log", text.split("\n").length) as string);
+			if (summary.length >= text.length * KEEP_RATIO) return text;
+			store.remember("out", text, summary);
+			return summary;
+		}
+		if (ERROR_RE.test(text)) return text;
+	}
+	return compressText(text, toolName, store) as string;
 }
 
 /** Prepare once before the result's first provider request; the raw session message stays intact. */
-export function planArrivalCompression(message: ArrivalMessage, threshold: number): CompressionPlan | undefined {
+export function planArrivalCompression(
+	message: ArrivalMessage,
+	threshold: number,
+	store: Store = new Store(),
+): CompressionPlan | undefined {
 	if (!(threshold > 0) || !mayCompress(message) || !Array.isArray(message.content)) return undefined;
 	const content = message.content as Block[];
 	const tokens = content.reduce((total, block) => total + (isText(block) ? estimateStringTokens(block.text) : 0), 0);
@@ -49,7 +66,7 @@ export function planArrivalCompression(message: ArrivalMessage, threshold: numbe
 	const blocks: CompressionPlan["blocks"] = [];
 	content.forEach((block, index) => {
 		if (!isText(block)) return;
-		const text = compressPreservingErrors(block.text, message.toolName as string);
+		const text = compressArrivalText(block.text, message.toolName as string, store);
 		if (text !== block.text) blocks.push({ index, originalHash: digest(block.text), text });
 	});
 	return blocks.length
@@ -98,6 +115,7 @@ export function indexArrivalPlans(entries: readonly Entry[]): Map<string, Compre
 export function applyArrivalPlan<T extends { role: string }>(
 	message: T,
 	plans: ReadonlyMap<string, CompressionPlan["blocks"]>,
+	store?: Store,
 ): T {
 	const tool = message as ArrivalMessage;
 	if (tool.role !== "toolResult" || !tool.toolCallId || !tool.toolName || !Array.isArray(tool.content)) return message;
@@ -108,15 +126,20 @@ export function applyArrivalPlan<T extends { role: string }>(
 	for (const { index, originalHash, text } of plan) {
 		const block = original[index];
 		if (!isText(block) || text.length >= block.text.length || digest(block.text) !== originalHash) continue;
+		store?.remember("out", block.text, text);
 		content ??= [...original];
 		content[index] = { ...block, text };
 	}
 	return content ? { ...message, content } : message;
 }
 
-export function projectArrivalCompression<T extends { role: string }>(messages: T[], entries: readonly Entry[]): T[] {
+export function projectArrivalCompression<T extends { role: string }>(
+	messages: T[],
+	entries: readonly Entry[],
+	store?: Store,
+): T[] {
 	const plans = indexArrivalPlans(entries);
 	if (plans.size === 0) return messages;
-	const result = messages.map((message) => applyArrivalPlan(message, plans));
+	const result = messages.map((message) => applyArrivalPlan(message, plans, store));
 	return result.some((message, index) => message !== messages[index]) ? result : messages;
 }

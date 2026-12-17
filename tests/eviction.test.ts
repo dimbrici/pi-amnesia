@@ -7,16 +7,14 @@ import {
 	originalTextOf,
 	toolOutputOf,
 } from "../src/evict/edits.js";
-import { AMNESIA_PREFIX, buildMarker, quotedObservationIds } from "../src/evict/markers.js";
-import { type EvictionOptions, planEvictions } from "../src/evict/plan.js";
+import { AMNESIA_PREFIX } from "../src/evict/markers.js";
 import { dropSignedThinkingAfterMarkers } from "../src/guard/after-edits.js";
 import { hashId, Store } from "../src/guard/store.js";
-import { registerEvictionHook } from "../src/hooks/eviction-hook.js";
 import { registerGuardHook } from "../src/hooks/guard-hook.js";
 import { Runtime } from "../src/runtime.js";
 import type { Entry } from "../src/session-ledger/index.js";
 import { recallText } from "../src/tools/recall-text.js";
-import { compactionEntry, observation, observationsRecordedEntry, type TestEntry } from "./fixtures/session.js";
+import { observation, observationsRecordedEntry, type TestEntry } from "./fixtures/session.js";
 
 const TS = "2026-12-05T02:00:00.000Z";
 
@@ -77,8 +75,6 @@ function contextEdit(
 	};
 }
 
-const options: EvictionOptions = { aboveTokens: 8_000, targetTokens: 6_000, minTokens: 500, protectTurns: 1 };
-
 /** Three old observed tool results (~2.5k tokens each), then an unobserved one in the newest turn. */
 function session(): Entry[] {
 	return [
@@ -108,110 +104,6 @@ function session(): Entry[] {
 	] as Entry[];
 }
 
-describe("planEvictions", () => {
-	it("does nothing under the high watermark", () => {
-		const plan = planEvictions(session(), { ...options, aboveTokens: 1_000_000 });
-		expect(plan.drafts).toEqual([]);
-		expect(plan.reason).toBe("under-watermark");
-	});
-
-	it("evicts the oldest observed tool results first, down to the low watermark", () => {
-		const plan = planEvictions(session(), options);
-		expect(plan.drafts.map((d) => d.targetId)).toEqual(["aaaa0003", "aaaa0005"]);
-		expect(plan.afterTokens).toBeLessThanOrEqual(options.targetTokens);
-		expect(plan.beforeTokens).toBeGreaterThan(options.aboveTokens);
-	});
-
-	it("puts the recall id and the covering observations in the marker", () => {
-		const [first] = planEvictions(session(), options).drafts;
-		const text = first.replacement.content[0].text;
-		expect(text.startsWith(AMNESIA_PREFIX)).toBe(true);
-		expect(text).toContain("recall id=aaaa0003");
-		expect(text).toContain("- [111111111111] x.ts exports compute(); it throws on empty input");
-	});
-
-	it("never evicts unobserved output or the protected newest turn", () => {
-		const plan = planEvictions(session(), { ...options, targetTokens: 0 });
-		const targets = plan.drafts.map((d) => d.targetId);
-		expect(targets).not.toContain("aaaa0010");
-		expect(targets).toEqual(["aaaa0003", "aaaa0005", "aaaa0007"]);
-	});
-
-	it("only evicts tool results, never assistant or user entries", () => {
-		const plan = planEvictions(session(), { ...options, targetTokens: 0, minTokens: 0 });
-		const roles = plan.drafts.map(
-			(d) => (session().find((e) => e.id === d.targetId)?.message as { role: string } | undefined)?.role,
-		);
-		expect(new Set(roles)).toEqual(new Set(["toolResult"]));
-	});
-
-	it("says when output observed with no observation is evicted", () => {
-		const plan = planEvictions(session(), { ...options, targetTokens: 0 });
-		const third = plan.drafts.find((d) => d.targetId === "aaaa0007");
-		expect(third?.replacement.content[0].text).toContain("No observation recorded for this output");
-	});
-
-	it("leaves entries an edit already targets alone and counts them at their edited size", () => {
-		const entries = session();
-		const marker = buildMarker({ entryId: "aaaa0003", toolName: "read", lines: 200, chars: 10_000 }, [], new Set());
-		entries.splice(8, 0, contextEdit("edit-1", "aaaa0003", marker) as Entry);
-		const plan = planEvictions(entries, { ...options, targetTokens: 0 });
-		expect(plan.drafts.map((d) => d.targetId)).toEqual(["aaaa0005", "aaaa0007"]);
-	});
-
-	it("references an observation already quoted by an earlier marker instead of repeating it", () => {
-		const entries = session();
-		const shared = observation("333333333333", {
-			content: "both reads show the same module",
-			sourceEntryIds: ["aaaa0003", "aaaa0007"],
-		});
-		entries[7] = observationsRecordedEntry("om-1", { observations: [shared], coversUpToId: "aaaa0007" }) as Entry;
-		const plan = planEvictions(entries, { ...options, targetTokens: 0 });
-		const texts = plan.drafts.map((d) => d.replacement.content[0].text);
-		expect(texts[0]).toContain("- [333333333333] both reads show the same module");
-		const last = texts[texts.length - 1];
-		expect(last).toContain("Also covered by: 333333333333");
-		expect(quotedObservationIds(last)).toEqual([]);
-	});
-
-	it("counts observations an earlier edit quotes as already covered, and only the quoted text counts", () => {
-		const shared = observation("333333333333", {
-			content: "both reads show the same module",
-			sourceEntryIds: ["aaaa0003", "aaaa0007"],
-		});
-		const withSharedObservation = (edit: TestEntry) => {
-			const entries = session();
-			entries[7] = observationsRecordedEntry("om-1", { observations: [shared], coversUpToId: "aaaa0007" }) as Entry;
-			entries.push(edit as Entry);
-			return planEvictions(entries, { ...options, targetTokens: 0 }).drafts;
-		};
-
-		const quotedAsPlainString = withSharedObservation({
-			...contextEdit("edit-s", "aaaa0001", null),
-			replacement: { content: "- [333333333333] both reads show the same module" },
-		} as TestEntry);
-		expect(quotedAsPlainString[0].replacement.content[0].text).toContain("Also covered by: 333333333333");
-
-		const quotedNowhere = withSharedObservation({
-			...contextEdit("edit-b", "aaaa0001", null),
-			replacement: { content: [{ type: "image", data: "AAAA" }, null] },
-		} as TestEntry);
-		expect(quotedNowhere[0].replacement.content[0].text).toContain("- [333333333333] both reads show the same module");
-		expect(quotedNowhere.at(-1)?.replacement.content[0].text).toContain("Also covered by: 333333333333");
-	});
-
-	it("ignores entries before the last compaction's kept boundary", () => {
-		const entries = session();
-		entries.push(compactionEntry("comp-1", { firstKeptEntryId: "aaaa0008" }) as Entry);
-		const plan = planEvictions(entries, { ...options, aboveTokens: 0, targetTokens: 0 });
-		expect(plan.drafts).toEqual([]);
-	});
-
-	it("is deterministic: the same branch gives the same drafts", () => {
-		expect(planEvictions(session(), options)).toEqual(planEvictions(session(), options));
-	});
-});
-
 describe("edited token accounting", () => {
 	it("counts an edited entry at its replacement size and an omitted one as zero", () => {
 		const entries = [
@@ -230,13 +122,13 @@ describe("edited token accounting", () => {
 		expect(latestEdits(entries).get("t")).toEqual({ content: [{ type: "text", text: "second" }] });
 	});
 
-	it("drops evicted output from the compaction trigger's count", () => {
+	it("drops legacy context_edit output from the compaction trigger's count", () => {
 		const entries = session();
 		const before = observedContextTokensSinceLastCompaction(entries);
-		const plan = planEvictions(entries, options);
 		const after = observedContextTokensSinceLastCompaction([
 			...entries,
-			...plan.drafts.map((d, i) => ({ ...d, id: `ed${i}`, parentId: null, timestamp: TS })),
+			contextEdit("ed0", "aaaa0003", `${AMNESIA_PREFIX}read output evicted]`),
+			contextEdit("ed1", "aaaa0005", `${AMNESIA_PREFIX}bash output evicted]`),
 		] as Entry[]);
 		expect(after).toBeLessThan(before - 4_000);
 	});
@@ -431,42 +323,10 @@ function hook(handlers: Map<string, Handler>, name: string): Handler {
 function runtimeWith(overrides: Partial<Runtime["config"]> = {}): Runtime {
 	const runtime = new Runtime();
 	runtime.ensureConfig("/nonexistent-cwd-for-tests");
-	Object.assign(runtime.config, {
-		evictAboveTokens: 8_000,
-		evictTargetTokens: 6_000,
-		evictProtectTurns: 1,
-		...overrides,
-	});
+	Object.assign(runtime.config, overrides);
 	runtime.ensureConfig = vi.fn();
 	return runtime;
 }
-
-describe("eviction hook", () => {
-	const ctx = () => ({ cwd: "/x", sessionManager: { getBranch: () => session() } });
-
-	it("appends eviction drafts after the drafts other handlers proposed", () => {
-		const { pi, handlers } = fakePi();
-		registerEvictionHook(pi as never, runtimeWith());
-		const other = { type: "custom", customType: "other", data: {} };
-		const result = hook(handlers, "agent_before_settle")({ outcome: "completed", entries: [other] }, ctx());
-		expect(result.entries[0]).toBe(other);
-		expect(result.entries.slice(1).map((d: { targetId: string }) => d.targetId)).toEqual(["aaaa0003", "aaaa0005"]);
-		expect(result.continue).toBeUndefined();
-	});
-
-	it("does nothing when eviction is off, memory is passive, or the run did not complete", () => {
-		for (const [overrides, outcome] of [
-			[{ evict: false }, "completed"],
-			[{ passive: true }, "completed"],
-			[{}, "aborted"],
-			[{}, "error"],
-		] as const) {
-			const { pi, handlers } = fakePi();
-			registerEvictionHook(pi as never, runtimeWith(overrides));
-			expect(hook(handlers, "agent_before_settle")({ outcome, entries: [] }, ctx())).toBeUndefined();
-		}
-	});
-});
 
 describe("guard hook", () => {
 	it("leaves requests alone when the guard is off and no marker is present", () => {
