@@ -1,6 +1,6 @@
 {
 	"name": "pi-amnesia",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "MemGPT-style memory for pi: observational memory plus reversible eviction of observed context, with one recall tool.",
 	"type": "module",
 	"license": "MIT",
