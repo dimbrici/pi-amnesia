@@ -134,7 +134,7 @@ export interface Config {
 }
 
 export const DEFAULTS: Config = {
-	observeAfterTokens: 30_000,
+	observeAfterTokens: 10_000,
 	reflectAfterTokens: 0,
 	compactAfterTokens: 81_000,
 	compactAfterTokensMode: "calibrated",

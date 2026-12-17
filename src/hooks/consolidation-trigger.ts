@@ -7,7 +7,7 @@ import { reflectionSupportCounts } from "../agents/reflector/coverage.js";
 import { observationPoolMetrics } from "../agents/reflector/pool.js";
 import { selectDropCandidates } from "../agents/reflector/pruning.js";
 import type { StreamableModelRegistry } from "../agents/worker-stream.js";
-import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens } from "../config.js";
+import { resolveCompactAfterTokens, resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens } from "../config.js";
 import { debugLog, withDebugLogContext } from "../debug-log.js";
 import type { ConsolidationPhase, ResolveCtx, ResolveResult, Runtime } from "../runtime.js";
 import { serializeSourceAddressedBranchEntries } from "../serialize.js";
@@ -46,8 +46,10 @@ import {
 	type FoldedWorkingContext,
 	foldWorkingContext,
 	hasCuratorEditableLines,
+	isWorkingContextUpdatedEntry,
 	type WorkingContextEdit,
 } from "../working-context/index.js";
+import { compactionProgress } from "./compaction-trigger.js";
 import { isSessionContextActive } from "./session-context.js";
 
 type ResolvedModel = Extract<ResolveResult, { ok: true }>;
@@ -399,40 +401,96 @@ function handleAgentSettled(
 
 type PendingCurator = { compactionId: string; coverageId: string };
 
-/** Queue the curator after Pi commits the compaction. Run it only while the host is idle. */
+function latestCuratorWorkingContextIndex(entries: readonly Entry[]): number {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+		if (isWorkingContextUpdatedEntry(entry) && entry.data.author === "curator") return index;
+	}
+	return -1;
+}
+
+function isProactiveCompactionDue(runtime: Runtime, ctx: ExtensionContext, entries: Entry[]): boolean {
+	if (runtime.compactInFlight || runtime.compactHookInFlight) return true;
+	const contextWindow = typeof ctx.model?.contextWindow === "number" ? ctx.model.contextWindow : undefined;
+	const threshold = resolveCompactAfterTokens(runtime.config, contextWindow);
+	return compactionProgress(runtime, entries) >= threshold;
+}
+
+function runWithConsolidationDebugLog(
+	runtime: Runtime,
+	ctx: ConsolidationCtx,
+	prefix: string,
+	work: () => Promise<void>,
+): Promise<void> {
+	const runId = `${prefix}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
+	const sessionMetadata = debugSessionMetadata(ctx);
+	return withDebugLogContext(
+		{
+			enabled: runtime.config.debugLog === true,
+			cwd: ctx.cwd,
+			...sessionMetadata,
+			runId,
+		},
+		work,
+	);
+}
+
+/** Queue the curator after Pi commits a compaction. Run it only while the host is idle and not about to compact. */
 function compactionCurator(pi: ExtensionAPI, runtime: Runtime) {
 	let pending: PendingCurator | undefined;
 	let completedCoverage: string | undefined;
+	let chainedPromise: Promise<void> | null = null;
+
+	function scheduleAfterInFlight(ctx: ExtensionContext): void {
+		const inFlight = runtime.consolidationPromise;
+		if (!inFlight || chainedPromise === inFlight) return;
+		chainedPromise = inFlight;
+		void inFlight.finally(() => {
+			if (chainedPromise === inFlight) chainedPromise = null;
+			launch(ctx);
+		});
+	}
 
 	function launch(ctx: ExtensionContext): void {
 		if (!pending || runtime.sessionClosed || !isSessionContextActive(ctx) || !ctx.isIdle?.()) return;
-		if (runtime.consolidationInFlight || runtime.config.passive || runtime.config.reflectAfterTokens !== 0) return;
-		const work = pending;
+		if (runtime.config.passive || runtime.config.reflectAfterTokens !== 0) return;
+		if (runtime.consolidationInFlight) {
+			scheduleAfterInFlight(ctx);
+			return;
+		}
 		const entries = ctx.sessionManager.getBranch() as Entry[];
+		if (isProactiveCompactionDue(runtime, ctx, entries)) return;
+		const work = pending;
 		if (!entries.some((entry) => entry.id === work.compactionId)) {
 			pending = undefined;
 			return;
 		}
 		pending = undefined;
-		const worker = toConsolidationCtx(ctx);
-		void runtime.launchConsolidationTask(worker, async () => {
-			const result = await runGuardedStage(runtime, worker, "curator", () =>
-				runCuratorStage(pi, runtime, worker, makeModelResolver(runtime, worker), work.coverageId),
-			);
-			if (wasAborted(runtime, worker)) {
-				if (!runtime.sessionClosed && isSessionContextActive(ctx)) pending ??= work;
-				return;
-			}
-			if (result.ok && result.value === "continue") completedCoverage = work.coverageId;
-		});
+		const worker = toConsolidationCtx(ctx, runtime);
+		void runtime.launchConsolidationTask(worker, () =>
+			runWithConsolidationDebugLog(runtime, worker, "curator", async () => {
+				const result = await runGuardedStage(runtime, worker, "curator", () =>
+					runCuratorStage(pi, runtime, worker, makeModelResolver(runtime, worker), work.coverageId),
+				);
+				if (wasAborted(runtime, worker)) {
+					if (!runtime.sessionClosed && isSessionContextActive(ctx)) pending ??= work;
+					return;
+				}
+				if (result.ok && result.value === "continue") completedCoverage = work.coverageId;
+			}),
+		);
 	}
 
 	function afterCompaction(event: SessionCompactEvent, ctx: ExtensionContext): void {
-		if (runtime.sessionClosed || !event.fromExtension || !isSessionContextActive(ctx)) return;
+		if (runtime.sessionClosed || !isSessionContextActive(ctx)) return;
 		runtime.ensureConfig(ctx.cwd);
 		if (runtime.config.passive || runtime.config.reflectAfterTokens !== 0) return;
 		const entries = ctx.sessionManager.getBranch() as Entry[];
-		const coverageId = entries[latestReflectionCoverageIndex(entries)]?.id;
+		const reflectionIndex = latestReflectionCoverageIndex(entries);
+		if (reflectionIndex < 0) return;
+		// Skip when the ledger already has a curator write after the latest reflection (e.g. after pi --resume).
+		if (latestCuratorWorkingContextIndex(entries) > reflectionIndex) return;
+		const coverageId = entries[reflectionIndex]?.id;
 		if (!coverageId || coverageId === completedCoverage) return;
 		pending = { compactionId: event.compactionEntry.id, coverageId };
 		launch(ctx);
@@ -449,8 +507,13 @@ export function registerConsolidationTrigger(
 	const curator = compactionCurator(pi, runtime);
 	pi.on("session_compact", curator.afterCompaction);
 	pi.on("agent_start", (_event: unknown, ctx: ConsolidationCtx) => {
-		if (runtime.consolidationPhase === "curator" && runtime.config.reflectAfterTokens === 0)
-			runtime.abortConsolidation();
+		if (
+			runtime.consolidationPhase === "curator" &&
+			runtime.config.reflectAfterTokens === 0 &&
+			runtime.abortConsolidation?.()
+		) {
+			debugLog("consolidation.aborted", { reason: "agent_start" });
+		}
 		handleAgentStart(pi, runtime, ctx);
 	});
 	pi.on("turn_end", (_event: unknown, ctx: ConsolidationCtx) => {
@@ -458,11 +521,7 @@ export function registerConsolidationTrigger(
 	});
 	pi.on("agent_settled", (_event, ctx) => {
 		handleAgentSettled(pi, runtime, ctx, hooks);
-		if (runtime.consolidationPromise) {
-			void runtime.consolidationPromise.then(() => curator.launch(ctx)).catch(() => undefined);
-		} else {
-			curator.launch(ctx);
-		}
+		curator.launch(ctx);
 	});
 	pi.on("session_shutdown", () => {
 		runtime.sessionClosed = true;
@@ -495,7 +554,6 @@ function maybeLaunchConsolidation(
 	const entries = ctx.sessionManager.getBranch() as Entry[];
 	if (!anyStageDue(entries, runtime, realContextTokens(ctx))) return undefined;
 
-	const runId = `consolidation-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
 	const consolidationCtx: ConsolidationCtx = {
 		cwd: ctx.cwd,
 		hasUI: ctx.hasUI,
@@ -507,19 +565,10 @@ function maybeLaunchConsolidation(
 		sessionManager: ctx.sessionManager,
 	};
 
-	const sessionMetadata = debugSessionMetadata(ctx);
-	return runtime.launchConsolidationTask(ctx, async () =>
-		withDebugLogContext(
-			{
-				enabled: runtime.config.debugLog === true,
-				cwd: ctx.cwd,
-				...sessionMetadata,
-				runId,
-			},
-			async () => {
-				await runConsolidationPipeline(pi, runtime, consolidationCtx);
-			},
-		),
+	return runtime.launchConsolidationTask(ctx, () =>
+		runWithConsolidationDebugLog(runtime, consolidationCtx, "consolidation", async () => {
+			await runConsolidationPipeline(pi, runtime, consolidationCtx);
+		}),
 	);
 }
 
@@ -845,7 +894,7 @@ async function runObserverStage(
 	});
 }
 
-export function toConsolidationCtx(ctx: ExtensionContext): ConsolidationCtx {
+export function toConsolidationCtx(ctx: ExtensionContext, runtime?: Runtime): ConsolidationCtx {
 	return {
 		cwd: ctx.cwd,
 		hasUI: ctx.hasUI,
@@ -853,7 +902,7 @@ export function toConsolidationCtx(ctx: ExtensionContext): ConsolidationCtx {
 		model: ctx.model,
 		modelRegistry: ctx.modelRegistry,
 		getContextUsage: ctx.getContextUsage,
-		isSessionActive: () => isSessionContextActive(ctx),
+		isSessionActive: () => !runtime?.sessionClosed && isSessionContextActive(ctx),
 		sessionManager: ctx.sessionManager as ConsolidationCtx["sessionManager"],
 	};
 }
@@ -903,7 +952,8 @@ function invokeReflectorWorker(
 	resolved: ResolvedModel,
 	resolver: ModelResolver,
 	folded: ReturnType<typeof foldLedger>,
-	maxObservationDrops: number,
+	maxObservationDrops: number | undefined,
+	signal: AbortSignal | undefined = consolidationSignal(runtime),
 ): Promise<ReflectorResult | undefined> {
 	return runStageWithFallback(
 		ctx,
@@ -915,7 +965,7 @@ function invokeReflectorWorker(
 				runtime,
 				folded,
 				(worker.model as { contextWindow?: number }).contextWindow,
-				maxObservationDrops > 0,
+				(maxObservationDrops ?? 0) > 0,
 			);
 			return runReflector({
 				model: worker.model as Model<Api>,
@@ -924,19 +974,19 @@ function invokeReflectorWorker(
 				env: worker.env,
 				reflections: reflectorMemory.reflections,
 				observations: reflectorMemory.observations,
-				maxObservationDrops,
+				...(maxObservationDrops !== undefined ? { maxObservationDrops } : {}),
 				maxTurns: runtime.config.agentMaxTurns,
 				maxOutputTokens: runtime.config.agentMaxTokens,
-				signal: consolidationSignal(runtime),
+				signal,
 				thinkingLevel: workerThinkingLevel(runtime, worker),
 				modelRegistry: ctx.modelRegistry as StreamableModelRegistry,
 			});
 		},
-		consolidationSignal(runtime),
+		signal,
 	);
 }
 
-export function persistReflectorDrops(
+function persistReflectorDrops(
 	pi: ExtensionAPI,
 	entries: Entry[],
 	proposedIds: readonly string[],
@@ -969,35 +1019,54 @@ export function persistReflectorDrops(
 	});
 }
 
-function persistBackgroundReflection(options: {
+export type PersistedReflectionOutcome = {
+	recordedReflections: Reflection[];
+	supersededCount: number;
+	coversUpToId?: string;
+};
+
+/** Shared reflector execution + tip-checked persistence for background and pre-compaction passes. */
+export async function runAndPersistReflector(options: {
 	pi: ExtensionAPI;
+	runtime: Runtime;
 	ctx: ConsolidationCtx;
-	result: ReflectorResult;
-	originalTipId: string | undefined;
+	resolved: ResolvedModel;
+	resolver: ModelResolver;
+	entries: Entry[];
 	observationCoverageId: string;
-	targetTokens: number;
-	maxDropsAllowed: number;
-}): string | undefined {
-	const { pi, ctx, result, originalTipId, observationCoverageId, targetTokens, maxDropsAllowed } = options;
-	const latestEntries = ctx.sessionManager.getBranch() as Entry[];
+	allowDrops: boolean;
+	signal?: AbortSignal;
+}): Promise<PersistedReflectionOutcome | undefined> {
+	const { pi, runtime, ctx, resolved, resolver, entries, observationCoverageId, allowDrops, signal } = options;
+	const folded = foldLedger(entries);
+	const targetTokens = runtime.config.observationsPoolTargetTokens;
+	const maxDropsAllowed = allowDrops
+		? observationPoolMetrics(folded.activeObservations, targetTokens).maxDropsAllowed
+		: undefined;
+	const originalTipId = entries.at(-1)?.id;
+	const result = await invokeReflectorWorker(runtime, ctx, resolved, resolver, folded, maxDropsAllowed, signal);
+	if (workerStopped(ctx, signal)) return undefined;
+	if (!result) return { recordedReflections: [], supersededCount: 0 };
+
+	const latestEntries = (ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? entries;
 	if (!latestEntries.some((entry) => entry.id === originalTipId)) {
 		debugLog("reflector.branch_changed", { originalTipId });
-		return undefined;
+		return { recordedReflections: [], supersededCount: 0 };
 	}
 
 	const persisted = persistReflectorResult(pi, result, observationCoverageId);
 	const proposedIds = result.proposedObservationDropIds;
-	if (maxDropsAllowed > 0 && persisted.recordedReflections.length > 0 && proposedIds?.length) {
+	if (maxDropsAllowed && persisted.recordedReflections.length > 0 && proposedIds?.length) {
 		persistReflectorDrops(
 			pi,
-			ctx.sessionManager.getBranch() as Entry[],
+			(ctx.sessionManager?.getBranch?.() as Entry[] | undefined) ?? latestEntries,
 			proposedIds,
 			observationCoverageId,
 			targetTokens,
 			maxDropsAllowed,
 		);
 	}
-	return persisted.coversUpToId;
+	return persisted;
 }
 
 async function runReflectorStage(
@@ -1022,25 +1091,22 @@ async function runReflectorStage(
 	const resolved = await resolveStageModel(runtime, ctx, resolver, "reflector");
 	if (!resolved) return undefined;
 
-	const folded = foldLedger(entries);
-	const originalTipId = entries.at(-1)?.id;
-	const targetTokens = runtime.config.observationsPoolTargetTokens;
-	const { maxDropsAllowed } = observationPoolMetrics(folded.activeObservations, targetTokens);
-	const result = await invokeReflectorWorker(runtime, ctx, resolved, resolver, folded, maxDropsAllowed);
-	if (wasAborted(runtime, ctx)) {
+	const persisted = await runAndPersistReflector({
+		pi,
+		runtime,
+		ctx,
+		resolved,
+		resolver,
+		entries,
+		observationCoverageId,
+		allowDrops: true,
+		signal: consolidationSignal(runtime),
+	});
+	if (!persisted) {
 		debugLog("reflector.aborted", {});
 		return undefined;
 	}
-	if (!result) return undefined;
-	return persistBackgroundReflection({
-		pi,
-		ctx,
-		result,
-		originalTipId,
-		observationCoverageId,
-		targetTokens,
-		maxDropsAllowed,
-	});
+	return persisted.coversUpToId;
 }
 
 type PreparedCuratorRun = {

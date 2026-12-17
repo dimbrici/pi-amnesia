@@ -9,7 +9,7 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
 	getAgentDir: () => mock.agentDir,
 }));
 
-import { DEFAULTS, loadConfig, readEnvConfig, resolveCompactAfterTokens } from "../src/config.js";
+import { type Config, DEFAULTS, loadConfig, readEnvConfig, resolveCompactAfterTokens } from "../src/config.js";
 
 function writeJson(path: string, value: unknown) {
 	mkdirSync(join(path, ".."), { recursive: true });
@@ -36,7 +36,7 @@ describe("V3 config", () => {
 
 	it("uses V3 defaults", () => {
 		expect(DEFAULTS).toEqual({
-			observeAfterTokens: 30000,
+			observeAfterTokens: 10000,
 			reflectAfterTokens: 0,
 			compactAfterTokens: 81000,
 			compactAfterTokensMode: "calibrated",
@@ -328,12 +328,12 @@ describe("V3 config", () => {
 
 	describe("resolveCompactAfterTokens", () => {
 		it("returns the calibrated value in calibrated mode", () => {
-			const config = { ...DEFAULTS, compactAfterTokensMode: "calibrated", compactAfterTokens: 81000 } as any;
+			const config = { ...DEFAULTS, compactAfterTokensMode: "calibrated", compactAfterTokens: 81000 } as Config;
 			expect(resolveCompactAfterTokens(config, 1_000_000)).toBe(81000);
 		});
 
 		it("returns calibrated value regardless of context window in calibrated mode", () => {
-			const config = { ...DEFAULTS, compactAfterTokensMode: "calibrated", compactAfterTokens: 81000 } as any;
+			const config = { ...DEFAULTS, compactAfterTokensMode: "calibrated", compactAfterTokens: 81000 } as Config;
 			expect(resolveCompactAfterTokens(config, undefined)).toBe(81000);
 			expect(resolveCompactAfterTokens(config, 0)).toBe(81000);
 		});
@@ -344,7 +344,7 @@ describe("V3 config", () => {
 				compactAfterTokensMode: "ratio",
 				compactAfterTokensRatio: 0.5,
 				compactAfterTokens: 81000,
-			} as any;
+			} as Config;
 			expect(resolveCompactAfterTokens(config, 1_000_000)).toBe(500_000);
 			expect(resolveCompactAfterTokens(config, 200_000)).toBe(100_000);
 		});
@@ -355,7 +355,7 @@ describe("V3 config", () => {
 				compactAfterTokensMode: "ratio",
 				compactAfterTokensRatio: 0.5,
 				compactAfterTokens: 81000,
-			} as any;
+			} as Config;
 			expect(resolveCompactAfterTokens(config, 3)).toBe(1);
 			expect(resolveCompactAfterTokens(config, 1)).toBe(1);
 		});
@@ -366,7 +366,7 @@ describe("V3 config", () => {
 				compactAfterTokensMode: "ratio",
 				compactAfterTokensRatio: 0.5,
 				compactAfterTokens: 81000,
-			} as any;
+			} as Config;
 			expect(resolveCompactAfterTokens(config, undefined)).toBe(81000);
 			expect(resolveCompactAfterTokens(config, 0)).toBe(81000);
 			expect(resolveCompactAfterTokens(config, -1)).toBe(81000);

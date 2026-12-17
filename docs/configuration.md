@@ -29,7 +29,7 @@ The extension loads config once for its runtime. After changing settings, restar
 ```json
 {
 	"observational-memory": {
-		"observeAfterTokens": 30000,
+		"observeAfterTokens": 10000,
 		"observerChunkMaxTokens": 60000,
 		"compactAfterTokens": 81000,
 		"observationsPoolMaxTokens": 20000,
@@ -58,7 +58,7 @@ You can omit everything. Defaults work for ordinary sessions, and if `model` is 
 
 | Setting                        |                       Type |                             Default | What it controls                                                                                                                                                                                                                      |
 | ------------------------------ | -------------------------: | ----------------------------------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `observeAfterTokens`           |           positive integer |                             `30000` | Raw/source token threshold for observer runs.                                                                                                                                                                                         |
+| `observeAfterTokens`           |           positive integer |                             `10000` | Raw/source token threshold for observer runs.                                                                                                                                                                                         |
 | `reflectAfterTokens`           |       non-negative integer |                                 `0` | Zero reflects at compaction. A positive threshold keeps the legacy background cadence.                                                                                                                                                |
 | `observerChunkMaxTokens`       |           positive integer |              derived; minimum `256` | Maximum estimated tokens sent to one observer run. Unset: 20% of the resolved memory model's context window, or `60000` when unknown.                                                                                                 |
 | `compactAfterTokens`           |           positive integer |                             `81000` | Estimated source-entry threshold for proactive auto-compaction, counted after the latest compaction boundary and only up to the observation frontier.                                                                                 |
@@ -90,7 +90,7 @@ Invalid values are ignored. Positive-integer settings must be finite integers gr
 
 ## `observeAfterTokens`
 
-Default: `30000`.
+Default: `10000`.
 
 The observer runs from Pi's `turn_end` hook. It counts raw/source tokens after the latest `amnesia.observations.recorded.data.coversUpToId` marker. When the count reaches `observeAfterTokens`, the observer receives source entries after that marker and may append a non-empty `amnesia.observations.recorded` ledger entry.
 
