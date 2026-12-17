@@ -9,7 +9,7 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
 	getAgentDir: () => mock.agentDir,
 }));
 
-import { DEFAULTS, loadConfig, readEnvConfig, resolveCompactAfterTokens } from "../src/config.js";
+import { type Config, DEFAULTS, loadConfig, readEnvConfig, resolveCompactAfterTokens } from "../src/config.js";
 
 function writeJson(path: string, value: unknown) {
 	mkdirSync(join(path, ".."), { recursive: true });
@@ -329,12 +329,12 @@ describe("V3 config", () => {
 
 	describe("resolveCompactAfterTokens", () => {
 		it("returns the calibrated value in calibrated mode", () => {
-			const config = { ...DEFAULTS, compactAfterTokensMode: "calibrated", compactAfterTokens: 81000 } as any;
+			const config = { ...DEFAULTS, compactAfterTokensMode: "calibrated", compactAfterTokens: 81000 } as Config;
 			expect(resolveCompactAfterTokens(config, 1_000_000)).toBe(81000);
 		});
 
 		it("returns calibrated value regardless of context window in calibrated mode", () => {
-			const config = { ...DEFAULTS, compactAfterTokensMode: "calibrated", compactAfterTokens: 81000 } as any;
+			const config = { ...DEFAULTS, compactAfterTokensMode: "calibrated", compactAfterTokens: 81000 } as Config;
 			expect(resolveCompactAfterTokens(config, undefined)).toBe(81000);
 			expect(resolveCompactAfterTokens(config, 0)).toBe(81000);
 		});
@@ -345,7 +345,7 @@ describe("V3 config", () => {
 				compactAfterTokensMode: "ratio",
 				compactAfterTokensRatio: 0.5,
 				compactAfterTokens: 81000,
-			} as any;
+			} as Config;
 			expect(resolveCompactAfterTokens(config, 1_000_000)).toBe(500_000);
 			expect(resolveCompactAfterTokens(config, 200_000)).toBe(100_000);
 		});
@@ -356,7 +356,7 @@ describe("V3 config", () => {
 				compactAfterTokensMode: "ratio",
 				compactAfterTokensRatio: 0.5,
 				compactAfterTokens: 81000,
-			} as any;
+			} as Config;
 			expect(resolveCompactAfterTokens(config, 3)).toBe(1);
 			expect(resolveCompactAfterTokens(config, 1)).toBe(1);
 		});
@@ -367,7 +367,7 @@ describe("V3 config", () => {
 				compactAfterTokensMode: "ratio",
 				compactAfterTokensRatio: 0.5,
 				compactAfterTokens: 81000,
-			} as any;
+			} as Config;
 			expect(resolveCompactAfterTokens(config, undefined)).toBe(81000);
 			expect(resolveCompactAfterTokens(config, 0)).toBe(81000);
 			expect(resolveCompactAfterTokens(config, -1)).toBe(81000);
@@ -379,5 +379,18 @@ describe("V3 config", () => {
 
 		writeJson(join(cwd, ".pi", "settings.json"), { compaction: { enabled: true } });
 		expect(loadConfig(cwd, {}).piAutoCompactionEnabled).toBe(true);
+	});
+
+	it("validates memoryPressureRatio (0 disables, project overrides global, invalid values fall back)", () => {
+		writeJson(join(agentDir, "settings.json"), { "pi-amnesia": { memoryPressureRatio: 0.85 } });
+		expect(loadConfig(cwd, {}).memoryPressureRatio).toBe(0.85);
+
+		writeJson(join(cwd, ".pi", "settings.json"), { "pi-amnesia": { memoryPressureRatio: 0 } });
+		expect(loadConfig(cwd, {}).memoryPressureRatio).toBe(0);
+
+		for (const bad of [-0.1, 1, 1.5, "0.75", null]) {
+			writeJson(join(cwd, ".pi", "settings.json"), { "pi-amnesia": { memoryPressureRatio: bad } });
+			expect(loadConfig(cwd, {}).memoryPressureRatio).toBe(0.85);
+		}
 	});
 });

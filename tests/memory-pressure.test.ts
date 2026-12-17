@@ -4,10 +4,18 @@ import { expect, it, vi } from "vitest";
 import { DEFAULTS } from "../src/config.js";
 import piAmnesia from "../src/index.js";
 import { Runtime } from "../src/runtime.js";
+import { serializeSourceAddressedBranchEntries } from "../src/serialize.js";
+import { type Entry, isSourceEntry } from "../src/session-ledger/index.js";
+import { searchRecallText } from "../src/tools/recall-text.js";
 
 const WARNING = "amnesia.compaction.pressure";
 
-function prepare(config = {}, model?: { contextWindow: number }, autoCompaction = false, activeTools: string[] = []) {
+function prepare(
+	config = {},
+	model?: { contextWindow: number },
+	autoCompaction = false,
+	activeTools: string[] = ["working_context"],
+) {
 	const session = SessionManager.inMemory(process.cwd());
 	type Handler = (
 		event: { systemPromptOptions: { sections: Record<string, string> } },
@@ -49,15 +57,21 @@ function prepare(config = {}, model?: { contextWindow: number }, autoCompaction 
 	return { session, startRun, user };
 }
 
-it("warns once at the default threshold and rearms after compaction", () => {
+it("warns once at the default threshold and rearms only once the prior warning is compacted away", () => {
 	const { session, startRun, user } = prepare();
-	user(292);
+	const first = user(292);
 	expect(startRun()).toBeUndefined();
 	user(8);
 	expect(startRun()).toContain("compaction is approaching");
 	expect(startRun()).toBeUndefined();
+
+	// If compaction retains the earlier warning (firstKeptEntryId <= warning), do not emit a duplicate.
+	session.appendCompaction("Previous context", first, 100);
+	expect(startRun()).toBeUndefined();
+
+	// Once a later compaction drops the earlier warning before firstKeptEntryId, the hook rearms.
 	const cut = user(300);
-	session.appendCompaction("Previous context", cut, 100);
+	session.appendCompaction("Later context", cut, 100);
 	expect(startRun()).toContain("compaction is approaching");
 });
 
@@ -96,11 +110,30 @@ it("waits for observation coverage when Pi's automatic compaction is enabled", (
 	expect(startRun()).toContain("compaction is approaching");
 });
 
-it("offers an archive page for unresolved issues only when the save tool is active", () => {
-	const noArchive = prepare();
-	const withArchive = prepare({}, undefined, false, ["archive_save"]);
-	noArchive.user(400);
-	withArchive.user(400);
-	expect(noArchive.startRun()).not.toContain("archive_save");
-	expect(withArchive.startRun()).toContain("save it with archive_save and keep its page id in the task block");
+it("mentions working_context only when that tool is active", () => {
+	const enabled = prepare({}, undefined, false, ["working_context"]);
+	const disabled = prepare({}, undefined, false, []);
+	enabled.user(400);
+	disabled.user(400);
+	expect(enabled.startRun()).toContain("use working_context");
+	const withoutTool = disabled.startRun();
+	expect(withoutTool).toContain("compaction is approaching");
+	expect(withoutTool).not.toContain("working_context");
+});
+
+it("excludes amnesia pressure warnings from source counts, observer serialization, and recall search", () => {
+	const { session, startRun, user } = prepare();
+	user(400);
+	expect(startRun()).toContain("compaction is approaching");
+
+	const branch = session.getBranch() as Entry[];
+	const warningEntry = branch.find((entry) => entry.type === "custom_message" && entry.customType === WARNING);
+	expect(warningEntry).toBeDefined();
+	expect(isSourceEntry(warningEntry as Entry)).toBe(false);
+
+	const serialized = serializeSourceAddressedBranchEntries(branch);
+	expect(serialized.text).not.toContain("compaction is approaching");
+	expect(serialized.sourceEntryIds).not.toContain(warningEntry?.id);
+
+	expect(searchRecallText("compaction is approaching", branch)).toBe("recall: no matching text on the current branch");
 });
