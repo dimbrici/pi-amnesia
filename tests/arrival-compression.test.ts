@@ -222,7 +222,8 @@ describe("arrival plans", () => {
 			details: { exact: 42 },
 			isError: true,
 		};
-		const plan = planArrivalCompression(tool, 10_000);
+		// Threshold 5,000 => failed-result cap 20,000 tokens; ~27,000-token output still compresses and keeps metadata.
+		const plan = planArrivalCompression(tool, 5_000);
 		expect(plan).toBeDefined();
 		const entries = [{ type: "custom", id: "00000001", customType: ARRIVAL_COMPRESSED, data: plan }];
 		const assistant = {
@@ -268,5 +269,26 @@ describe("arrival plans", () => {
 			expect(result[1]).toBe(extra);
 			expect(projectArrivalCompression(result, entries)).toEqual(result);
 		}
+	});
+
+	it("keeps middle diagnostics visible on failed bash outputs up to 4x threshold and preserves POSIX errors on passing logs", () => {
+		const make1650 = (diag: string) =>
+			Array.from({ length: 1650 }, (_, i) =>
+				i === 825 ? diag : `step ${String(i + 1).padStart(4, "0")}: processing deployment check ${"x".repeat(36)}`,
+			).join("\n");
+
+		// Failed results (~31k tokens <= 4 * 10k) bypass arrival compression completely so custom diagnostics stay visible.
+		for (const diag of ["ERROR: E_BLUE_417", "E_BLUE_417: missing deployment target", "Permission denied: /srv/blue"]) {
+			const failed = { ...resultMessage(make1650(diag)), isError: true };
+			expect(planArrivalCompression(failed, 10_000)).toBeUndefined();
+		}
+
+		// Passing logs still compress by >95%, and widened ERROR_RE retains POSIX failure lines like Permission denied.
+		const passingPerm = resultMessage(make1650("Permission denied: /srv/blue"));
+		const plan = planArrivalCompression(passingPerm, 10_000);
+		expect(plan).toBeDefined();
+		const summary = plan?.blocks[0].text ?? "";
+		expect(summary).toContain("Permission denied: /srv/blue");
+		expect(summary.length).toBeLessThan(make1650("Permission denied: /srv/blue").length * 0.05);
 	});
 });

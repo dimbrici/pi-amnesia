@@ -8,12 +8,15 @@ import { estimateStringTokens } from "../tokens.js";
 
 export const ARRIVAL_COMPRESSED = "amnesia.output.compressed";
 const KEEP_RATIO = 0.8;
+/** Failed tool results stay uncompressed up to this multiple of `threshold` so custom error lines stay visible on first view. */
+export const ERROR_RESULT_THRESHOLD_MULTIPLIER = 4;
 type TextBlock = { type: "text"; text: string };
 type Block = { type: string; text?: string };
 type ArrivalMessage = {
 	role: string;
 	toolCallId?: string;
 	toolName?: string;
+	isError?: boolean;
 	content?: unknown;
 	nestedCalls?: { complete: boolean; calls: { name: string }[] };
 };
@@ -62,7 +65,8 @@ export function planArrivalCompression(
 	if (!(threshold > 0) || !mayCompress(message) || !Array.isArray(message.content)) return undefined;
 	const content = message.content as Block[];
 	const tokens = content.reduce((total, block) => total + (isText(block) ? estimateStringTokens(block.text) : 0), 0);
-	if (tokens <= threshold) return undefined;
+	const effectiveThreshold = message.isError ? threshold * ERROR_RESULT_THRESHOLD_MULTIPLIER : threshold;
+	if (tokens <= effectiveThreshold) return undefined;
 	const blocks: CompressionPlan["blocks"] = [];
 	content.forEach((block, index) => {
 		if (!isText(block)) return;
