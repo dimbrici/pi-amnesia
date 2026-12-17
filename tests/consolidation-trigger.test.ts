@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mockAgents = vi.hoisted(() => ({
 	runObserver: vi.fn(),
 	runReflector: vi.fn(),
-	runCurator: vi.fn(),
 }));
 
 vi.mock("../src/agents/observer/agent.js", async (importOriginal) => ({
@@ -11,7 +10,6 @@ vi.mock("../src/agents/observer/agent.js", async (importOriginal) => ({
 	runObserver: mockAgents.runObserver,
 }));
 vi.mock("../src/agents/reflector/agent.js", () => ({ runReflector: mockAgents.runReflector }));
-vi.mock("../src/agents/curator/agent.js", () => ({ runCurator: mockAgents.runCurator }));
 
 import { ObserverStreamError } from "../src/agents/observer/agent.js";
 import { persistCuratorEdits, registerConsolidationTrigger } from "../src/hooks/consolidation-trigger.js";
@@ -38,10 +36,8 @@ import {
 beforeEach(() => {
 	mockAgents.runObserver.mockReset();
 	mockAgents.runReflector.mockReset();
-	mockAgents.runCurator.mockReset();
 	mockAgents.runObserver.mockResolvedValue(undefined);
 	mockAgents.runReflector.mockResolvedValue(undefined);
-	mockAgents.runCurator.mockResolvedValue(undefined);
 });
 
 function setup(args: {
@@ -110,11 +106,10 @@ function setup(args: {
 			runtime.consolidationAbortController.abort();
 			return true;
 		}),
-		consolidationPhase: undefined as "observer" | "reflector" | "curator" | undefined,
+		consolidationPhase: undefined as "observer" | "reflector" | undefined,
 		resolveFailureNotified: false,
 		lastObserverError: undefined as string | undefined,
 		lastReflectorError: undefined as string | undefined,
-		lastCuratorError: undefined as string | undefined,
 		ensureConfig: vi.fn(),
 		resolveModel: vi.fn(async () => ({ ok: true, model: { reasoning: true }, apiKey: "key", headers: { h: "v" } })),
 		resolveFallbackModel: vi.fn(async () => ({ ok: false, reason: "no fallback model configured" })),
@@ -130,11 +125,10 @@ function setup(args: {
 				};
 			});
 		}),
-		recordConsolidationStageError: vi.fn((ctx, phase: "observer" | "reflector" | "curator", error: unknown) => {
+		recordConsolidationStageError: vi.fn((ctx, phase: "observer" | "reflector", error: unknown) => {
 			const message = error instanceof Error ? error.message : String(error);
 			if (phase === "observer") runtime.lastObserverError = message;
 			if (phase === "reflector") runtime.lastReflectorError = message;
-			if (phase === "curator") runtime.lastCuratorError = message;
 			ctx.ui?.notify(`Amnesia: ${phase} failed: ${message}`, "warning");
 			return message;
 		}),
@@ -149,6 +143,7 @@ function setup(args: {
 	if (!onTurnEnd) throw new Error("turn_end consolidation handler not registered");
 	if (!onAgentSettled) throw new Error("agent_settled consolidation handler not registered");
 	const ctx = {
+		isIdle: vi.fn(() => true),
 		cwd: "/tmp/project",
 		hasUI: true,
 		ui: { notify: vi.fn() },
@@ -163,7 +158,7 @@ function setup(args: {
 		pi,
 		runtime,
 		ctx,
-		fire: (eventName = "turn_end") => handlers[eventName]?.(undefined, ctx),
+		fire: (eventName = "turn_end", event?: unknown) => handlers[eventName]?.(event, ctx),
 		fireAgentStart: () => onAgentStart(undefined, ctx),
 		fireTurnEnd: () => onTurnEnd(undefined, ctx),
 		runLaunchedWork: async () => {
@@ -499,7 +494,6 @@ describe("V3 consolidation trigger", () => {
 			[expect.stringMatching(/^Amnesia: observer running on ~\d+-token chunk$/), "info"],
 			["Amnesia: 1 observation recorded", "info"],
 			["Amnesia: reflector running (~2 tokens)", "info"],
-			["Amnesia: curator updating working context", "info"],
 		]);
 	});
 
@@ -829,7 +823,6 @@ describe("V3 consolidation trigger", () => {
 
 		expect(mockAgents.runReflector).toHaveBeenCalledOnce();
 		expect(pi.appendEntry).not.toHaveBeenCalled();
-		expect(mockAgents.runCurator).not.toHaveBeenCalled();
 	});
 
 	it("does not launch pruning-only work when active pool is over target", () => {
@@ -1706,26 +1699,29 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 				},
 			},
 		];
-		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [refA], supersessions: [] });
-		mockAgents.runCurator.mockResolvedValueOnce([
-			{
-				kind: "add",
-				block: "project",
-				lineId,
-				content: "Tests run via npm test.",
-				timestamp: "2026-12-12 14:00",
-				sourceReflectionId: "111111111111",
-			},
-		]);
+		mockAgents.runReflector.mockResolvedValueOnce({
+			reflections: [refA],
+			supersessions: [],
+			workingContextEdits: [
+				{
+					kind: "add",
+					block: "project",
+					lineId,
+					content: "Tests run via npm test.",
+					timestamp: "2026-12-12 14:00",
+					sourceReflectionId: "111111111111",
+				},
+			],
+		});
 
 		const { fire, runLaunchedWork, pi } = setup({ entries, observeAfterTokens: 999, reflectAfterTokens: 1 });
 		fire();
 		await runLaunchedWork();
 
-		expect(mockAgents.runCurator).toHaveBeenCalledTimes(1);
-		const curatorArgs = mockAgents.runCurator.mock.calls[0][0];
-		expect(curatorArgs.activeReflections).toEqual([refA]);
-		expect(curatorArgs.recallCounts.get("111111111111")).toBe(1);
+		expect(mockAgents.runReflector).toHaveBeenCalledTimes(1);
+		const reflectorArgs = mockAgents.runReflector.mock.calls[0][0];
+		expect(reflectorArgs.recallCounts.get("111111111111")).toBe(1);
+		expect(reflectorArgs.workingContext).toBeDefined();
 		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_WORKING_CONTEXT_UPDATED, {
 			author: "curator",
 			edits: [
@@ -1742,47 +1738,28 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 		});
 	});
 
-	it("skips curator when reflector records no reflections or supersessions", async () => {
+	it("persists working-context edits even when reflector records no new reflections", async () => {
 		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
-		const entries: TestEntry[] = [
-			textCustomMessage("raw-1", "a".repeat(200)),
-			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
-		];
-		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [], supersessions: [] });
-
-		const { fire, runLaunchedWork } = setup({ entries, observeAfterTokens: 999, reflectAfterTokens: 1 });
-		fire();
-		await runLaunchedWork();
-
-		expect(mockAgents.runCurator).not.toHaveBeenCalled();
-	});
-
-	it("preserves the reflector's drops if the curator fails", async () => {
-		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], content: "x".repeat(200) });
-		const refA = reflection("111111111111", ["aaaaaaaaaaaa"]);
+		const lineId = lineIdForContent("task", "Retire stale task");
 		const entries: TestEntry[] = [
 			textCustomMessage("raw-1", "a".repeat(200)),
 			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
 		];
 		mockAgents.runReflector.mockResolvedValueOnce({
-			reflections: [refA],
+			reflections: [],
 			supersessions: [],
-			proposedObservationDropIds: [obsA.id],
+			workingContextEdits: [
+				{ kind: "add", block: "task", lineId, content: "Retire stale task", timestamp: "2026-12-12 14:00" },
+			],
 		});
-		mockAgents.runCurator.mockRejectedValueOnce(new Error("curator boom"));
 
-		const { fire, runLaunchedWork, runtime, pi } = setup({
-			entries,
-			observeAfterTokens: 999,
-			reflectAfterTokens: 1,
-			observationsPoolTargetTokens: 10,
-		});
+		const { fire, runLaunchedWork, pi } = setup({ entries, observeAfterTokens: 999, reflectAfterTokens: 1 });
 		fire();
 		await runLaunchedWork();
 
-		expect(runtime.recordConsolidationStageError).toHaveBeenCalledWith(expect.anything(), "curator", expect.any(Error));
-		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_OBSERVATIONS_DROPPED, {
-			observationIds: [obsA.id],
+		expect(pi.appendEntry).toHaveBeenCalledWith(AMNESIA_WORKING_CONTEXT_UPDATED, {
+			author: "curator",
+			edits: [{ kind: "add", block: "task", lineId, content: "Retire stale task", timestamp: "2026-12-12 14:00" }],
 			coversUpToId: "raw-1",
 		});
 	});
@@ -1859,7 +1836,7 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 		expect(pi.appendEntry).not.toHaveBeenCalled();
 	});
 
-	it("aborts curator without persisting edits when consolidation is aborted mid-curator", async () => {
+	it("aborts reflector without persisting working-context edits when aborted mid-run", async () => {
 		const obsA = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"] });
 		const refA = reflection("111111111111", ["aaaaaaaaaaaa"]);
 		const lineId = lineIdForContent("project", "Should not persist.");
@@ -1867,16 +1844,21 @@ describe("working-context curator stage in consolidation (D-30, D-46, D-28)", ()
 			textCustomMessage("raw-1", "a".repeat(200)),
 			observationsRecordedEntry("obs-1", { observations: [obsA], coversUpToId: "raw-1" }),
 		];
-		mockAgents.runReflector.mockResolvedValueOnce({ reflections: [refA], supersessions: [] });
 		const { fireAgentSettled, fireAgentStart, runLaunchedWork, pi } = setup({
 			entries,
 			observeAfterTokens: 999,
 			reflectAfterTokens: 1,
 			consolidateWhenIdle: true,
 		});
-		mockAgents.runCurator.mockImplementationOnce(async () => {
+		mockAgents.runReflector.mockImplementationOnce(async () => {
 			fireAgentStart();
-			return [{ kind: "add", block: "project", lineId, content: "Should not persist.", timestamp: "2026-12-12 14:00" }];
+			return {
+				reflections: [refA],
+				supersessions: [],
+				workingContextEdits: [
+					{ kind: "add", block: "project", lineId, content: "Should not persist.", timestamp: "2026-12-12 14:00" },
+				],
+			};
 		});
 
 		fireAgentSettled();

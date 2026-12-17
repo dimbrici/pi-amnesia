@@ -70,7 +70,6 @@ function formatLastErrorLines(runtime: Runtime): string[] {
 	const items: string[] = [];
 	if (runtime.lastObserverError) items.push(`Observer: ${runtime.lastObserverError}`);
 	if (runtime.lastReflectorError) items.push(`Reflector: ${runtime.lastReflectorError}`);
-	if (runtime.lastCuratorError) items.push(`Curator: ${runtime.lastCuratorError}`);
 	return formatTitledSection("Last error", items);
 }
 
@@ -112,6 +111,7 @@ function formatStatusReport(entries: Entry[], runtime: Runtime, contextWindow: n
 	);
 	const obsProgress = rawTokensSinceObservationCoverage(entries);
 	const reflectionProgress = observedTokensSinceReflectionCoverage(entries);
+	const reflectionThreshold = runtime.config.reflectAfterTokens;
 	const compactionProgress = compactionProgressFor(runtime, entries);
 	const unobservedSinceCompaction = Math.max(
 		0,
@@ -128,7 +128,9 @@ function formatStatusReport(entries: Entry[], runtime: Runtime, contextWindow: n
 		"",
 		"── Activity ──",
 		`Next observation: ~${obsProgress.toLocaleString()} / ${runtime.config.observeAfterTokens.toLocaleString()} tokens (${pct(obsProgress, runtime.config.observeAfterTokens)}%)`,
-		`Next reflection:  ~${reflectionProgress.toLocaleString()} / ${runtime.config.reflectAfterTokens.toLocaleString()} observed tokens (${pct(reflectionProgress, runtime.config.reflectAfterTokens)}%)`,
+		reflectionThreshold === 0
+			? `Next reflection:  at compaction (~${reflectionProgress.toLocaleString()} observed tokens pending)`
+			: `Next reflection:  ~${reflectionProgress.toLocaleString()} / ${reflectionThreshold.toLocaleString()} observed tokens (${pct(reflectionProgress, reflectionThreshold)}%)`,
 		`Next compaction:  ~${compactionProgress.toLocaleString()} / ${compactThreshold.toLocaleString()} ${progressLabel(runtime)} source tokens (${pct(compactionProgress, compactThreshold)}%)`,
 		`Observer backlog: ~${unobservedSinceCompaction.toLocaleString()} unobserved source tokens since the compaction boundary`,
 		`Visible observation pool: ~${visibleObservationTokens.toLocaleString()} / ${runtime.config.observationsPoolMaxTokens.toLocaleString()} tokens (${pct(visibleObservationTokens, runtime.config.observationsPoolMaxTokens)}%)`,

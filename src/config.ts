@@ -31,7 +31,10 @@ export interface ConfiguredModel {
 export type CompactAfterTokensMode = "calibrated" | "ratio";
 
 export interface Config {
+	/** Compress new tool output above this estimated text-token size; 0 disables new plans. */
+	arrivalCompressAfterTokens: number;
 	observeAfterTokens: number;
+	/** Zero reflects at compaction. A positive threshold keeps background reflection. */
 	reflectAfterTokens: number;
 	/**
 	 * Maximum estimated source tokens serialized into a single observer chunk.
@@ -42,6 +45,8 @@ export interface Config {
 	compactAfterTokens: number;
 	compactAfterTokensMode: CompactAfterTokensMode;
 	compactAfterTokensRatio: number;
+	/** Fraction of the proactive compaction threshold at which to warn; zero disables warnings. */
+	memoryPressureRatio: number;
 	/**
 	 * Maximum estimated source tokens the compaction hook may keep in context
 	 * when it moves Pi's retention boundary back to the observer frontier so
@@ -107,21 +112,6 @@ export interface Config {
 	fallbackModel?: ConfiguredModel;
 	showWorkerNotifications: boolean;
 	passive: boolean;
-	/** Replace observed tool output in context with recall markers (MemGPT-style eviction). */
-	evict: boolean;
-	/** High watermark: evict when in-context source passes this many estimated tokens. */
-	evictAboveTokens: number;
-	/** Low watermark: evict down to this many estimated tokens. Must be below evictAboveTokens. */
-	evictTargetTokens: number;
-	/** Tool results under this many estimated tokens are never evicted. */
-	evictMinTokens: number;
-	/** The newest user turns left untouched by eviction. */
-	evictProtectTurns: number;
-	/**
-	 * Request-time safety net (the context guard): serialized message characters each request is
-	 * shrunk to. 0 turns it off. PI_REQUEST_GUARD_TARGET_CHARS overrides it.
-	 */
-	guardTargetChars: number;
 	debugLog: boolean;
 	/**
 	 * Pi's own `compaction.enabled` setting, read from the same settings files
@@ -133,11 +123,13 @@ export interface Config {
 }
 
 export const DEFAULTS: Config = {
+	arrivalCompressAfterTokens: 10_000,
 	observeAfterTokens: 10_000,
-	reflectAfterTokens: 20_000,
+	reflectAfterTokens: 0,
 	compactAfterTokens: 81_000,
 	compactAfterTokensMode: "calibrated",
 	compactAfterTokensRatio: 0.68,
+	memoryPressureRatio: 0.75,
 	observationsPoolMaxTokens: 20_000,
 	observationsPoolTargetTokens: 10_000,
 	agentMaxTurns: 16,
@@ -146,12 +138,6 @@ export const DEFAULTS: Config = {
 	consolidateWhenIdle: false,
 	showWorkerNotifications: true,
 	passive: false,
-	evict: true,
-	evictAboveTokens: 60_000,
-	evictTargetTokens: 45_000,
-	evictMinTokens: 500,
-	evictProtectTurns: 2,
-	guardTargetChars: 0,
 	debugLog: false,
 	piAutoCompactionEnabled: true,
 };
@@ -192,11 +178,12 @@ function resolveContextBudget(options: {
 	contextWindow: number | undefined;
 	ratio: number;
 	fallback: number;
+	min?: number;
 }): number {
-	const { explicit, contextWindow, ratio, fallback } = options;
-	if (explicit !== undefined && explicit > 0) return explicit;
+	const { explicit, contextWindow, ratio, fallback, min = 1 } = options;
+	if (explicit !== undefined && explicit > 0) return Math.max(min, explicit);
 	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-		return Math.max(1, Math.floor(contextWindow * ratio));
+		return Math.max(min, Math.floor(contextWindow * ratio));
 	}
 	return fallback;
 }
@@ -302,13 +289,13 @@ export const OBSERVER_CHUNK_CONTEXT_RATIO = 0.2;
  * are drained oldest-first across successive runs.
  */
 export function resolveObserverChunkMaxTokens(config: Config, contextWindow: number | undefined): number {
-	if (config.observerChunkMaxTokens !== undefined && config.observerChunkMaxTokens > 0) {
-		return Math.max(OBSERVER_CHUNK_MIN_TOKENS, config.observerChunkMaxTokens);
-	}
-	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-		return Math.max(OBSERVER_CHUNK_MIN_TOKENS, Math.floor(contextWindow * OBSERVER_CHUNK_CONTEXT_RATIO));
-	}
-	return OBSERVER_CHUNK_FALLBACK_MAX_TOKENS;
+	return resolveContextBudget({
+		explicit: config.observerChunkMaxTokens,
+		contextWindow,
+		ratio: OBSERVER_CHUNK_CONTEXT_RATIO,
+		fallback: OBSERVER_CHUNK_FALLBACK_MAX_TOKENS,
+		min: OBSERVER_CHUNK_MIN_TOKENS,
+	});
 }
 
 /** Settings namespace. The upstream observational-memory key is read when this one is absent. */
@@ -365,70 +352,58 @@ function normalizeModel(value: unknown): ConfiguredModel | undefined {
 	return model;
 }
 
-const POSITIVE_INTEGER_KEYS = [
-	"observeAfterTokens",
-	"reflectAfterTokens",
-	"observerChunkMaxTokens",
-	"compactAfterTokens",
-	"compactionMaxRetainedTokens",
-	"compactionSummaryMaxTokens",
-	"workerMemoryMaxTokens",
-	"observationsPoolMaxTokens",
-	"observationsPoolTargetTokens",
-	"agentMaxTurns",
-	"agentMaxTokens",
-	"evictAboveTokens",
-	"evictTargetTokens",
-	"evictMinTokens",
-] as const;
-
-const NON_NEGATIVE_INTEGER_KEYS = ["compactionCatchUpMaxChunks", "evictProtectTurns", "guardTargetChars"] as const;
-
-const BOOLEAN_KEYS = ["consolidateWhenIdle", "showWorkerNotifications", "passive", "evict", "debugLog"] as const;
-
-function copyPositiveIntegers(value: Record<string, unknown>, target: Partial<Config>): void {
-	for (const key of POSITIVE_INTEGER_KEYS) {
-		const normalizedValue = positiveIntegerOrUndefined(value[key]);
-		if (normalizedValue !== undefined) target[key] = normalizedValue;
-	}
+function nonNegativeIntegerOrUndefined(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
 }
 
-function copyNonNegativeIntegers(value: Record<string, unknown>, target: Partial<Config>): void {
-	for (const key of NON_NEGATIVE_INTEGER_KEYS) {
-		const n = value[key];
-		if (typeof n === "number" && Number.isInteger(n) && n >= 0) target[key] = n;
-	}
+function booleanOrUndefined(value: unknown): boolean | undefined {
+	return typeof value === "boolean" ? value : undefined;
 }
 
-function copyBooleans(value: Record<string, unknown>, target: Partial<Config>): void {
-	for (const key of BOOLEAN_KEYS) {
-		const flag = value[key];
-		if (typeof flag === "boolean") target[key] = flag;
-	}
+function ratioOrZeroOrUndefined(value: unknown): number | undefined {
+	return value === 0 ? 0 : validRatioOrUndefined(value);
 }
 
-function copyConfiguredModels(value: Record<string, unknown>, target: Partial<Config>): void {
-	const model = normalizeModel(value.model);
-	if (model) target.model = model;
-	const fallbackModel = normalizeModel(value.fallbackModel);
-	if (fallbackModel) target.fallbackModel = fallbackModel;
+function compactModeOrUndefined(value: unknown): CompactAfterTokensMode | undefined {
+	return isCompactAfterTokensMode(value) ? value : undefined;
 }
+
+type SettingsKey = Exclude<keyof Config, "piAutoCompactionEnabled">;
+type ConfigParsers = { [K in SettingsKey]: (value: unknown) => Config[K] | undefined };
+
+const CONFIG_PARSERS: ConfigParsers = {
+	observeAfterTokens: positiveIntegerOrUndefined,
+	reflectAfterTokens: nonNegativeIntegerOrUndefined,
+	observerChunkMaxTokens: positiveIntegerOrUndefined,
+	compactAfterTokens: positiveIntegerOrUndefined,
+	compactAfterTokensMode: compactModeOrUndefined,
+	compactAfterTokensRatio: validRatioOrUndefined,
+	memoryPressureRatio: ratioOrZeroOrUndefined,
+	compactionMaxRetainedTokens: positiveIntegerOrUndefined,
+	compactionSummaryMaxTokens: positiveIntegerOrUndefined,
+	compactionCatchUpMaxChunks: nonNegativeIntegerOrUndefined,
+	workerMemoryMaxTokens: positiveIntegerOrUndefined,
+	observationsPoolMaxTokens: positiveIntegerOrUndefined,
+	observationsPoolTargetTokens: positiveIntegerOrUndefined,
+	agentMaxTurns: positiveIntegerOrUndefined,
+	agentMaxTokens: positiveIntegerOrUndefined,
+	model: normalizeModel,
+	consolidateWhenIdle: booleanOrUndefined,
+	fallbackModel: normalizeModel,
+	showWorkerNotifications: booleanOrUndefined,
+	passive: booleanOrUndefined,
+	arrivalCompressAfterTokens: nonNegativeIntegerOrUndefined,
+	debugLog: booleanOrUndefined,
+};
 
 function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config> {
 	const normalized: Partial<Config> = {};
-	copyPositiveIntegers(value, normalized);
-	copyNonNegativeIntegers(value, normalized);
-	copyBooleans(value, normalized);
-	copyConfiguredModels(value, normalized);
-	if (isCompactAfterTokensMode(value.compactAfterTokensMode)) {
-		normalized.compactAfterTokensMode = value.compactAfterTokensMode;
+	for (const key of Object.keys(CONFIG_PARSERS) as SettingsKey[]) {
+		const parsed = CONFIG_PARSERS[key](value[key]);
+		if (parsed !== undefined) (normalized as Record<string, unknown>)[key] = parsed;
 	}
-	const ratio = validRatioOrUndefined(value.compactAfterTokensRatio);
-	if (ratio !== undefined) normalized.compactAfterTokensRatio = ratio;
 	return normalized;
 }
-
-const GUARD_TARGET_ENV = "PI_REQUEST_GUARD_TARGET_CHARS";
 
 export function readEnvConfig(env: NodeJS.ProcessEnv = process.env): Partial<Config> {
 	const config: Partial<Config> = {};
@@ -438,64 +413,43 @@ export function readEnvConfig(env: NodeJS.ProcessEnv = process.env): Partial<Con
 		if (["1", "true", "yes", "on"].includes(passive)) config.passive = true;
 		if (["0", "false", "no", "off"].includes(passive)) config.passive = false;
 	}
-	const rawGuard = env[GUARD_TARGET_ENV]?.trim();
-	if (rawGuard) {
-		const n = Number(rawGuard);
-		if (Number.isInteger(n) && n >= 0) config.guardTargetChars = n;
-	}
 	return config;
 }
 
-/** Pi's `compaction.enabled` from one settings file, if present and boolean. */
-function readPiCompactionEnabled(path: string): boolean | undefined {
-	if (!existsSync(path)) return undefined;
-	try {
-		const raw = JSON.parse(readFileSync(path, "utf-8")) as Record<string, unknown>;
-		const compaction = raw.compaction;
-		return isRecord(compaction) && typeof compaction.enabled === "boolean" ? compaction.enabled : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-function readNamespacedConfig(path: string): Partial<Config> {
-	if (!existsSync(path)) return {};
+function readSettingsFile(path: string): { config: Partial<Config>; piAutoCompactionEnabled?: boolean } {
+	if (!existsSync(path)) return { config: {} };
 	try {
 		const raw = JSON.parse(readFileSync(path, "utf-8")) as Record<string, unknown>;
 		const nested = raw[SETTINGS_KEY] ?? raw[LEGACY_SETTINGS_KEY];
-		return isRecord(nested) ? normalizeSettingsConfig(nested) : {};
+		const config = isRecord(nested) ? normalizeSettingsConfig(nested) : {};
+		const compaction = raw.compaction;
+		const piAutoCompactionEnabled =
+			isRecord(compaction) && typeof compaction.enabled === "boolean" ? compaction.enabled : undefined;
+		return { config, piAutoCompactionEnabled };
 	} catch {
-		return {};
+		return { config: {} };
 	}
 }
 
 export function loadConfig(cwd: string, env: NodeJS.ProcessEnv = process.env): Config {
-	const globalPath = join(getAgentDir(), "settings.json");
-	const projectPath = join(cwd, ".pi", "settings.json");
-	const globalConfig = readNamespacedConfig(globalPath);
-	const projectConfig = readNamespacedConfig(projectPath);
+	const globalFile = readSettingsFile(join(getAgentDir(), "settings.json"));
+	const projectFile = readSettingsFile(join(cwd, ".pi", "settings.json"));
 	const envConfig = readEnvConfig(env);
 	const merged = {
 		...DEFAULTS,
 		observationsPoolTargetTokens: undefined,
-		...globalConfig,
-		...projectConfig,
+		...globalFile.config,
+		...projectFile.config,
 		...envConfig,
 	};
 	const target =
 		validTargetOrUndefined(merged.observationsPoolTargetTokens, merged.observationsPoolMaxTokens) ??
 		derivedObservationPoolTarget(merged.observationsPoolMaxTokens);
 
-	const piAutoCompactionEnabled =
-		readPiCompactionEnabled(projectPath) ?? readPiCompactionEnabled(globalPath) ?? DEFAULTS.piAutoCompactionEnabled;
-
-	// An inverted watermark pair would evict on every turn: fall back to the defaults.
-	const watermarksValid = merged.evictTargetTokens < merged.evictAboveTokens;
 	return {
 		...merged,
-		evictAboveTokens: watermarksValid ? merged.evictAboveTokens : DEFAULTS.evictAboveTokens,
-		evictTargetTokens: watermarksValid ? merged.evictTargetTokens : DEFAULTS.evictTargetTokens,
 		observationsPoolTargetTokens: target,
-		piAutoCompactionEnabled,
+		piAutoCompactionEnabled:
+			projectFile.piAutoCompactionEnabled ?? globalFile.piAutoCompactionEnabled ?? DEFAULTS.piAutoCompactionEnabled,
 	};
 }

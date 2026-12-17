@@ -30,7 +30,6 @@ The extension loads config once for its runtime. After changing settings, restar
 {
 	"observational-memory": {
 		"observeAfterTokens": 10000,
-		"reflectAfterTokens": 20000,
 		"observerChunkMaxTokens": 60000,
 		"compactAfterTokens": 81000,
 		"observationsPoolMaxTokens": 20000,
@@ -60,7 +59,7 @@ You can omit everything. Defaults work for ordinary sessions, and if `model` is 
 | Setting                        |                       Type |                             Default | What it controls                                                                                                                                                                                                                      |
 | ------------------------------ | -------------------------: | ----------------------------------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `observeAfterTokens`           |           positive integer |                             `10000` | Raw/source token threshold for observer runs.                                                                                                                                                                                         |
-| `reflectAfterTokens`           |           positive integer |                             `20000` | Raw/source token threshold for reflector runs. The reflector can propose drops when the active pool is over target.                                                                                                                   |
+| `reflectAfterTokens`           |       non-negative integer |                                 `0` | Zero reflects at compaction. A positive threshold keeps the legacy background cadence.                                                                                                                                                |
 | `observerChunkMaxTokens`       |           positive integer |              derived; minimum `256` | Maximum estimated tokens sent to one observer run. Unset: 20% of the resolved memory model's context window, or `60000` when unknown.                                                                                                 |
 | `compactAfterTokens`           |           positive integer |                             `81000` | Estimated source-entry threshold for proactive auto-compaction, counted after the latest compaction boundary and only up to the observation frontier.                                                                                 |
 | `compactionMaxRetainedTokens`  |           positive integer |                             derived | Maximum estimated source tokens the compaction hook may keep in context when it retains entries the observer has not reached yet. Unset: half of the active session model's context window, or `60000` when unknown.                  |
@@ -109,7 +108,7 @@ Set an explicit value when a provider exposes a context window that differs from
 
 ## `reflectAfterTokens`
 
-Default: `20000`.
+Default: `0`. Reflect when Pi compacts, after observation catch-up and before rendering the summary. Positive values keep the legacy background cadence described below. An explicit zero overrides a positive global threshold.
 
 The reflector uses this source-token threshold. Reflector progress counts source entries between the latest `amnesia.reflections.recorded.data.coversUpToId` marker and the latest observation coverage marker — material the observer has already turned into observations. Source the observer has not reached yet does not count, so an observer draining a large backlog in small chunks does not trigger a reflector pass after every chunk. When Pi reports provider context usage, real context growth of `reflectAfterTokens` since the marker also makes the reflector due.
 
@@ -265,6 +264,18 @@ If the fallback advertises a smaller context window than the primary, the observ
 Default: `true`.
 
 When `false`, the extension hides routine observer, reflector, and curator progress notifications (including deliberate-empty observer info messages). Model fallback/unavailability, worker failures (including observer stream errors), compaction notifications, and explicit `/amnesia:*` command output remain visible.
+
+## `arrivalCompressAfterTokens`
+
+Defaults to `10000` estimated text tokens per new tool result. Set `0` to stop recording new compression plans. Passive mode also skips new plans. Previously recorded plans continue to replay so changing the setting leaves existing prompt bytes stable.
+
+Fresh file reads, recall results, and Codemode output from an incomplete nested trace or a nested read are exempt. Existing `evict*` settings no longer schedule new between-run edits. Existing session edits and their recall markers remain readable.
+
+## `memoryPressureRatio`
+
+Defaults to `0.75`. Once estimated progress reaches this fraction of the proactive compaction threshold, the next run gets a short note to preserve any active goals or unresolved decisions in `working_context`. This uses the same progress estimate and model-specific threshold as the proactive compaction trigger. Set `0` to disable the note. Passive mode disables it too.
+
+Amnesia appends the note to the current branch once per compaction cycle. It uses the next run you already start. A large result or Pi's native compaction can cross its limit between runs before the warning has a chance to appear.
 
 ## `passive`
 

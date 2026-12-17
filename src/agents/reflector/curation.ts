@@ -1,7 +1,5 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { type Static, Type } from "typebox";
-import { nowTimestamp } from "../../serialize.js";
-import { type Reflection, reflectionToSummaryLine } from "../../session-ledger/index.js";
 import {
 	applyWorkingContextEdits,
 	BLOCK_LIMITS_TOKENS,
@@ -10,32 +8,28 @@ import {
 	CURATOR_MANAGED_BLOCKS,
 	type FoldedWorkingContext,
 	formatWorkingContextForPrompt,
-	hasCuratorEditableLines,
+	isCuratorManagedBlock,
 	parseWorkingContextEditInput,
 	type WorkingContextEdit,
 } from "../../working-context/index.js";
 import { agentLog } from "../log.js";
-import { joinOrEmpty, pluralize, runWorkerLoop, type WorkerRunBaseArgs, WorkerStreamError } from "../worker-loop.js";
-import { CURATOR_SYSTEM } from "./prompts.js";
+import { pluralize } from "../worker-loop.js";
 
-export class CuratorStreamError extends WorkerStreamError {
-	constructor(stopReason: string, errorMessage?: string) {
-		super("curator", stopReason, errorMessage);
-		this.name = "CuratorStreamError";
-	}
-}
+/**
+ * Working-context curation prompt appended to the reflector when working context
+ * is included in the pass (project, user, and task blocks; never model-only notes).
+ */
+export const REFLECTOR_CURATION_SYSTEM = `
 
-export interface RunCuratorArgs extends WorkerRunBaseArgs {
-	workingContext: FoldedWorkingContext;
-	/** Active, post-supersession reflections only — never raw turns or superseded reflections (D-52). */
-	activeReflections: readonly Reflection[];
-	/** How many times each reflection id was retrieved via `recall` (D-29). */
-	recallCounts?: ReadonlyMap<string, number>;
-	limits?: Readonly<Record<BlockName, number>>;
-	timestamp?: () => string;
-}
+Working-context curation:
+- You may also call edit_working_context to keep three small system-prompt blocks current across turns and compactions: project, user, and task.
+- Promote only durable, currently active facts from reflections — prioritize items recalled repeatedly ([recalls: N]) and corrections that prevent repeating mistakes. Always set sourceReflectionId to the supporting active reflection id when adding a line.
+- Respect model ownership: lines marked [model] and content retired by [model] in recent history belong to the main agent and cannot be overwritten or re-added.
+- Respect per-block token limits. When a block is near its limit, retire stale or least-useful lines before adding new ones; edits in one call apply sequentially.
+- Retire lines in task, project, or user when they are marked [ref:... superseded] or when reflections show they are completed, superseded, or no longer relevant.
+- If the current working-context blocks are already accurate, do not call edit_working_context.`;
 
-const CuratorEditItemSchema = Type.Object({
+const WorkingContextEditItemSchema = Type.Object({
 	action: Type.Union([Type.Literal("add"), Type.Literal("update"), Type.Literal("retire")]),
 	block: Type.Union([Type.Literal("project"), Type.Literal("user"), Type.Literal("task")]),
 	content: Type.Optional(Type.String({ minLength: 1 })),
@@ -45,40 +39,17 @@ const CuratorEditItemSchema = Type.Object({
 });
 
 const EditWorkingContextSchema = Type.Object({
-	edits: Type.Array(CuratorEditItemSchema, { minItems: 1 }),
+	edits: Type.Array(WorkingContextEditItemSchema, { minItems: 1 }),
 });
 
 type EditWorkingContextArgs = Static<typeof EditWorkingContextSchema>;
 
-type CuratorRunStats = {
+export type WorkingContextCurationStats = {
 	toolCallCount: number;
 	requestedEdits: number;
 	acceptedEdits: number;
 	rejectedEdits: number;
 };
-
-function formatReflectionWithRecall(reflection: Reflection, recallCounts?: ReadonlyMap<string, number>): string {
-	const count = recallCounts?.get(reflection.id) ?? 0;
-	const recallTag = count > 0 ? ` [recalls: ${count}]` : "";
-	return `${reflectionToSummaryLine(reflection)}${recallTag}`;
-}
-
-export function buildCuratorUserPrompt(options: {
-	workingContext: FoldedWorkingContext;
-	activeReflections: readonly Reflection[];
-	recallCounts?: ReadonlyMap<string, number>;
-	limits?: Readonly<Record<BlockName, number>>;
-}): string {
-	const limits = options.limits ?? BLOCK_LIMITS_TOKENS;
-	const blocksText = formatWorkingContextForPrompt(options.workingContext, {
-		limits,
-		blocks: CURATOR_MANAGED_BLOCKS,
-	});
-	const reflectionsText = joinOrEmpty(
-		options.activeReflections.map((reflection) => formatReflectionWithRecall(reflection, options.recallCounts)),
-	);
-	return `CURRENT WORKING CONTEXT:\n${blocksText}\n\nACTIVE REFLECTIONS:\n${reflectionsText}\n\nCall edit_working_context only if a block should be updated, or respond briefly with no tool calls when no change is needed.`;
-}
 
 function formatBlockUsageSummary(state: FoldedWorkingContext, limits: Readonly<Record<BlockName, number>>): string {
 	return CURATOR_MANAGED_BLOCKS.map(
@@ -86,7 +57,7 @@ function formatBlockUsageSummary(state: FoldedWorkingContext, limits: Readonly<R
 	).join(", ");
 }
 
-function formatCuratorToolReply(options: {
+function formatCurationReply(options: {
 	acceptedCount: number;
 	rejections: readonly string[];
 	state: FoldedWorkingContext;
@@ -110,7 +81,7 @@ function existingIdsByBlock(state: FoldedWorkingContext): Record<BlockName, Set<
 	};
 }
 
-function parseCuratorBatch(options: {
+function parseEditBatch(options: {
 	rawEdits: unknown;
 	state: FoldedWorkingContext;
 	timestamp: string;
@@ -136,21 +107,43 @@ function parseCuratorBatch(options: {
 			rejections.push(parsed.reason);
 			continue;
 		}
+		if (
+			parsed.edit.kind === "add" &&
+			isCuratorManagedBlock(parsed.edit.block) &&
+			activeReflectionIds.size > 0 &&
+			!parsed.edit.sourceReflectionId
+		) {
+			rejections.push("add requires a valid active sourceReflectionId");
+			continue;
+		}
 		if (parsed.edit.kind === "add") knownIds[parsed.edit.block].add(parsed.edit.lineId);
 		candidateEdits.push(parsed.edit);
 	}
 	return { candidateEdits, rejections, requestedCount: rawEdits.length };
 }
 
-function buildCuratorTool(options: {
+export function formatWorkingContextSection(
+	workingContext: FoldedWorkingContext,
+	limits: Readonly<Record<BlockName, number>> = BLOCK_LIMITS_TOKENS,
+	activeReflectionIds?: ReadonlySet<string>,
+): string {
+	return formatWorkingContextForPrompt(workingContext, {
+		limits,
+		blocks: CURATOR_MANAGED_BLOCKS,
+		activeReflectionIds,
+	});
+}
+
+export function buildWorkingContextTool(options: {
 	initialState: FoldedWorkingContext;
-	activeReflectionIds: ReadonlySet<string>;
-	limits: Readonly<Record<BlockName, number>>;
+	getActiveReflectionIds: () => ReadonlySet<string>;
+	limits?: Readonly<Record<BlockName, number>>;
 	timestamp: () => string;
 	acceptedEdits: WorkingContextEdit[];
-	stats: CuratorRunStats;
+	stats: WorkingContextCurationStats;
 }): AgentTool<typeof EditWorkingContextSchema> {
-	const { activeReflectionIds, limits, timestamp: getTimestamp, acceptedEdits, stats } = options;
+	const { getActiveReflectionIds, timestamp: getTimestamp, acceptedEdits, stats } = options;
+	const limits = options.limits ?? BLOCK_LIMITS_TOKENS;
 	let currentState = options.initialState;
 
 	return {
@@ -160,11 +153,11 @@ function buildCuratorTool(options: {
 		parameters: EditWorkingContextSchema,
 		execute: async (_id, params: EditWorkingContextArgs) => {
 			stats.toolCallCount++;
-			const batch = parseCuratorBatch({
+			const batch = parseEditBatch({
 				rawEdits: params?.edits,
 				state: currentState,
 				timestamp: getTimestamp(),
-				activeReflectionIds,
+				activeReflectionIds: getActiveReflectionIds(),
 			});
 			stats.requestedEdits += batch.requestedCount;
 
@@ -181,7 +174,7 @@ function buildCuratorTool(options: {
 			stats.acceptedEdits += outcome.accepted.length;
 			stats.rejectedEdits += batch.rejections.length;
 
-			agentLog("curator.tool_call", {
+			agentLog("reflector.working_context_tool_call", {
 				toolCallCount: stats.toolCallCount,
 				requestedEdits: batch.requestedCount,
 				acceptedEdits: outcome.accepted.length,
@@ -193,7 +186,7 @@ function buildCuratorTool(options: {
 				content: [
 					{
 						type: "text",
-						text: formatCuratorToolReply({
+						text: formatCurationReply({
 							acceptedCount: outcome.accepted.length,
 							rejections: batch.rejections,
 							state: currentState,
@@ -209,63 +202,4 @@ function buildCuratorTool(options: {
 			};
 		},
 	};
-}
-
-function logCuratorStart(
-	workingContext: FoldedWorkingContext,
-	activeReflections: readonly Reflection[],
-	recallCounts?: ReadonlyMap<string, number>,
-): void {
-	agentLog("curator.agent_start", {
-		activeReflectionCount: activeReflections.length,
-		recalledReflectionCount: recallCounts?.size ?? 0,
-		blockLineCounts: {
-			project: workingContext.blocks.project.length,
-			user: workingContext.blocks.user.length,
-			task: workingContext.blocks.task.length,
-		},
-	});
-}
-
-export async function runCurator(args: RunCuratorArgs): Promise<WorkingContextEdit[] | undefined> {
-	const { workingContext, activeReflections, recallCounts } = args;
-	if (activeReflections.length === 0 && !hasCuratorEditableLines(workingContext)) {
-		return undefined;
-	}
-
-	const limits = args.limits ?? BLOCK_LIMITS_TOKENS;
-	const timestamp = args.timestamp ?? nowTimestamp;
-	const acceptedEdits: WorkingContextEdit[] = [];
-	const stats: CuratorRunStats = {
-		toolCallCount: 0,
-		requestedEdits: 0,
-		acceptedEdits: 0,
-		rejectedEdits: 0,
-	};
-
-	logCuratorStart(workingContext, activeReflections, recallCounts);
-
-	const tool = buildCuratorTool({
-		initialState: workingContext,
-		activeReflectionIds: new Set(activeReflections.map((reflection) => reflection.id)),
-		limits,
-		timestamp,
-		acceptedEdits,
-		stats,
-	});
-
-	const { streamError } = await runWorkerLoop({
-		agentName: "curator",
-		systemPrompt: CURATOR_SYSTEM,
-		userText: buildCuratorUserPrompt({ workingContext, activeReflections, recallCounts, limits }),
-		tool: tool as unknown as AgentTool,
-		args,
-	});
-
-	if (acceptedEdits.length === 0 && streamError) {
-		throw new CuratorStreamError(streamError.stopReason, streamError.errorMessage);
-	}
-
-	agentLog("curator.result", { ...stats, resultCount: acceptedEdits.length });
-	return acceptedEdits.length > 0 ? acceptedEdits : undefined;
 }
