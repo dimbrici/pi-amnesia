@@ -22,8 +22,13 @@ export function isAmnesiaInternalMessage(entry: Pick<Entry, "type" | "customType
 	);
 }
 
+/** Pi 1.8 persists system prompt / section patches as `type: "message"` with `role: "system"`. */
+export function isSystemMessageEntry(entry: Pick<Entry, "type" | "message">): boolean {
+	return entry.type === "message" && (entry.message as { role?: unknown } | undefined)?.role === "system";
+}
+
 export function isSourceEntry(entry: Entry): boolean {
-	return SOURCE_ENTRY_TYPES.has(entry.type) && !isAmnesiaInternalMessage(entry);
+	return SOURCE_ENTRY_TYPES.has(entry.type) && !isAmnesiaInternalMessage(entry) && !isSystemMessageEntry(entry);
 }
 
 export function entryIndexById(entries: Entry[]): Map<string, number> {

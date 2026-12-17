@@ -494,6 +494,10 @@ function compactionCurator(pi: ExtensionAPI, runtime: Runtime) {
 		if (!coverageId || coverageId === completedCoverage) return;
 		pending = { compactionId: event.compactionEntry.id, coverageId };
 		launch(ctx);
+		// Pi 1.8 emits `session_compact` before clearing its compacting flag (`isIdle()` becomes true on the next turn of the event loop).
+		if (pending && !event.willRetry && !ctx.isIdle?.()) {
+			setTimeout(() => launch(ctx), 0);
+		}
 	}
 
 	return { afterCompaction, launch };
