@@ -184,11 +184,12 @@ function resolveContextBudget(options: {
 	contextWindow: number | undefined;
 	ratio: number;
 	fallback: number;
+	min?: number;
 }): number {
-	const { explicit, contextWindow, ratio, fallback } = options;
-	if (explicit !== undefined && explicit > 0) return explicit;
+	const { explicit, contextWindow, ratio, fallback, min = 1 } = options;
+	if (explicit !== undefined && explicit > 0) return Math.max(min, explicit);
 	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-		return Math.max(1, Math.floor(contextWindow * ratio));
+		return Math.max(min, Math.floor(contextWindow * ratio));
 	}
 	return fallback;
 }
@@ -294,13 +295,13 @@ export const OBSERVER_CHUNK_CONTEXT_RATIO = 0.2;
  * are drained oldest-first across successive runs.
  */
 export function resolveObserverChunkMaxTokens(config: Config, contextWindow: number | undefined): number {
-	if (config.observerChunkMaxTokens !== undefined && config.observerChunkMaxTokens > 0) {
-		return Math.max(OBSERVER_CHUNK_MIN_TOKENS, config.observerChunkMaxTokens);
-	}
-	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-		return Math.max(OBSERVER_CHUNK_MIN_TOKENS, Math.floor(contextWindow * OBSERVER_CHUNK_CONTEXT_RATIO));
-	}
-	return OBSERVER_CHUNK_FALLBACK_MAX_TOKENS;
+	return resolveContextBudget({
+		explicit: config.observerChunkMaxTokens,
+		contextWindow,
+		ratio: OBSERVER_CHUNK_CONTEXT_RATIO,
+		fallback: OBSERVER_CHUNK_FALLBACK_MAX_TOKENS,
+		min: OBSERVER_CHUNK_MIN_TOKENS,
+	});
 }
 
 /** Settings namespace. The upstream observational-memory key is read when this one is absent. */
@@ -357,69 +358,57 @@ function normalizeModel(value: unknown): ConfiguredModel | undefined {
 	return model;
 }
 
-const POSITIVE_INTEGER_KEYS = [
-	"observeAfterTokens",
-	"observerChunkMaxTokens",
-	"compactAfterTokens",
-	"compactionMaxRetainedTokens",
-	"compactionSummaryMaxTokens",
-	"workerMemoryMaxTokens",
-	"observationsPoolMaxTokens",
-	"observationsPoolTargetTokens",
-	"agentMaxTurns",
-	"agentMaxTokens",
-] as const;
-
-const NON_NEGATIVE_INTEGER_KEYS = [
-	"arrivalCompressAfterTokens",
-	"reflectAfterTokens",
-	"compactionCatchUpMaxChunks",
-	"guardTargetChars",
-] as const;
-
-const BOOLEAN_KEYS = ["consolidateWhenIdle", "showWorkerNotifications", "passive", "debugLog"] as const;
-
-function copyPositiveIntegers(value: Record<string, unknown>, target: Partial<Config>): void {
-	for (const key of POSITIVE_INTEGER_KEYS) {
-		const normalizedValue = positiveIntegerOrUndefined(value[key]);
-		if (normalizedValue !== undefined) target[key] = normalizedValue;
-	}
+function nonNegativeIntegerOrUndefined(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
 }
 
-function copyNonNegativeIntegers(value: Record<string, unknown>, target: Partial<Config>): void {
-	for (const key of NON_NEGATIVE_INTEGER_KEYS) {
-		const n = value[key];
-		if (typeof n === "number" && Number.isInteger(n) && n >= 0) target[key] = n;
-	}
+function booleanOrUndefined(value: unknown): boolean | undefined {
+	return typeof value === "boolean" ? value : undefined;
 }
 
-function copyBooleans(value: Record<string, unknown>, target: Partial<Config>): void {
-	for (const key of BOOLEAN_KEYS) {
-		const flag = value[key];
-		if (typeof flag === "boolean") target[key] = flag;
-	}
+function ratioOrZeroOrUndefined(value: unknown): number | undefined {
+	return value === 0 ? 0 : validRatioOrUndefined(value);
 }
 
-function copyConfiguredModels(value: Record<string, unknown>, target: Partial<Config>): void {
-	const model = normalizeModel(value.model);
-	if (model) target.model = model;
-	const fallbackModel = normalizeModel(value.fallbackModel);
-	if (fallbackModel) target.fallbackModel = fallbackModel;
+function compactModeOrUndefined(value: unknown): CompactAfterTokensMode | undefined {
+	return isCompactAfterTokensMode(value) ? value : undefined;
 }
+
+type SettingsKey = Exclude<keyof Config, "piAutoCompactionEnabled">;
+type ConfigParsers = { [K in SettingsKey]: (value: unknown) => Config[K] | undefined };
+
+const CONFIG_PARSERS: ConfigParsers = {
+	observeAfterTokens: positiveIntegerOrUndefined,
+	reflectAfterTokens: nonNegativeIntegerOrUndefined,
+	observerChunkMaxTokens: positiveIntegerOrUndefined,
+	compactAfterTokens: positiveIntegerOrUndefined,
+	compactAfterTokensMode: compactModeOrUndefined,
+	compactAfterTokensRatio: validRatioOrUndefined,
+	memoryPressureRatio: ratioOrZeroOrUndefined,
+	compactionMaxRetainedTokens: positiveIntegerOrUndefined,
+	compactionSummaryMaxTokens: positiveIntegerOrUndefined,
+	compactionCatchUpMaxChunks: nonNegativeIntegerOrUndefined,
+	workerMemoryMaxTokens: positiveIntegerOrUndefined,
+	observationsPoolMaxTokens: positiveIntegerOrUndefined,
+	observationsPoolTargetTokens: positiveIntegerOrUndefined,
+	agentMaxTurns: positiveIntegerOrUndefined,
+	agentMaxTokens: positiveIntegerOrUndefined,
+	model: normalizeModel,
+	consolidateWhenIdle: booleanOrUndefined,
+	fallbackModel: normalizeModel,
+	showWorkerNotifications: booleanOrUndefined,
+	passive: booleanOrUndefined,
+	arrivalCompressAfterTokens: nonNegativeIntegerOrUndefined,
+	guardTargetChars: nonNegativeIntegerOrUndefined,
+	debugLog: booleanOrUndefined,
+};
 
 function normalizeSettingsConfig(value: Record<string, unknown>): Partial<Config> {
 	const normalized: Partial<Config> = {};
-	copyPositiveIntegers(value, normalized);
-	copyNonNegativeIntegers(value, normalized);
-	copyBooleans(value, normalized);
-	copyConfiguredModels(value, normalized);
-	if (isCompactAfterTokensMode(value.compactAfterTokensMode)) {
-		normalized.compactAfterTokensMode = value.compactAfterTokensMode;
+	for (const key of Object.keys(CONFIG_PARSERS) as SettingsKey[]) {
+		const parsed = CONFIG_PARSERS[key](value[key]);
+		if (parsed !== undefined) (normalized as Record<string, unknown>)[key] = parsed;
 	}
-	const ratio = validRatioOrUndefined(value.compactAfterTokensRatio);
-	if (ratio !== undefined) normalized.compactAfterTokensRatio = ratio;
-	const pressureRatio = value.memoryPressureRatio === 0 ? 0 : validRatioOrUndefined(value.memoryPressureRatio);
-	if (pressureRatio !== undefined) normalized.memoryPressureRatio = pressureRatio;
 	return normalized;
 }
 
@@ -441,52 +430,40 @@ export function readEnvConfig(env: NodeJS.ProcessEnv = process.env): Partial<Con
 	return config;
 }
 
-/** Pi's `compaction.enabled` from one settings file, if present and boolean. */
-function readPiCompactionEnabled(path: string): boolean | undefined {
-	if (!existsSync(path)) return undefined;
-	try {
-		const raw = JSON.parse(readFileSync(path, "utf-8")) as Record<string, unknown>;
-		const compaction = raw.compaction;
-		return isRecord(compaction) && typeof compaction.enabled === "boolean" ? compaction.enabled : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-function readNamespacedConfig(path: string): Partial<Config> {
-	if (!existsSync(path)) return {};
+function readSettingsFile(path: string): { config: Partial<Config>; piAutoCompactionEnabled?: boolean } {
+	if (!existsSync(path)) return { config: {} };
 	try {
 		const raw = JSON.parse(readFileSync(path, "utf-8")) as Record<string, unknown>;
 		const nested = raw[SETTINGS_KEY] ?? raw[LEGACY_SETTINGS_KEY];
-		return isRecord(nested) ? normalizeSettingsConfig(nested) : {};
+		const config = isRecord(nested) ? normalizeSettingsConfig(nested) : {};
+		const compaction = raw.compaction;
+		const piAutoCompactionEnabled =
+			isRecord(compaction) && typeof compaction.enabled === "boolean" ? compaction.enabled : undefined;
+		return { config, piAutoCompactionEnabled };
 	} catch {
-		return {};
+		return { config: {} };
 	}
 }
 
 export function loadConfig(cwd: string, env: NodeJS.ProcessEnv = process.env): Config {
-	const globalPath = join(getAgentDir(), "settings.json");
-	const projectPath = join(cwd, ".pi", "settings.json");
-	const globalConfig = readNamespacedConfig(globalPath);
-	const projectConfig = readNamespacedConfig(projectPath);
+	const globalFile = readSettingsFile(join(getAgentDir(), "settings.json"));
+	const projectFile = readSettingsFile(join(cwd, ".pi", "settings.json"));
 	const envConfig = readEnvConfig(env);
 	const merged = {
 		...DEFAULTS,
 		observationsPoolTargetTokens: undefined,
-		...globalConfig,
-		...projectConfig,
+		...globalFile.config,
+		...projectFile.config,
 		...envConfig,
 	};
 	const target =
 		validTargetOrUndefined(merged.observationsPoolTargetTokens, merged.observationsPoolMaxTokens) ??
 		derivedObservationPoolTarget(merged.observationsPoolMaxTokens);
 
-	const piAutoCompactionEnabled =
-		readPiCompactionEnabled(projectPath) ?? readPiCompactionEnabled(globalPath) ?? DEFAULTS.piAutoCompactionEnabled;
-
 	return {
 		...merged,
 		observationsPoolTargetTokens: target,
-		piAutoCompactionEnabled,
+		piAutoCompactionEnabled:
+			projectFile.piAutoCompactionEnabled ?? globalFile.piAutoCompactionEnabled ?? DEFAULTS.piAutoCompactionEnabled,
 	};
 }
