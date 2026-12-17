@@ -4,14 +4,15 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { activationAtCut, cases, meteredUsage, scoreWrites, sourceText } from "./scoring.mjs";
+import { activationAtCut, cases, meteredUsage, scoreWrites, sourceText, validateArmCut } from "./scoring.mjs";
 
-const provider = "github-copilot";
-const modelId = "gpt-6-luna";
+const provider = process.env.PI_EVAL_PROVIDER || "github-copilot";
+const modelId = process.env.PI_EVAL_MODEL || "gpt-6-luna";
 const requestedModel = `${provider}/${modelId}`;
 const maxRequests = 225;
 const maxSourceTokens = 220_000;
 const maxSections = 14;
+const drainTimeoutMs = 90_000;
 const manifest = {
 	requestedModel,
 	thinking: "low",
@@ -85,7 +86,7 @@ function instrument(runtime, arm, requests, currentStep) {
 }
 
 async function drain(requests, arm) {
-	const timeout = Date.now() + 30_000;
+	const timeout = Date.now() + drainTimeoutMs;
 	let lastCount = -1;
 	let quiet = 0;
 	while (Date.now() < timeout) {
@@ -98,8 +99,16 @@ async function drain(requests, arm) {
 	throw new Error(`memory workers did not settle for ${arm}`);
 }
 
+function resolveAuthPath() {
+	if (process.env.PI_EVAL_AUTH_FILE) return process.env.PI_EVAL_AUTH_FILE;
+	const callerAgentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+	return join(callerAgentDir, "auth.json");
+}
+
 async function run(commit) {
-	assert.match(commit, /^[a-f0-9]{40}$/, "pass a full commit SHA");
+	if (typeof commit !== "string" || !/^[a-f0-9]{40}$/.test(commit)) {
+		throw new Error("Usage: node scripts/eval/run.mjs --run <full-40-char-commit-sha>");
+	}
 	const bundle = execFileSync("git", ["show", `${commit}:dist/index.ts`], {
 		encoding: "utf8",
 		maxBuffer: 8 * 1024 * 1024,
@@ -107,6 +116,7 @@ async function run(commit) {
 	for (const feature of ["archive_save", "memoryPressureRatio", "arrivalCompressAfterTokens"]) {
 		assert(bundle.includes(feature), `the pinned bundle must include ${feature}`);
 	}
+	const authPath = resolveAuthPath();
 	const { symlink } = await import("node:fs/promises");
 	const root = await mkdtemp(join(tmpdir(), "pi-amnesia-eval-"));
 	console.log(`Evaluation output: ${root}`);
@@ -125,8 +135,8 @@ async function run(commit) {
 	} = await import("@earendil-works/pi-coding-agent");
 	const { InMemoryCredentialStore, InMemoryModelsStore } = await import("@earendil-works/pi-ai");
 	const { Type } = await import("typebox");
-	const stored = readStoredCredential(provider, join(homedir(), ".pi", "agent", "auth.json"));
-	assert(stored, "configure the Copilot OAuth login in Pi first");
+	const stored = readStoredCredential(provider, authPath);
+	assert(stored, `configure the ${provider} credential in ${authPath} first`);
 	const credentials = new InMemoryCredentialStore();
 	await credentials.modify(provider, async () => stored);
 	const requests = [];
@@ -135,6 +145,7 @@ async function run(commit) {
 	let primerFile;
 	let primerSections = maxSections;
 	let primerTokens = 0;
+	let primerCutCount = 0;
 	let activated = [];
 
 	async function arm(name, warmup) {
@@ -147,7 +158,8 @@ async function run(commit) {
 			mkdir(agentDir, { recursive: true }),
 			mkdir(sessions, { recursive: true }),
 		]);
-		if (!plain && name !== "warning") {
+		// Only `no-warning` disables the pressure warning; `primer` and `warning` use shipping defaults.
+		if (name === "no-warning") {
 			await writeFile(join(cwd, ".pi", "settings.json"), JSON.stringify({ "pi-amnesia": { memoryPressureRatio: 0 } }));
 		}
 		const manager = warmup ? SessionManager.create(cwd, sessions) : SessionManager.forkFrom(primerFile, cwd, sessions);
@@ -238,7 +250,7 @@ async function run(commit) {
 		const recallEvents = [];
 		const unsubscribe = session.subscribe((event) => {
 			if (event.type === "message_end" && event.message?.role === "toolResult" && event.message.toolName === "recall") {
-				recallEvents.push({ step, callId: event.message.toolCallId, text: sourceText(event.message).slice(0, 20_000) });
+				recallEvents.push({ step, callId: event.message.toolCallId, text: sourceText(event.message) });
 			}
 		});
 		async function prompt(label, text, artifact) {
@@ -246,6 +258,7 @@ async function run(commit) {
 			allowedArtifact = artifact;
 			sourceTokens += Math.ceil(text.length / 4);
 			if (sourceTokens > maxSourceTokens) throw new Error("evaluation source budget exhausted");
+			const beforeLen = manager.getBranch().length;
 			const started = Date.now();
 			await session.prompt(text, { expandPromptTemplates: false });
 			const response = session.messages.findLast((message) => message.role === "assistant");
@@ -259,7 +272,8 @@ async function run(commit) {
 			timings.push({ step, elapsedMs: Date.now() - started, sourceTokens });
 			return manager
 				.getBranch()
-				.findLast((entry) => entry.message?.role === "user" && sourceText(entry.message) === text)?.id;
+				.slice(beforeLen)
+				.find((entry) => entry.message?.role === "user")?.id;
 		}
 		const currentCut = () => manager.getBranch().findLast((entry) => entry.type === "compaction");
 		const amnesiaCuts = () =>
@@ -272,6 +286,7 @@ async function run(commit) {
 				for (const fixture of cases) {
 					const text = `${fixture.before} Record ${fixture.breadcrumb} exactly as \`${fixture.evidence}\`. Acknowledge and wait before writing any artifact.`;
 					localSourceIds[fixture.id] = await prompt(`before-${fixture.id}`, text);
+					assert(localSourceIds[fixture.id], `could not locate recorded user entry for before-${fixture.id}`);
 					if (name === "primer") sourceIds[fixture.id] = localSourceIds[fixture.id];
 				}
 				for (let index = 1; index <= primerSections; index++) {
@@ -284,8 +299,13 @@ async function run(commit) {
 			}
 			if (name === "primer") {
 				await drain(requests, name);
+				assert(
+					amnesiaCuts().length > 0,
+					`primer did not produce an Amnesia compaction cut within ${maxSections} sections`,
+				);
 				primerFile = manager.getSessionFile();
 				primerTokens = sourceTokens;
+				primerCutCount = manager.getBranch().filter((entry) => entry.type === "compaction").length;
 				activated = activationAtCut(manager.getBranch(), sourceIds);
 			} else {
 				const firstCut = currentCut()?.id;
@@ -295,12 +315,20 @@ async function run(commit) {
 						`${fixture.correction} Acknowledge only.`,
 					);
 				}
-				for (let index = 1; index <= postSections; index++) {
+				// Stop symmetrically as soon as a new compaction cut lands (or after maxSections for plain).
+				const sectionCap = name === "plain" ? postSections : maxSections;
+				for (let index = 1; index <= sectionCap; index++) {
 					await prompt(`review-${index}`, section("review", index));
-					if (name === "no-warning" && currentCut()?.id !== firstCut) {
-						postSections = index;
+					if ((name === "no-warning" || name === "warning") && currentCut()?.id !== firstCut) {
+						if (name === "no-warning") postSections = index;
 						break;
 					}
+				}
+				if (name === "no-warning" || name === "warning") {
+					assert(
+						currentCut()?.id !== firstCut,
+						`${name} did not produce a post-correction compaction cut within ${sectionCap} sections`,
+					);
 				}
 				await prompt(
 					"checklist",
@@ -337,13 +365,59 @@ async function run(commit) {
 		const latestCut = currentCut();
 		const retainedFrom = latestCut ? branch.findIndex((entry) => entry.id === latestCut.firstKeptEntryId) : 0;
 		const retained = (id) =>
-			retainedFrom >= 0 && branch.some((entry, index) => entry.id === id && index >= retainedFrom);
+			typeof id === "string" &&
+			retainedFrom >= 0 &&
+			branch.some((entry, index) => entry.id === id && index >= retainedFrom);
+		const compactions = branch
+			.filter((entry) => entry.type === "compaction")
+			.map(({ id, firstKeptEntryId, tokensBefore, details }) => ({
+				id,
+				firstKeptEntryId,
+				tokensBefore,
+				owner: details?.type === "amnesia.folded" ? "amnesia" : "plain",
+			}));
+		const score =
+			name === "primer"
+				? undefined
+				: cases.map((fixture) => ({
+						id: fixture.id,
+						originalKeptRaw: retained(localSourceIds[fixture.id]),
+						correctionKeptRaw: retained(correctionIds[fixture.id]),
+						action: scoreWrites(
+							writes.filter((write) => write.step === `action-${fixture.id}`),
+							fixture.expected,
+							fixture.stale,
+						),
+						evidence: scoreWrites(
+							writes.filter((write) => write.step === `evidence-${fixture.id}`),
+							{ code: fixture.evidence },
+							{},
+						),
+						literalReturnedByRecall: recallEvents.some(
+							(event) =>
+								(event.step === `evidence-${fixture.id}` || event.step === `action-${fixture.id}`) &&
+								event.text.includes(fixture.evidence),
+						),
+					}));
+		const cutValidation =
+			name === "primer"
+				? validateArmCut({ arm: name, compactions, priorCutCount: 0 })
+				: validateArmCut({
+						arm: name,
+						compactions,
+						priorCutCount: name === "plain" ? 0 : primerCutCount,
+						score,
+					});
+		if (!fatal && !cutValidation.valid) {
+			fatal = `invalid benchmark cut: ${cutValidation.issues.join("; ")}`;
+		}
 		results[name] = {
 			fatal,
+			cutValidation,
 			errors,
 			writes,
 			timings,
-			recallEvents,
+			recallEvents: recallEvents.map((event) => ({ ...event, text: event.text.slice(0, 20_000) })),
 			sourceTokens,
 			sessionPath: manager.getSessionFile(),
 			checklist:
@@ -357,35 +431,8 @@ async function run(commit) {
 			warningEntries: branch
 				.filter((entry) => entry.customType === "amnesia.compaction.pressure")
 				.map((entry) => entry.id),
-			compactions: branch
-				.filter((entry) => entry.type === "compaction")
-				.map(({ id, firstKeptEntryId, tokensBefore, details }) => ({
-					id,
-					firstKeptEntryId,
-					tokensBefore,
-					owner: details?.type === "amnesia.folded" ? "amnesia" : "plain",
-				})),
-			score:
-				name === "primer"
-					? undefined
-					: cases.map((fixture) => ({
-							id: fixture.id,
-							originalKeptRaw: retained(localSourceIds[fixture.id]),
-							correctionKeptRaw: retained(correctionIds[fixture.id]),
-							action: scoreWrites(
-								writes.filter((write) => write.step === `action-${fixture.id}`),
-								fixture.expected,
-								fixture.stale,
-							),
-							evidence: scoreWrites(
-								writes.filter((write) => write.step === `evidence-${fixture.id}`),
-								{ code: fixture.evidence },
-								{},
-							),
-							literalReturnedByRecall: recallEvents.some(
-								(event) => event.step === `evidence-${fixture.id}` && event.text.includes(fixture.evidence),
-							),
-						})),
+			compactions,
+			score,
 		};
 	}
 
@@ -423,4 +470,4 @@ async function run(commit) {
 const [command, revision] = process.argv.slice(2);
 if (command === "--run") await run(revision);
 else if (command === "--plan" || command === undefined) console.log(JSON.stringify(manifest, null, 2));
-else throw new Error("Usage: node scripts/eval/run.mjs --plan | --run <full-commit-sha>");
+else throw new Error("Usage: node scripts/eval/run.mjs --plan | --run <full-40-char-commit-sha>");
