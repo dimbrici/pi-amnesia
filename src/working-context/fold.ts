@@ -199,6 +199,20 @@ export function foldWorkingContext(entries: readonly Entry[]): FoldedWorkingCont
 	return state;
 }
 
+/** Reflection ids currently pinned in automatic working-context blocks (`project`, `user`, `task`). */
+export function pinnedReflectionIds(entries: readonly Entry[]): Set<string> {
+	const folded = foldWorkingContext(entries);
+	const ids = new Set<string>();
+	for (const block of CURATOR_MANAGED_BLOCKS) {
+		for (const line of folded.blocks[block]) {
+			if (line.author === "curator" && line.sourceReflectionId) {
+				ids.add(line.sourceReflectionId);
+			}
+		}
+	}
+	return ids;
+}
+
 function checkEditExistence(existingIndex: number, edit: WorkingContextEdit): string | undefined {
 	if (edit.kind === "add") {
 		return existingIndex >= 0 ? `line ${edit.lineId} already exists in ${edit.block}` : undefined;

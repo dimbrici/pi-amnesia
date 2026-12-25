@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { registerCompactionHook } from "../src/hooks/compaction-hook.js";
+import { AMNESIA_WORKING_CONTEXT_UPDATED, lineIdForContent } from "../src/working-context/index.js";
 import {
 	compactionEntry,
 	memoryDetails,
@@ -178,5 +179,80 @@ describe("V3 compaction hook", () => {
 			"Amnesia: another compaction is already in progress; cancelling duplicate",
 			"warning",
 		);
+	});
+
+	it("omits pinned reflections from the rendered summary while preserving them in compaction details", async () => {
+		const obs1 = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 10 });
+		const pinnedRef = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"], { content: "Always deploy via canary." });
+		const unpinnedRef = reflection("ffffffffffff", ["aaaaaaaaaaaa"], { content: "Vitest runs unit tests." });
+		const entries: TestEntry[] = [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("om-obs-1", { observations: [obs1], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("om-ref-1", { reflections: [pinnedRef, unpinnedRef], coversUpToId: "raw-1" }),
+			{
+				type: "custom",
+				id: "wc-pin-1",
+				customType: AMNESIA_WORKING_CONTEXT_UPDATED,
+				data: {
+					author: "curator",
+					coversUpToId: "raw-1",
+					edits: [
+						{
+							kind: "add",
+							block: "project",
+							lineId: lineIdForContent("project", pinnedRef.content),
+							content: pinnedRef.content,
+							sourceReflectionId: pinnedRef.id,
+							timestamp: "2026-12-25 21:40",
+						},
+					],
+				},
+			} as unknown as TestEntry,
+		];
+		const { run } = setup({ entries, observationsPoolMaxTokens: 100 });
+
+		const result = (await run("raw-1")) as any;
+
+		// Ledger checkpoint still retains every active reflection.
+		expect(result.compaction.details.reflections.map((r: any) => r.id)).toEqual(["eeeeeeeeeeee", "ffffffffffff"]);
+		// Rendered summary omits the pinned reflection to avoid duplicating `<amnesia_project>`.
+		expect(result.compaction.summary).not.toContain("Always deploy via canary.");
+		expect(result.compaction.summary).toContain("Vitest runs unit tests.");
+		expect(result.compaction.summary).toContain("## Observations");
+	});
+
+	it("falls back to rendering pinned reflections if omitting them would leave an empty summary", async () => {
+		const obs1 = observation("aaaaaaaaaaaa", { sourceEntryIds: ["raw-1"], tokenCount: 10 });
+		const pinnedRef = reflection("eeeeeeeeeeee", ["aaaaaaaaaaaa"], { content: "Always deploy via canary." });
+		const entries: TestEntry[] = [
+			textCustomMessage("raw-1", "aaaa"),
+			observationsRecordedEntry("om-obs-1", { observations: [obs1], coversUpToId: "raw-1" }),
+			reflectionsRecordedEntry("om-ref-1", { reflections: [pinnedRef], coversUpToId: "raw-1" }),
+			observationsDroppedEntry("om-drop-1", { observationIds: ["aaaaaaaaaaaa"], coversUpToId: "raw-1" }),
+			{
+				type: "custom",
+				id: "wc-pin-1",
+				customType: AMNESIA_WORKING_CONTEXT_UPDATED,
+				data: {
+					author: "curator",
+					coversUpToId: "raw-1",
+					edits: [
+						{
+							kind: "add",
+							block: "project",
+							lineId: lineIdForContent("project", pinnedRef.content),
+							content: pinnedRef.content,
+							sourceReflectionId: pinnedRef.id,
+							timestamp: "2026-12-25 21:40",
+						},
+					],
+				},
+			} as unknown as TestEntry,
+		];
+		const { run } = setup({ entries, observationsPoolMaxTokens: 100 });
+
+		const result = (await run("raw-1")) as any;
+
+		expect(result?.compaction?.summary).toContain("Always deploy via canary.");
 	});
 });

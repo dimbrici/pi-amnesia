@@ -841,6 +841,14 @@ describe("pi-amnesia black-box behavioral contract (dist/index.ts in real Pi Age
 			expect(lastForeground.systemPrompt).toContain("Model-only scratch note 77");
 			expect(lastForeground.systemPrompt).toContain("Verify working context continuity");
 			expect(lastForeground.systemPrompt).toContain("Deploy via canary pipeline");
+			// Pinned reflection lives in `<amnesia_project>` without duplicating into `## Reflections` of the summary.
+			const compactEntry = harness.sessionManager.getBranch().findLast((e) => e.type === "compaction") as
+				| { summary?: string; details?: { reflections?: Array<{ content: string }> } }
+				| undefined;
+			expect(compactEntry?.summary).not.toContain("## Reflections");
+			expect(compactEntry?.details?.reflections?.some((r) => r.content.includes("Deploy via canary pipeline"))).toBe(
+				true,
+			);
 			// Working-context curation runs inside Reflector — zero separate Curator LLM requests.
 			expect(harness.requests.filter((r) => r.kind === "curator")).toHaveLength(0);
 			expect(harness.extensionErrors).toEqual([]);

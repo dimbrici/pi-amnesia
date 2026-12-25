@@ -25,6 +25,7 @@ import {
 	unobservedSourceSpanBefore,
 } from "../session-ledger/index.js";
 import { estimateStringTokens } from "../tokens.js";
+import { pinnedReflectionIds } from "../working-context/index.js";
 import { catchUpObserver } from "./compaction-catch-up.js";
 import { runCompactionCorrectionGate } from "./compaction-correction-gate.js";
 
@@ -274,7 +275,19 @@ function renderCutMemory(options: {
 	const projection = buildCompactionProjection(entries, resolution.cut.foldThroughEntryId, {
 		observationsPoolMaxTokens: observationsPoolMaxTokens(runtime),
 	});
-	const rendered = renderSummaryWithBudget(projection.reflections, projection.observations, {
+	// Pinned reflections already ride in `<amnesia_project>` / `<amnesia_user>` /
+	// `<amnesia_task>` via `working-context-hook.ts`. Omit them from the rendered
+	// summary to avoid duplicating them and to leave more summary budget for
+	// observations and unpinned reflections, while keeping `projection.details`
+	// complete. Fall back if omitting them would leave zero records to render.
+	const pinnedIds = pinnedReflectionIds(entries);
+	const unpinnedReflections =
+		pinnedIds.size > 0
+			? projection.reflections.filter((reflection) => !pinnedIds.has(reflection.id))
+			: projection.reflections;
+	const summaryReflections =
+		unpinnedReflections.length > 0 || projection.observations.length > 0 ? unpinnedReflections : projection.reflections;
+	const rendered = renderSummaryWithBudget(summaryReflections, projection.observations, {
 		maxTokens: summaryMaxTokens,
 		files,
 	});
@@ -282,11 +295,11 @@ function renderCutMemory(options: {
 	// A summary that kept no record would replace older context with only
 	// instructions and an omission notice. Decline instead, so Pi's native
 	// summarizer preserves the facts.
-	const hadRecords = projection.reflections.length + projection.observations.length > 0;
+	const hadRecords = summaryReflections.length + projection.observations.length > 0;
 	if (hadRecords && rendered.reflections.length + rendered.observations.length === 0) {
 		debugLog("compaction.summary_budget_empty", {
 			summaryMaxTokens,
-			reflections: projection.reflections.length,
+			reflections: summaryReflections.length,
 			observations: projection.observations.length,
 		});
 		notifyCompaction(
