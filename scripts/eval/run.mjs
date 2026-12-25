@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { buildExtension } from "../build.js";
 import {
 	activationAtCut,
 	cases,
@@ -109,14 +110,33 @@ function resolveAuthPath() {
 	return join(callerAgentDir, "auth.json");
 }
 
+async function loadBundleForCommit(commit) {
+	try {
+		return execFileSync("git", ["show", `${commit}:dist/index.ts`], {
+			encoding: "utf8",
+			maxBuffer: 8 * 1024 * 1024,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+	} catch {
+		const buildRoot = await mkdtemp(join(tmpdir(), "pi-amnesia-eval-build-"));
+		try {
+			const tarPath = join(buildRoot, "src.tar");
+			execFileSync("git", ["archive", "--format=tar", "-o", tarPath, commit], { stdio: "ignore" });
+			execFileSync("tar", ["-xf", tarPath, "-C", buildRoot], { stdio: "ignore" });
+			const outFile = join(buildRoot, "amnesia.ts");
+			await buildExtension({ cwd: buildRoot, outfile: outFile });
+			return await readFile(outFile, "utf8");
+		} finally {
+			await rm(buildRoot, { recursive: true, force: true });
+		}
+	}
+}
+
 async function run(commit) {
 	if (typeof commit !== "string" || !/^[a-f0-9]{40}$/.test(commit)) {
 		throw new Error("Usage: node scripts/eval/run.mjs --run <full-40-char-commit-sha>");
 	}
-	const bundle = execFileSync("git", ["show", `${commit}:dist/index.ts`], {
-		encoding: "utf8",
-		maxBuffer: 8 * 1024 * 1024,
-	});
+	const bundle = await loadBundleForCommit(commit);
 	for (const feature of ["archive_save", "memoryPressureRatio", "arrivalCompressAfterTokens"]) {
 		assert(bundle.includes(feature), `the pinned bundle must include ${feature}`);
 	}
