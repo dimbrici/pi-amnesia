@@ -270,4 +270,43 @@ describe("working-context before_agent_start hook (D-51)", () => {
 		applyWorkingContextToSections(afterRevert, revertedSections);
 		expect(revertedSections[BLOCK_SECTION_NAMES.task]).toContain("Deploy to blue");
 	});
+
+	it("renders live reflection text as the single source of truth for pinned curator lines", () => {
+		const refId = "dddddddddddd";
+		const pinId = lineIdForContent("project", "Stale paraphrase");
+		const entries: Entry[] = [
+			{ type: "message", id: "src-1", message: { role: "user", content: "Use signed_probe for deployments" } },
+			{
+				type: "custom",
+				id: "ref-1",
+				customType: AMNESIA_REFLECTIONS_RECORDED,
+				data: {
+					coversUpToId: "src-1",
+					reflections: [
+						{
+							id: refId,
+							content: "All deployments use signed_probe.",
+							supportingObservationIds: ["eeeeeeeeeeee"],
+							tokenCount: 10,
+							timestamp: "2026-12-17 10:00",
+						},
+					],
+				},
+			},
+			wcEntry("wc-1", "curator", [
+				{
+					kind: "add",
+					block: "project",
+					lineId: pinId,
+					content: "Stale paraphrase",
+					sourceReflectionId: refId,
+					timestamp: "2026-12-17 10:01",
+				},
+			]),
+		];
+		const sections: Record<string, string> = {};
+		applyWorkingContextToSections(entries, sections);
+		expect(sections[BLOCK_SECTION_NAMES.project]).toContain("All deployments use signed_probe.");
+		expect(sections[BLOCK_SECTION_NAMES.project]).not.toContain("Stale paraphrase");
+	});
 });

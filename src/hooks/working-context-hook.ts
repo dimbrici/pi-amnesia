@@ -20,10 +20,10 @@ import {
  * linger in the prompt even if the reflector has not yet retired them.
  */
 export function applyWorkingContextToSections(entries: readonly Entry[], sections: Record<string, string>): void {
-	const activeReflectionIds = new Set(
-		fullProjection(entries as Entry[]).reflections.map((reflection) => reflection.id),
+	const activeReflectionsById = new Map(
+		fullProjection(entries as Entry[]).reflections.map((reflection) => [reflection.id, reflection.content]),
 	);
-	const rendered = renderWorkingContextSections(foldWorkingContext(entries), { activeReflectionIds });
+	const rendered = renderWorkingContextSections(foldWorkingContext(entries), { activeReflectionsById });
 	for (const block of WORKING_CONTEXT_BLOCKS) {
 		const sectionName = BLOCK_SECTION_NAMES[block];
 		const text = rendered[sectionName];

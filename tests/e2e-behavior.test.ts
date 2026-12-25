@@ -771,35 +771,10 @@ describe("pi-amnesia black-box behavioral contract (dist/index.ts in real Pi Age
 					const recToolResult = req.messages.find(
 						(m) => m.role === "toolResult" && m.toolName === "record_reflections",
 					);
-					const editToolResult = req.messages.find(
-						(m) => m.role === "toolResult" && m.toolName === "edit_working_context",
-					);
-					if (editToolResult) return { kind: "text", text: "done" };
-					if (recToolResult && req.toolNames.includes("edit_working_context") && !curated) {
-						curated = true;
-						const newRefId = extractObservationIdsFromPrompt(extractText(recToolResult.content))[0];
-						return {
-							kind: "toolCalls",
-							calls: [
-								{
-									name: "edit_working_context",
-									arguments: {
-										edits: [
-											{
-												action: "add",
-												block: "project",
-												content: "Deploy via canary pipeline",
-												...(newRefId ? { sourceReflectionId: newRefId } : {}),
-											},
-										],
-									},
-								},
-							],
-						};
-					}
 					if (recToolResult) return { kind: "text", text: "done" };
 					const userText = extractText(req.messages.at(-1)?.content);
 					const obsIds = extractObservationIdsFromPrompt(userText);
+					curated = true;
 					return {
 						kind: "toolCalls",
 						calls: [
@@ -808,9 +783,9 @@ describe("pi-amnesia black-box behavioral contract (dist/index.ts in real Pi Age
 								arguments: {
 									reflections: [
 										{
-											content: "Project deploys via canary pipeline.",
+											content: "Deploy via canary pipeline",
 											supportingObservationIds: obsIds.slice(0, 1),
-											date: "2026-12-17",
+											pin: "project",
 										},
 									],
 								},

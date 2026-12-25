@@ -1,3 +1,4 @@
+import { estimateStringTokens } from "../tokens.js";
 import {
 	blockTokenCount,
 	type FoldedWorkingContext,
@@ -23,26 +24,42 @@ function sanitizeSectionText(text: string): string {
 export type RenderWorkingContextOptions = {
 	limits?: Readonly<Record<BlockName, number>>;
 	activeReflectionIds?: ReadonlySet<string>;
+	/** Map of active reflection id -> live reflection content so pinned lines render the single source of truth. */
+	activeReflectionsById?: ReadonlyMap<string, string>;
 };
 
-function isSupersededCuratorLine(line: WorkingContextLine, activeReflectionIds?: ReadonlySet<string>): boolean {
-	return (
-		line.author === "curator" &&
-		line.sourceReflectionId !== undefined &&
-		activeReflectionIds !== undefined &&
-		!activeReflectionIds.has(line.sourceReflectionId)
-	);
+function resolveLineForRender(
+	line: WorkingContextLine,
+	options: { activeReflectionIds?: ReadonlySet<string>; activeReflectionsById?: ReadonlyMap<string, string> },
+): WorkingContextLine | undefined {
+	if (line.author !== "curator" || line.sourceReflectionId === undefined) return line;
+	if (options.activeReflectionsById !== undefined) {
+		const liveContent = options.activeReflectionsById.get(line.sourceReflectionId);
+		if (liveContent === undefined) return undefined;
+		if (liveContent === line.content) return line;
+		return {
+			...line,
+			content: liveContent,
+			tokenCount: estimateStringTokens(`[${line.lineId}] ${liveContent}`),
+		};
+	}
+	if (options.activeReflectionIds !== undefined && !options.activeReflectionIds.has(line.sourceReflectionId)) {
+		return undefined;
+	}
+	return line;
 }
 
 function renderBlockSection(
 	block: BlockName,
 	folded: FoldedWorkingContext,
 	limits: Readonly<Record<BlockName, number>> = BLOCK_LIMITS_TOKENS,
-	activeReflectionIds?: ReadonlySet<string>,
+	resolution: { activeReflectionIds?: ReadonlySet<string>; activeReflectionsById?: ReadonlyMap<string, string> } = {},
 ): string | undefined {
-	const lines = activeReflectionIds
-		? folded.blocks[block].filter((line) => !isSupersededCuratorLine(line, activeReflectionIds))
-		: folded.blocks[block];
+	const lines: WorkingContextLine[] = [];
+	for (const line of folded.blocks[block]) {
+		const resolved = resolveLineForRender(line, resolution);
+		if (resolved) lines.push(resolved);
+	}
 	if (lines.length === 0) return undefined;
 	const used = blockTokenCount(lines);
 	const limit = limits[block];
@@ -67,10 +84,15 @@ export function renderWorkingContextSections(
 	limitsOrOptions?: Readonly<Record<BlockName, number>> | RenderWorkingContextOptions,
 ): Record<string, string> {
 	const limits = isLimitsRecord(limitsOrOptions) ? limitsOrOptions : (limitsOrOptions?.limits ?? BLOCK_LIMITS_TOKENS);
-	const activeReflectionIds = isLimitsRecord(limitsOrOptions) ? undefined : limitsOrOptions?.activeReflectionIds;
+	const resolution = isLimitsRecord(limitsOrOptions)
+		? {}
+		: {
+				activeReflectionIds: limitsOrOptions?.activeReflectionIds,
+				activeReflectionsById: limitsOrOptions?.activeReflectionsById,
+			};
 	const sections: Record<string, string> = {};
 	for (const block of WORKING_CONTEXT_BLOCKS) {
-		const rendered = renderBlockSection(block, folded, limits, activeReflectionIds);
+		const rendered = renderBlockSection(block, folded, limits, resolution);
 		if (rendered) sections[BLOCK_SECTION_NAMES[block]] = rendered;
 	}
 	return sections;

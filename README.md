@@ -33,7 +33,7 @@ Four bounded blocks ride inside pi 1.8's native `systemPromptOptions.sections` s
 | `notes`   | `amnesia_notes`   | 500 tokens | main model only (free-use scratchpad) |
 
 - **Model wins.** The main model edits blocks directly via the `working_context` tool (`add`, `update`, `retire`). Lines added, updated, or retired by the main model are never overwritten or re-added by the reflector, and `notes` is completely hidden from the reflector.
-- **Reflector-driven curation.** By default (`reflectAfterTokens: 0`), the reflector runs synchronously right before compaction (`session_before_compact`), recording durable reflections, superseding stale ones, pruning covered observations, and updating `project`, `user`, and `task` in the same pass. Setting a positive `reflectAfterTokens` runs that reflector pass in the background instead. Automatic lines linked to a superseded reflection are automatically hidden from the prompt on `before_agent_start`.
+- **Reflector-driven pins (pointers, not copies).** By default (`reflectAfterTokens: 0`), the reflector runs synchronously right before compaction (`session_before_compact`), recording durable reflections, superseding stale ones, pruning covered observations, and pinning high-value reflections into `project`, `user`, or `task` directly inside `record_reflections`. Pinned lines render the live reflection text from `fullProjection()` on `before_agent_start`: retracted or superseded reflections disappear immediately, replacements inherit the pin automatically, and per-block token limits are enforced deterministically. Setting a positive `reflectAfterTokens` runs that reflector pass in the background instead.
 
 ## One recall tool
 
