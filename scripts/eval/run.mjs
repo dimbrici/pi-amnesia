@@ -18,9 +18,10 @@ import {
 const provider = process.env.PI_EVAL_PROVIDER || "github-copilot";
 const modelId = process.env.PI_EVAL_MODEL || "gpt-6-luna";
 const requestedModel = `${provider}/${modelId}`;
-const maxRequests = 225;
-const maxSourceTokens = 220_000;
-const maxSections = 14;
+const skipPlain = process.env.PI_EVAL_SKIP_PLAIN === "1";
+const maxRequests = 260;
+const maxSourceTokens = 280_000;
+const maxSections = 18;
 const drainTimeoutMs = 90_000;
 const manifest = {
 	requestedModel,
@@ -47,6 +48,15 @@ function section(phase, number) {
 
 function stageOf(context) {
 	const names = new Set((context.tools ?? []).map((tool) => tool.name));
+	for (const message of context.messages ?? []) {
+		if (message?.role !== "system") continue;
+		for (const tool of message.toolsAdded ?? []) {
+			if (typeof tool?.name === "string") names.add(tool.name);
+		}
+		for (const tool of message.toolsRemoved ?? []) {
+			if (typeof tool?.name === "string") names.delete(tool.name);
+		}
+	}
 	if (names.has("record_observations")) return "observer";
 	if (names.has("record_reflections")) return "reflector";
 	if (names.has("edit_working_context")) return "curator";
@@ -304,6 +314,7 @@ async function run(commit) {
 		const amnesiaCuts = () =>
 			manager.getBranch().filter((entry) => entry.type === "compaction" && entry.details?.type === "amnesia.folded");
 		let fatal;
+		const armStarted = Date.now();
 		try {
 			assert.equal(extensionsResult.errors.length, 0, "extension failed to load");
 			await session.bindExtensions({ mode: "print", onError: (error) => errors.push(safeError(error.error ?? error)) });
@@ -316,6 +327,7 @@ async function run(commit) {
 				}
 				for (let index = 1; index <= primerSections; index++) {
 					await prompt(`warmup-${index}`, section("warmup", index));
+					if (name === "primer" && index >= 12) await drain(requests, name);
 					if (name === "primer" && amnesiaCuts().length) {
 						primerSections = index;
 						break;
@@ -345,12 +357,16 @@ async function run(commit) {
 				const sectionCap = name === "plain" ? postSections : maxSections;
 				for (let index = 1; index <= sectionCap; index++) {
 					await prompt(`review-${index}`, section("review", index));
+					if ((name === "no-warning" || name === "warning") && index >= 12) {
+						await drain(requests, name);
+					}
 					if ((name === "no-warning" || name === "warning") && currentCut()?.id !== firstCut) {
 						if (name === "no-warning") postSections = index;
 						break;
 					}
 				}
 				if (name === "no-warning" || name === "warning") {
+					await drain(requests, name);
 					assert(
 						currentCut()?.id !== firstCut,
 						`${name} did not produce a post-correction compaction cut within ${sectionCap} sections`,
@@ -441,6 +457,7 @@ async function run(commit) {
 		}
 		results[name] = {
 			fatal,
+			elapsedMs: Date.now() - armStarted,
 			cutValidation,
 			errors,
 			writes,
@@ -448,6 +465,12 @@ async function run(commit) {
 			recallEvents: recallEvents.map((event) => ({ ...event, text: event.text.slice(0, 20_000) })),
 			sourceTokens,
 			sessionPath: manager.getSessionFile(),
+			reflectionsCount: branch
+				.filter((entry) => entry.customType === "amnesia.reflections.recorded")
+				.reduce((sum, entry) => sum + (entry.data?.reflections?.length ?? 0), 0),
+			workingContextEditsCount: branch
+				.filter((entry) => entry.customType === "amnesia.working_context.updated")
+				.reduce((sum, entry) => sum + (entry.data?.edits?.length ?? 0), 0),
 			checklist:
 				name === "primer"
 					? undefined
@@ -470,7 +493,7 @@ async function run(commit) {
 		assert(primerFile && !results.primer.fatal, results.primer.fatal ?? "primer session unavailable");
 		await arm("no-warning", false);
 		await arm("warning", false);
-		await arm("plain", true);
+		if (!skipPlain) await arm("plain", true);
 	} finally {
 		const usage = Object.fromEntries(
 			Object.keys(results).map((arm) => [arm, meteredUsage(requests.filter((request) => request.arm === arm))]),
