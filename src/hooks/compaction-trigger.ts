@@ -73,6 +73,25 @@ function buildCompactCallbacks(runtime: Runtime, notify: NotifyFn) {
 	};
 }
 
+const waitingForConsolidation = new WeakMap<Runtime, Promise<void>>();
+
+function scheduleAfterConsolidation(runtime: Runtime, ctx: CompactionTriggerCtx): void {
+	const inflight = runtime.consolidationPromise;
+	if (!inflight || waitingForConsolidation.get(runtime) === inflight) return;
+	waitingForConsolidation.set(runtime, inflight);
+	void inflight
+		.finally(() => {
+			if (waitingForConsolidation.get(runtime) === inflight) {
+				waitingForConsolidation.delete(runtime);
+			}
+			if (runtime.sessionClosed || !isSessionContextActive(ctx) || !ctx.isIdle()) return;
+			maybeTriggerCompaction(runtime, ctx);
+		})
+		.catch(() => {
+			// Best-effort continuation; consolidation errors are already logged by runtime.
+		});
+}
+
 function shouldRunDeferredCompaction(
 	runtime: Runtime,
 	ctx: CompactionTriggerCtx,
@@ -81,6 +100,10 @@ function shouldRunDeferredCompaction(
 ): boolean {
 	if (!ctx.isIdle()) {
 		notify("Amnesia: compaction deferred — agent became busy before compaction", "info");
+		return false;
+	}
+	if (runtime.consolidationInFlight) {
+		scheduleAfterConsolidation(runtime, ctx);
 		return false;
 	}
 	const currentEntries = branchEntries(ctx);
@@ -119,6 +142,10 @@ export function maybeTriggerCompaction(runtime: Runtime, ctx: CompactionTriggerC
 	if (runtime.sessionClosed || !isSessionContextActive(ctx)) return;
 	runtime.ensureConfig(ctx.cwd);
 	if (runtime.config.passive === true || runtime.compactInFlight) return;
+	if (runtime.consolidationInFlight) {
+		scheduleAfterConsolidation(runtime, ctx);
+		return;
+	}
 
 	const entries = branchEntries(ctx);
 	if (!entries) return;
