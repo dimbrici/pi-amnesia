@@ -551,4 +551,70 @@ describe("V3 compaction trigger", () => {
 			expect(runtime.compactInFlight).toBe(false);
 		});
 	});
+
+	describe("consolidation serialization", () => {
+		function startFakeConsolidation(runtime: any) {
+			let finish!: () => void;
+			const done = new Promise<void>((resolve) => {
+				finish = () => {
+					runtime.consolidationInFlight = false;
+					runtime.consolidationPromise = null;
+					resolve();
+				};
+			});
+			runtime.consolidationInFlight = true;
+			runtime.consolidationPromise = done;
+			return { finish, done };
+		}
+
+		it("waits for an in-flight consolidation to finish before triggering proactive compaction", async () => {
+			const { handler, runtime } = captureHandler({ compactAfterTokens: 3 });
+			const ctx = fakeCtx([dueBranch]);
+			const { finish, done } = startFakeConsolidation(runtime);
+
+			handler(agentSettled(), ctx);
+			handler(agentSettled(), ctx);
+			await vi.runAllTimersAsync();
+
+			expect(ctx.compact).not.toHaveBeenCalled();
+			expect(runtime.compactInFlight).toBe(false);
+
+			finish();
+			await done;
+			await vi.runAllTimersAsync();
+
+			expect(ctx.compact).toHaveBeenCalledTimes(1);
+		});
+
+		it("does not compact after consolidation finishes if the agent became busy", async () => {
+			const { handler, runtime } = captureHandler({ compactAfterTokens: 3 });
+			let idle = true;
+			const ctx = fakeCtx([dueBranch], { isIdle: vi.fn(() => idle) });
+			const { finish, done } = startFakeConsolidation(runtime);
+
+			handler(agentSettled(), ctx);
+			idle = false;
+			finish();
+			await done;
+			await vi.runAllTimersAsync();
+
+			expect(ctx.compact).not.toHaveBeenCalled();
+			expect(runtime.compactInFlight).toBe(false);
+		});
+
+		it("does not compact after consolidation finishes if the session shut down", async () => {
+			const { handler, runtime } = captureHandler({ compactAfterTokens: 3 });
+			const ctx = fakeCtx([dueBranch]);
+			const { finish, done } = startFakeConsolidation(runtime);
+
+			handler(agentSettled(), ctx);
+			runtime.sessionClosed = true;
+			finish();
+			await done;
+			await vi.runAllTimersAsync();
+
+			expect(ctx.compact).not.toHaveBeenCalled();
+			expect(runtime.compactInFlight).toBe(false);
+		});
+	});
 });
