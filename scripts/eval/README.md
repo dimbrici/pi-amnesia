@@ -16,3 +16,10 @@ The command prints the isolated temporary directory and writes `result.json` the
 The three cases exercise a replacement, a scoped change, and a retraction. The scorer records `firstWriteCorrect`, whether any accepted write was stale even if a later write fixed it, the final object, an exact source literal, and a short review checklist. Each foreground request records `visibleEvidence`, `visibleStale`, `visibleExpected`, `visibleStaleInWorkingContext` (respecting `sections` `null` deletions), and whether the warning was visible.
 
 `usage` reports continuation-only totals per arm; `fullSessionUsage` adds the shared `primer` requests once to each Amnesia continuation for direct comparison against `plain`. Avoid adding `primer` twice when totaling the overall bill for one benchmark run. Note that models with very large context windows (such as 1M-token models) may not hit native compaction within `maxSourceTokens` on the `plain` arm.
+
+## Additional Task Suites
+
+- `scripts/eval/silent-constraints/` — 5 early repo constraints + 1 correction tested after 4 chained compactions with zero hint to recall (`tests/eval-silent-constraints.test.ts`).
+- `scripts/eval/multi-session-archive/` — cross-session project archive transfer across fresh sessions (`tests/eval-multi-session-archive.test.ts`).
+
+Run outputs stay in local temporary directories and are never committed to the repository.
