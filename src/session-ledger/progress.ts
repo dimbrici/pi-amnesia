@@ -15,8 +15,20 @@ import {
 
 const SOURCE_ENTRY_TYPES = new Set(["message", "custom_message", "branch_summary"]);
 
+/** Internal Amnesia `custom_message` entries (such as compaction pressure warnings) are not user/session source turns. */
+export function isAmnesiaInternalMessage(entry: Pick<Entry, "type" | "customType">): boolean {
+	return (
+		entry.type === "custom_message" && typeof entry.customType === "string" && entry.customType.startsWith("amnesia.")
+	);
+}
+
+/** Pi 1.8 persists system prompt / section patches as `type: "message"` with `role: "system"`. */
+export function isSystemMessageEntry(entry: Pick<Entry, "type" | "message">): boolean {
+	return entry.type === "message" && (entry.message as { role?: unknown } | undefined)?.role === "system";
+}
+
 export function isSourceEntry(entry: Entry): boolean {
-	return SOURCE_ENTRY_TYPES.has(entry.type);
+	return SOURCE_ENTRY_TYPES.has(entry.type) && !isAmnesiaInternalMessage(entry) && !isSystemMessageEntry(entry);
 }
 
 export function entryIndexById(entries: Entry[]): Map<string, number> {

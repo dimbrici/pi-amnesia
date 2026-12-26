@@ -1,4 +1,5 @@
 import type { Message, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
+import { isAmnesiaInternalMessage } from "./session-ledger/progress.js";
 import { estimateStringTokens } from "./tokens.js";
 
 function pad(n: number): string {
@@ -112,6 +113,7 @@ export function serializeConversation(messages: Message[]): string {
 				return `[User bash @ ${time}]: ${bashExecutionText(bash)}`;
 			}
 			if (msg.role === "user") {
+				if ((msg as { role?: unknown }).role === "system") return null;
 				const text = textOnly(msg.content);
 				return `[User @ ${time}]: ${text}`;
 			}
@@ -126,6 +128,7 @@ export function serializeConversation(messages: Message[]): string {
 				if (!body) return null;
 				return `[Assistant @ ${time}]: ${body}`;
 			}
+			if ((msg as { role?: unknown }).role === "system") return null;
 			const text = textOnly(msg.content);
 			return `[Tool result for ${(msg as ToolResultMessage).toolName} @ ${time}]: ${text}`;
 		})
@@ -216,6 +219,8 @@ function truncateSourceBlockToTokenBudget(label: string, rendered: string, maxTo
 }
 
 function isSourceRenderableEntry(entry: RenderableEntry): boolean {
+	if (isAmnesiaInternalMessage({ type: entry.type, customType: entry.customType })) return false;
+	if (entry.type === "message" && (entry.message as { role?: unknown } | undefined)?.role === "system") return false;
 	return entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary";
 }
 
@@ -293,6 +298,7 @@ function renderRecallMessage(entry: RenderableEntry): string | null {
 		if (!body) return null;
 		return `[Assistant @ ${time}]: ${body}`;
 	}
+	if ((msg as { role?: unknown }).role === "system") return null;
 	return `[Tool result: ${(msg as ToolResultMessage).toolName} @ ${time}]: ${textAndPlaceholders(msg.content)}`;
 }
 

@@ -172,13 +172,13 @@ If no observations are generated, the worker writes no entry and does not advanc
 
 ## Reflection and pruning
 
-1. After any due observer work, check the reflector clock against `reflectAfterTokens` and require observation coverage on the active branch.
+1. Before rendering a compaction, check for observations after the last reflection coverage marker. With a positive `reflectAfterTokens`, keep the background threshold and use the pre-compaction pass only for pending corrections.
 2. Give the reflector a bounded slice of reflections and observations. Each observation shows its current coverage tier. When the folded active observation pool is above `observationsPoolTargetTokens`, include an approximate maximum drop count and reserve some prompt space for older covered observations.
 3. After the worker returns, check that its branch snapshot still belongs to the active branch. Append new reflections and supersessions using the observation coverage marker.
 4. When at least one new reflection was recorded, check proposed drops against the updated ledger. Only active observations with surviving coverage through that same marker can be tombstoned. Proposals are deduplicated and capped, preferring stronger coverage, lower relevance, and older timestamps.
 5. Curate the working context after a recorded reflection or supersession.
 
-A partial worker stream can preserve valid reflections. Its drop proposals are discarded. The synchronous correction gate before compaction runs reflection without pruning.
+A partial worker stream can preserve valid reflections. Its drop proposals are discarded. The correction-only pass for the legacy background cadence runs without pruning. Under the default compaction cadence, eligible pruning follows successful reflection and supersession.
 
 ## Auto-compaction trigger
 
@@ -197,7 +197,7 @@ ledger entries and compaction metadata contribute zero. The trigger uses this
 same raw metric before scheduling and in the deferred re-check, then calls
 `ctx.compact()` when all checks pass.
 
-This trigger does not wait for observer, reflector, or curator promises. That is intentional: background memory work should never make compaction feel stuck.
+The default reflection pass runs synchronously inside compaction. The curator runs in the background after Pi persists the compaction and becomes idle. Observer catch-up and safe cut handling protect source coverage when an observer is behind.
 
 ## Compaction hook
 

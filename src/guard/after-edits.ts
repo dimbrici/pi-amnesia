@@ -1,21 +1,57 @@
 import { isAmnesiaText } from "../evict/markers.js";
-import { hasSignedBlock, isSignedBlock, turnStartIndex } from "./guard.js";
-import { REASONING_TRIMMED } from "./trim.js";
 
-type Block = { type?: unknown; text?: unknown };
-type Message = { role?: unknown; content?: unknown };
+const SIGNING_APIS = new Set(["anthropic-messages", "bedrock-converse-stream"]);
+export const REASONING_TRIMMED = "[earlier reasoning trimmed to fit the request size limit]";
+
+type Block = { type?: unknown; text?: unknown; thinkingSignature?: unknown; signature?: unknown };
+type Message = { role?: unknown; api?: unknown; content?: unknown };
+
+function isSignedBlock(block: Block | undefined, message: Message | undefined): boolean {
+	return (
+		block?.type === "redacted_thinking" ||
+		(block?.type === "thinking" &&
+			typeof message?.api === "string" &&
+			SIGNING_APIS.has(message.api) &&
+			Boolean(block.thinkingSignature || block.signature))
+	);
+}
+
+function hasSignedBlock(message: Message | undefined): boolean {
+	return (
+		message?.role === "assistant" &&
+		Array.isArray(message.content) &&
+		(message.content as Block[]).some((block) => isSignedBlock(block, message))
+	);
+}
+
+function isTurnStart(messages: readonly Message[], index: number): boolean {
+	return (
+		messages[index]?.role !== "assistant" &&
+		messages[index]?.role !== "toolResult" &&
+		(index === 0 || messages[index - 1]?.role !== "toolResult")
+	);
+}
+
+function turnStartIndex(messages: readonly Message[]): number {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (isTurnStart(messages, i)) return i;
+	}
+	return -1;
+}
 
 function carriesMarker(message: Message): boolean {
-	return message?.role === "toolResult" && Array.isArray(message.content) && (message.content as Block[]).some((block) => isAmnesiaText(block?.text));
+	return (
+		message?.role === "toolResult" &&
+		Array.isArray(message.content) &&
+		(message.content as Block[]).some((block) => isAmnesiaText(block?.text))
+	);
 }
 
 /**
- * Anthropic signs a thinking block over everything before it. An eviction marker is persisted,
- * so pi hands this hook messages that already differ from what the model saw when it signed:
- * the guard's own drop (which compares against the incoming list) cannot see that change. For
- * every finished-turn assistant message after the first marker, signed and redacted thinking is
- * removed. The current turn is never touched. The result depends only on the messages, so the
- * same history always gives the same request and the prompt cache holds.
+ * Anthropic signs a thinking block over everything before it. A legacy persisted
+ * eviction marker changes bytes that preceded later signed thinking blocks. For
+ * every finished-turn assistant message after the first marker, remove signed and
+ * redacted thinking while leaving the current turn untouched.
  */
 export function dropSignedThinkingAfterMarkers<T extends Message>(messages: T[]): T[] {
 	const first = messages.findIndex(carriesMarker);

@@ -1,12 +1,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { resolveCompactAfterTokens } from "../config.js";
-import { observedContextTokensSinceLastCompaction } from "../evict/edits.js";
+import { contextTokensSinceLastCompaction, observedContextTokensSinceLastCompaction } from "../evict/edits.js";
 import type { Runtime } from "../runtime.js";
-import {
-	type Entry,
-	observedTokensSinceLastCompaction,
-	rawTokensSinceLastCompaction,
-} from "../session-ledger/index.js";
+import type { Entry } from "../session-ledger/index.js";
 import { isSessionContextActive } from "./session-context.js";
 
 /**
@@ -17,15 +13,11 @@ import { isSessionContextActive } from "./session-context.js";
  * so count raw tokens; the compaction hook still protects unobserved entries
  * (catch-up, retention, or delegation to Pi's native summarizer).
  *
- * With eviction on, observed tokens are counted after context edits: an evicted
- * output no longer fills the context, so compaction becomes the backstop for
- * what eviction cannot shrink instead of a cliff every session hits.
+ * Both modes reflect arrival compression and any legacy context edits.
  */
 export function compactionProgress(runtime: Runtime, entries: Entry[]): number {
-	if (runtime.config.piAutoCompactionEnabled === false) return rawTokensSinceLastCompaction(entries);
-	return runtime.config.evict
-		? observedContextTokensSinceLastCompaction(entries)
-		: observedTokensSinceLastCompaction(entries);
+	if (runtime.config.piAutoCompactionEnabled === false) return contextTokensSinceLastCompaction(entries);
+	return observedContextTokensSinceLastCompaction(entries);
 }
 
 export function progressLabel(runtime: Runtime): "observed" | "estimated" {
@@ -73,6 +65,25 @@ function buildCompactCallbacks(runtime: Runtime, notify: NotifyFn) {
 	};
 }
 
+const waitingForConsolidation = new WeakMap<Runtime, Promise<void>>();
+
+function scheduleAfterConsolidation(runtime: Runtime, ctx: CompactionTriggerCtx): void {
+	const inflight = runtime.consolidationPromise;
+	if (!inflight || waitingForConsolidation.get(runtime) === inflight) return;
+	waitingForConsolidation.set(runtime, inflight);
+	void inflight
+		.finally(() => {
+			if (waitingForConsolidation.get(runtime) === inflight) {
+				waitingForConsolidation.delete(runtime);
+			}
+			if (runtime.sessionClosed || !isSessionContextActive(ctx) || !ctx.isIdle()) return;
+			maybeTriggerCompaction(runtime, ctx);
+		})
+		.catch(() => {
+			// Best-effort continuation; consolidation errors are already logged by runtime.
+		});
+}
+
 function shouldRunDeferredCompaction(
 	runtime: Runtime,
 	ctx: CompactionTriggerCtx,
@@ -81,6 +92,10 @@ function shouldRunDeferredCompaction(
 ): boolean {
 	if (!ctx.isIdle()) {
 		notify("Amnesia: compaction deferred — agent became busy before compaction", "info");
+		return false;
+	}
+	if (runtime.consolidationInFlight) {
+		scheduleAfterConsolidation(runtime, ctx);
 		return false;
 	}
 	const currentEntries = branchEntries(ctx);
@@ -119,6 +134,10 @@ export function maybeTriggerCompaction(runtime: Runtime, ctx: CompactionTriggerC
 	if (runtime.sessionClosed || !isSessionContextActive(ctx)) return;
 	runtime.ensureConfig(ctx.cwd);
 	if (runtime.config.passive === true || runtime.compactInFlight) return;
+	if (runtime.consolidationInFlight) {
+		scheduleAfterConsolidation(runtime, ctx);
+		return;
+	}
 
 	const entries = branchEntries(ctx);
 	if (!entries) return;

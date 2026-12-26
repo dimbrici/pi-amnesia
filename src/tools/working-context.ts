@@ -10,6 +10,7 @@ import {
 	blockTokenCount,
 	foldWorkingContext,
 	formatWorkingContextForPrompt,
+	isCuratorManagedBlock,
 	parseWorkingContextEditInput,
 } from "../working-context/index.js";
 
@@ -42,7 +43,7 @@ const WorkingContextToolSchema = Type.Object({
 	reason: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "Optional brief reason; helps the background curator respect retirements and overrides.",
+			description: "Optional brief reason; helps the background reflector respect retirements and overrides.",
 		}),
 	),
 });
@@ -79,9 +80,11 @@ export function createWorkingContextTool(pi: ExtensionAPI) {
 		label: "Working context",
 		description:
 			"Edit working-context blocks that stay visible in your system prompt across turns and compactions. " +
-			"Blocks: `project` (project-specific context), `user` (user-specific context), `task` (current task state), " +
-			"and `notes` (your own free-use working memory, never edited by the background curator). " +
-			"Your edits take precedence over the background curator.",
+			"Blocks `project` (project-specific context), `user` (user-specific context), and `task` (current task state) " +
+			"are automatically maintained from reflections by the background reflector at compaction; only use `retire` " +
+			"on those blocks if an existing pin contradicts recent conversation (never copy updated rules into `notes`). " +
+			"`notes` is your own free-use scratchpad (full `add`, `update`, `retire`, never edited by the background reflector). " +
+			"Retirements on managed blocks take precedence over the background reflector.",
 		parameters: WorkingContextToolSchema,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const entries = ctx.sessionManager.getBranch() as Entry[];
@@ -92,6 +95,14 @@ export function createWorkingContextTool(pi: ExtensionAPI) {
 				existingLineIdsForBlock: (block) => new Set(current.blocks[block].map((line) => line.lineId)),
 			});
 			if (!built.ok) return rejectedResult(params, built.reason);
+
+			// Single-writer ownership: the reflector owns add/update on project, user, and task.
+			if (isCuratorManagedBlock(built.edit.block) && built.edit.kind !== "retire") {
+				return rejectedResult(
+					params,
+					`${built.edit.kind} is not allowed on ${built.edit.block}: project, user, and task are automatically maintained from reflections at compaction; only \`retire\` is allowed on those blocks, and \`notes\` is for your own scratchpad.`,
+				);
+			}
 
 			const outcome = applyWorkingContextEdits({ state: current, edits: [built.edit], author: "model" });
 			if (outcome.accepted.length === 0) {

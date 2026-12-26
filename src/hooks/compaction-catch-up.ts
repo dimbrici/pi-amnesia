@@ -1,10 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import { ObserverStreamError, runObserver } from "../agents/observer/agent.js";
-import type { StreamableModelRegistry } from "../agents/worker-stream.js";
+import { ObserverStreamError } from "../agents/observer/agent.js";
 import { resolveObserverChunkMaxTokens, resolveWorkerMemoryMaxTokens } from "../config.js";
 import { debugLog } from "../debug-log.js";
-import type { ResolveResult, Runtime } from "../runtime.js";
+import type { Runtime } from "../runtime.js";
 import { serializeSourceAddressedBranchEntries } from "../serialize.js";
 import {
 	AMNESIA_OBSERVATIONS_RECORDED,
@@ -21,15 +20,13 @@ import {
 } from "../session-ledger/index.js";
 import {
 	type ConsolidationCtx,
+	invokeObserverChunk,
 	type ModelResolver,
 	makeModelResolver,
 	observerChunkContextWindow,
-	runStageWithFallback,
+	type ResolvedModel,
 	toConsolidationCtx,
-	workerThinkingLevel,
-} from "./consolidation-trigger.js";
-
-type ResolvedModel = Extract<ResolveResult, { ok: true }>;
+} from "./worker-runner.js";
 
 export type CatchUpResult = {
 	/** Observer chunks that recorded observations. */
@@ -124,29 +121,17 @@ async function runCatchUpChunk(options: {
 	let observations: Observation[];
 	try {
 		observations =
-			(await runStageWithFallback(
-				workerCtx,
-				"observer",
+			(await invokeObserverChunk({
+				runtime,
+				ctx: workerCtx,
 				resolved,
 				resolver,
-				(worker) =>
-					runObserver({
-						model: worker.model as Parameters<typeof runObserver>[0]["model"],
-						apiKey: worker.apiKey,
-						headers: worker.headers,
-						env: worker.env,
-						priorReflections: memory.reflections.map(reflectionToSummaryLine),
-						priorObservations: memory.observations.map(observationToSummaryLine),
-						chunk,
-						allowedSourceEntryIds: sourceEntryIds,
-						signal,
-						maxTurns: runtime.config.agentMaxTurns,
-						maxOutputTokens: runtime.config.agentMaxTokens,
-						thinkingLevel: workerThinkingLevel(runtime, worker),
-						modelRegistry: ctx.modelRegistry as StreamableModelRegistry,
-					}),
+				priorReflections: memory.reflections.map(reflectionToSummaryLine),
+				priorObservations: memory.observations.map(observationToSummaryLine),
+				chunk,
+				allowedSourceEntryIds: sourceEntryIds,
 				signal,
-			)) ?? [];
+			})) ?? [];
 	} catch (error) {
 		return handleCatchUpError({ pi, ctx, error, chunkIndex, signal });
 	}

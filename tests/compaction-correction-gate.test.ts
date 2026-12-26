@@ -263,3 +263,52 @@ describe("compaction correction gate (D-24)", () => {
 		expect(result.compaction?.details.reflections.map((r) => r.id)).toEqual(["222222222222"]);
 	});
 });
+
+it("distills ordinary observations before a default-mode compaction and prunes after the covering reflection", async () => {
+	const observed = observation("aaaaaaaaaaaa", {
+		sourceEntryIds: ["u0"],
+		content: "Use the signed probe.",
+		tokenCount: 400,
+	});
+	const durable = reflection("111111111111", [observed.id], { content: "The signed probe is required." });
+	const { run, pi, runtime } = setup({
+		entries: [
+			rawMessage("u0", "Use the signed probe."),
+			observationsRecordedEntry("obs-0", { observations: [observed], coversUpToId: "u0" }),
+			rawMessage("u1", "Continue."),
+		],
+	});
+	Object.assign(runtime.config, { reflectAfterTokens: 0, observationsPoolTargetTokens: 1 });
+	mockAgents.runReflector.mockResolvedValueOnce({
+		reflections: [durable],
+		supersessions: [],
+		proposedObservationDropIds: [observed.id],
+	});
+	const result = await run("u1");
+	expect(mockAgents.runReflector).toHaveBeenCalledTimes(1);
+	expect(pi.appendEntry.mock.calls.map(([type]) => type)).toEqual([
+		AMNESIA_REFLECTIONS_RECORDED,
+		AMNESIA_OBSERVATIONS_DROPPED,
+	]);
+	expect(result.compaction?.summary).toContain("The signed probe is required.");
+});
+
+it("records runtime.lastReflectorError and flattens multi-line pre-compaction reflector errors", async () => {
+	const observed = observation("aaaaaaaaaaaa", { sourceEntryIds: ["u0"] });
+	const { run, runtime, ctx } = setup({
+		entries: [
+			rawMessage("u0", "Use the signed probe."),
+			observationsRecordedEntry("obs-0", { observations: [observed], coversUpToId: "u0" }),
+			rawMessage("u1", "Continue."),
+		],
+	});
+	Object.assign(runtime.config, { reflectAfterTokens: 0 });
+	mockAgents.runReflector.mockRejectedValueOnce(new Error('gateway 502\n{\n  "error": "upstream down"\n}'));
+
+	await run("u1");
+
+	expect((runtime as { lastReflectorError?: string }).lastReflectorError).toContain("gateway 502");
+	const warningCall = ctx.ui.notify.mock.calls.find(([, level]) => level === "warning");
+	expect(warningCall?.[0]).toContain("Amnesia: pre-compaction reflector failed: gateway 502");
+	expect(warningCall?.[0]).not.toContain("\n");
+});

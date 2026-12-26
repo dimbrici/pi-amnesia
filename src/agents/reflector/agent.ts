@@ -1,7 +1,7 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { type Static, Type } from "typebox";
 import { hashId } from "../../ids.js";
-import { truncateRecordContent } from "../../serialize.js";
+import { nowTimestamp, truncateRecordContent } from "../../serialize.js";
 import {
 	deriveReflectionTimestamp,
 	type Observation,
@@ -10,6 +10,7 @@ import {
 	reflectionToSummaryLine,
 } from "../../session-ledger/index.js";
 import { estimateStringTokens } from "../../tokens.js";
+import type { BlockName, FoldedWorkingContext, WorkingContextEdit } from "../../working-context/index.js";
 import { agentLog } from "../log.js";
 import {
 	joinOrEmpty,
@@ -26,6 +27,13 @@ import {
 	summarizeCoverageByRelevance,
 	summarizeCoverageTransitionsByRelevance,
 } from "./coverage.js";
+import {
+	compileReflectionPinEdits,
+	formatWorkingContextSection,
+	type ManagedBlockName,
+	REFLECTOR_CURATION_SYSTEM,
+	type ReflectionPinRequest,
+} from "./curation.js";
 import { REFLECTOR_PRUNING_SYSTEM, REFLECTOR_SYSTEM } from "./prompts.js";
 
 export class ReflectorStreamError extends WorkerStreamError {
@@ -35,17 +43,24 @@ export class ReflectorStreamError extends WorkerStreamError {
 	}
 }
 
-interface RunReflectorArgs extends WorkerRunBaseArgs {
+export interface RunReflectorArgs extends WorkerRunBaseArgs {
 	reflections: Reflection[];
 	observations: Observation[];
 	maxObservationDrops?: number;
+	workingContext?: FoldedWorkingContext;
+	recallCounts?: ReadonlyMap<string, number>;
+	workingContextLimits?: Readonly<Record<BlockName, number>>;
+	timestamp?: () => string;
 }
 
 export type ReflectorResult = {
 	reflections: Reflection[];
 	supersessions: ReflectionSupersession[];
 	proposedObservationDropIds?: string[];
+	workingContextEdits?: WorkingContextEdit[];
 };
+
+const PinBlockSchema = Type.Union([Type.Literal("project"), Type.Literal("user"), Type.Literal("task")]);
 
 const RecordReflectionsSchema = Type.Object({
 	reflections: Type.Optional(
@@ -63,6 +78,12 @@ const RecordReflectionsSchema = Type.Object({
 					Type.String({
 						minLength: 1,
 						description: "Brief reason why the listed existing reflections are superseded.",
+					}),
+				),
+				pin: Type.Optional(
+					Type.Union([Type.Literal("project"), Type.Literal("user"), Type.Literal("task")], {
+						description:
+							"Optional working-context block (project, user, or task) to pin this reflection into so it stays visible in the system prompt across compactions.",
 					}),
 				),
 			}),
@@ -84,6 +105,23 @@ const RecordReflectionsSchema = Type.Object({
 		Type.Array(Type.String({ minLength: 1 }), {
 			description:
 				"When pruning is enabled, propose observation ids whose durable meaning is preserved by a surviving reflection.",
+		}),
+	),
+	pinReflections: Type.Optional(
+		Type.Array(
+			Type.Object({
+				reflectionId: Type.String({ minLength: 1 }),
+				block: PinBlockSchema,
+			}),
+			{
+				description:
+					"Optional existing active reflection ids from CURRENT REFLECTIONS to pin into project, user, or task.",
+			},
+		),
+	),
+	unpinReflectionIds: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			description: "Optional pinned reflection ids to unpin from working context (for example completed task items).",
 		}),
 	),
 });
@@ -204,13 +242,29 @@ function recordReflectionBatch(options: {
 	accumulated: Map<string, Reflection>;
 	supersessionsById: Map<string, ReflectionSupersession>;
 	observationsById: ReadonlyMap<string, Pick<Observation, "timestamp">>;
-}): { added: number; duplicates: number; rejected: number; superseded: number; rejectedSupersessions: number } {
-	const { proposals, allowedObservationIds, existingReflectionIds, accumulated, supersessionsById, observationsById } =
-		options;
+	requestedPins: ReflectionPinRequest[];
+}): {
+	added: number;
+	addedIds: string[];
+	duplicates: number;
+	rejected: number;
+	superseded: number;
+	rejectedSupersessions: number;
+} {
+	const {
+		proposals,
+		allowedObservationIds,
+		existingReflectionIds,
+		accumulated,
+		supersessionsById,
+		observationsById,
+		requestedPins,
+	} = options;
 	if (!proposals || proposals.length === 0) {
-		return { added: 0, duplicates: 0, rejected: 0, superseded: 0, rejectedSupersessions: 0 };
+		return { added: 0, addedIds: [], duplicates: 0, rejected: 0, superseded: 0, rejectedSupersessions: 0 };
 	}
 	let added = 0;
+	const addedIds: string[] = [];
 	let duplicates = 0;
 	let rejected = 0;
 	let superseded = 0;
@@ -228,6 +282,7 @@ function recordReflectionBatch(options: {
 		const id = hashId(content);
 		if (existingReflectionIds.has(id) || accumulated.has(id)) {
 			duplicates++;
+			if (proposal.pin) requestedPins.push({ reflectionId: id, block: proposal.pin as ManagedBlockName });
 			continue;
 		}
 		const timestamp = deriveReflectionTimestamp(supportingObservationIds, observationsById);
@@ -239,6 +294,8 @@ function recordReflectionBatch(options: {
 			...(timestamp ? { timestamp } : {}),
 		});
 		added++;
+		addedIds.push(id);
+		if (proposal.pin) requestedPins.push({ reflectionId: id, block: proposal.pin as ManagedBlockName });
 		const sup = recordReplacementSupersessions({
 			supersedeIds: proposal.supersedes,
 			replacedById: id,
@@ -249,7 +306,7 @@ function recordReflectionBatch(options: {
 		superseded += sup.accepted;
 		rejectedSupersessions += sup.rejected;
 	}
-	return { added, duplicates, rejected, superseded, rejectedSupersessions };
+	return { added, addedIds, duplicates, rejected, superseded, rejectedSupersessions };
 }
 
 function buildRecordReflectionsTool(options: {
@@ -259,6 +316,8 @@ function buildRecordReflectionsTool(options: {
 	supersessionsById: Map<string, ReflectionSupersession>;
 	observationsById: ReadonlyMap<string, Pick<Observation, "timestamp">>;
 	proposedObservationDrops: Set<string>;
+	requestedPins: ReflectionPinRequest[];
+	unpinReflectionIds: Set<string>;
 	stats: ReflectorRunStats;
 }): AgentTool<typeof RecordReflectionsSchema> {
 	const {
@@ -268,17 +327,21 @@ function buildRecordReflectionsTool(options: {
 		supersessionsById,
 		observationsById,
 		proposedObservationDrops,
+		requestedPins,
+		unpinReflectionIds,
 		stats,
 	} = options;
 	return {
 		name: "record_reflections",
 		label: "Record reflections",
 		description:
-			"Record new durable reflections with supporting observation ids, and optionally supersede or retract stale existing reflections.",
+			"Record new durable reflections with supporting observation ids, supersede or retract stale reflections, and optionally pin/unpin reflections in working context.",
 		parameters: RecordReflectionsSchema,
 		execute: async (_id, params: RecordReflectionsArgs) => {
 			stats.toolCallCount++;
 			stats.rawProposedReflectionCount += params.reflections?.length ?? 0;
+			const pinsBefore = requestedPins.length;
+			const unpinsBefore = unpinReflectionIds.size;
 			const batch = recordReflectionBatch({
 				proposals: params.reflections,
 				allowedObservationIds,
@@ -286,6 +349,7 @@ function buildRecordReflectionsTool(options: {
 				accumulated,
 				supersessionsById,
 				observationsById,
+				requestedPins,
 			});
 			const retractions = recordRetractionBatch({
 				retractions: params.retractions,
@@ -295,6 +359,16 @@ function buildRecordReflectionsTool(options: {
 			for (const id of params.dropObservationIds ?? []) {
 				if (observationsById.has(id)) proposedObservationDrops.add(id);
 			}
+			for (const item of params.pinReflections ?? []) {
+				const id = item.reflectionId.trim();
+				if (existingReflectionIds.has(id) || accumulated.has(id)) {
+					requestedPins.push({ reflectionId: id, block: item.block as ManagedBlockName });
+				}
+			}
+			for (const rawId of params.unpinReflectionIds ?? []) {
+				const id = rawId.trim();
+				if (id) unpinReflectionIds.add(id);
+			}
 			stats.acceptedReflectionCount += batch.added;
 			stats.duplicateReflectionCount += batch.duplicates;
 			stats.rejectedReflectionCount += batch.rejected;
@@ -302,15 +376,23 @@ function buildRecordReflectionsTool(options: {
 			const totalRejectedSup = batch.rejectedSupersessions + retractions.rejected;
 			stats.acceptedSupersessionCount += totalSuperseded;
 			stats.rejectedSupersessionCount += totalRejectedSup;
+			const recordedIdsNote = batch.addedIds.length > 0 ? ` Recorded ids: ${batch.addedIds.join(", ")}.` : "";
+			const pinsQueued = requestedPins.length - pinsBefore;
+			const unpinsQueued = unpinReflectionIds.size - unpinsBefore;
+			const pinNote =
+				pinsQueued > 0 || unpinsQueued > 0
+					? ` Queued ${pinsQueued} ${pluralize(pinsQueued, "pin")}, ${unpinsQueued} ${pluralize(unpinsQueued, "unpin")}.`
+					: "";
 			return {
 				content: [
 					{
 						type: "text",
-						text: `Recorded ${batch.added} ${pluralize(batch.added, "reflection")}; ${totalSuperseded} ${pluralize(totalSuperseded, "supersession")}; ${batch.duplicates} ${pluralize(batch.duplicates, "duplicate")}; ${batch.rejected + totalRejectedSup} rejected. Total this run: ${accumulated.size} reflections, ${supersessionsById.size} supersessions.`,
+						text: `Recorded ${batch.added} ${pluralize(batch.added, "reflection")}; ${totalSuperseded} ${pluralize(totalSuperseded, "supersession")}; ${batch.duplicates} ${pluralize(batch.duplicates, "duplicate")}; ${batch.rejected + totalRejectedSup} rejected. Total this run: ${accumulated.size} reflections, ${supersessionsById.size} supersessions.${recordedIdsNote}${pinNote}`,
 					},
 				],
 				details: {
 					added: batch.added,
+					acceptedIds: batch.addedIds,
 					superseded: totalSuperseded,
 					duplicates: batch.duplicates,
 					rejected: batch.rejected + totalRejectedSup,
@@ -321,23 +403,48 @@ function buildRecordReflectionsTool(options: {
 	};
 }
 
-function buildReflectorUserPrompt(
-	reflections: readonly Reflection[],
-	observations: readonly Observation[],
-	coverageById: ReadonlyMap<string, ReflectionCoverageTier>,
-	maxObservationDrops: number,
-): string {
-	const reflectionLines = joinOrEmpty(reflections.map(reflectionToSummaryLine));
+function formatReflectionLine(reflection: Reflection, recallCounts?: ReadonlyMap<string, number>): string {
+	const count = recallCounts?.get(reflection.id) ?? 0;
+	const recallTag = count > 0 ? ` [recalls: ${count}]` : "";
+	return `${reflectionToSummaryLine(reflection)}${recallTag}`;
+}
+
+function buildReflectorUserPrompt(options: {
+	reflections: readonly Reflection[];
+	observations: readonly Observation[];
+	coverageById: ReadonlyMap<string, ReflectionCoverageTier>;
+	maxObservationDrops: number;
+	workingContext?: FoldedWorkingContext;
+	recallCounts?: ReadonlyMap<string, number>;
+	workingContextLimits?: Readonly<Record<BlockName, number>>;
+}): string {
+	const {
+		reflections,
+		observations,
+		coverageById,
+		maxObservationDrops,
+		workingContext,
+		recallCounts,
+		workingContextLimits,
+	} = options;
+	const reflectionLines = joinOrEmpty(reflections.map((r) => formatReflectionLine(r, recallCounts)));
 	const observationLines = joinOrEmpty(
 		observations.map((observation) =>
 			observationToReflectorLine(observation, coverageTierForObservation(observation, coverageById)),
 		),
 	);
+	const activeReflectionIds = new Set(reflections.map((reflection) => reflection.id));
+	const workingContextBlock = workingContext
+		? `\n\nCURRENT WORKING CONTEXT:\n${formatWorkingContextSection(workingContext, workingContextLimits, activeReflectionIds)}`
+		: "";
 	const pruning =
 		maxObservationDrops > 0
 			? `\nThe active observation pool is over target. Maximum drops allowed this run: ${maxObservationDrops}. Propose safe drops alongside new reflections.`
 			: "";
-	return `CURRENT REFLECTIONS:\n${reflectionLines}\n\nCURRENT OBSERVATIONS:\n${observationLines}\n\nCrystallize any missing durable facts or patterns into new reflections. If nothing is stable enough, do not call the tool.${pruning}`;
+	const curation = workingContext
+		? ' Set pin ("project", "user", or "task") on reflections that should stay pinned in the system prompt, or use pinReflections / unpinReflectionIds for existing reflections.'
+		: "";
+	return `CURRENT REFLECTIONS:\n${reflectionLines}\n\nCURRENT OBSERVATIONS:\n${observationLines}${workingContextBlock}\n\nCrystallize any missing durable facts or patterns into new reflections. If nothing is stable enough, do not call the tool.${curation}${pruning}`;
 }
 
 function classifyReflectorReason(acceptedCount: number, toolCallCount: number): string {
@@ -350,23 +457,35 @@ function completedReflectorResult(
 	supersessions: ReflectionSupersession[],
 	proposedObservationDrops: ReadonlySet<string>,
 	allowPruning: boolean,
+	workingContextEdits: WorkingContextEdit[],
 ): ReflectorResult | undefined {
-	if (reflections.length === 0 && supersessions.length === 0) return undefined;
+	if (reflections.length === 0 && supersessions.length === 0 && workingContextEdits.length === 0) return undefined;
 	const result: ReflectorResult = { reflections, supersessions };
 	if (allowPruning && reflections.length > 0 && proposedObservationDrops.size > 0) {
 		result.proposedObservationDropIds = [...proposedObservationDrops];
+	}
+	if (workingContextEdits.length > 0) {
+		result.workingContextEdits = workingContextEdits;
 	}
 	return result;
 }
 
 export async function runReflector(args: RunReflectorArgs): Promise<ReflectorResult | undefined> {
-	const { reflections, observations, maxObservationDrops = 0 } = args;
+	const {
+		reflections,
+		observations,
+		maxObservationDrops = 0,
+		workingContext,
+		recallCounts,
+		workingContextLimits,
+	} = args;
 	if (observations.length === 0) return undefined;
 
 	const coverageById = reflectionCoverageMap(observations, reflections);
 	agentLog("reflector.agent_start", {
 		activeObservationCount: observations.length,
 		reflectionCount: reflections.length,
+		hasWorkingContext: Boolean(workingContext),
 		coverageSummaryByRelevance: summarizeCoverageByRelevance(observations, coverageById),
 	});
 
@@ -374,6 +493,8 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 	const supersessionsById = new Map<string, ReflectionSupersession>();
 	const observationsById = new Map(observations.map((observation) => [observation.id, observation]));
 	const proposedObservationDrops = new Set<string>();
+	const requestedPins: ReflectionPinRequest[] = [];
+	const unpinReflectionIds = new Set<string>();
 	const stats: ReflectorRunStats = {
 		toolCallCount: 0,
 		rawProposedReflectionCount: 0,
@@ -383,34 +504,68 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 		acceptedSupersessionCount: 0,
 		rejectedSupersessionCount: 0,
 	};
-	const tool = buildRecordReflectionsTool({
+	const recordTool = buildRecordReflectionsTool({
 		allowedObservationIds: observations.map((observation) => observation.id),
 		existingReflectionIds: new Set(reflections.map((reflection) => reflection.id)),
 		accumulated,
 		supersessionsById,
 		observationsById,
 		proposedObservationDrops,
+		requestedPins,
+		unpinReflectionIds,
 		stats,
 	});
+	const tools: AgentTool[] = [recordTool as unknown as AgentTool];
+
+	let systemPrompt = REFLECTOR_SYSTEM;
+	if (maxObservationDrops > 0) systemPrompt += REFLECTOR_PRUNING_SYSTEM;
+	if (workingContext) systemPrompt += REFLECTOR_CURATION_SYSTEM;
 
 	const { streamError } = await runWorkerLoop({
 		agentName: "reflector",
-		systemPrompt: maxObservationDrops > 0 ? REFLECTOR_SYSTEM + REFLECTOR_PRUNING_SYSTEM : REFLECTOR_SYSTEM,
-		userText: buildReflectorUserPrompt(reflections, observations, coverageById, maxObservationDrops),
-		tool: tool as unknown as AgentTool,
+		systemPrompt,
+		userText: buildReflectorUserPrompt({
+			reflections,
+			observations,
+			coverageById,
+			maxObservationDrops,
+			workingContext,
+			recallCounts,
+			workingContextLimits,
+		}),
+		tools,
 		args,
 	});
 	const acceptedReflections = Array.from(accumulated.values());
 	const acceptedSupersessions = Array.from(supersessionsById.values());
-	const totalAccepted = acceptedReflections.length + acceptedSupersessions.length;
+	const survivingReflections = reflections.filter((reflection) => !supersessionsById.has(reflection.id));
+	const activeReflectionsById = new Map<string, Reflection>(
+		[...survivingReflections, ...acceptedReflections].map((reflection) => [reflection.id, reflection]),
+	);
+	const allowPinEdits =
+		Boolean(workingContext) && (!streamError || acceptedReflections.length > 0 || acceptedSupersessions.length > 0);
+	const acceptedWorkingContextEdits =
+		allowPinEdits && workingContext
+			? compileReflectionPinEdits({
+					workingContext,
+					activeReflectionsById,
+					supersessions: acceptedSupersessions,
+					requestedPins,
+					unpinReflectionIds,
+					recallCounts,
+					limits: workingContextLimits,
+					timestamp: (args.timestamp ?? nowTimestamp)(),
+				})
+			: [];
+	const totalAccepted = acceptedReflections.length + acceptedSupersessions.length + acceptedWorkingContextEdits.length;
 	if (totalAccepted === 0 && streamError) {
 		throw new ReflectorStreamError(streamError.stopReason, streamError.errorMessage);
 	}
-	const survivingReflections = reflections.filter((reflection) => !supersessionsById.has(reflection.id));
 	const afterCoverageById = reflectionCoverageMap(observations, [...survivingReflections, ...acceptedReflections]);
 	agentLog("reflector.result", {
 		reason: classifyReflectorReason(totalAccepted, stats.toolCallCount),
 		...stats,
+		workingContextEdits: acceptedWorkingContextEdits.length,
 		acceptedSupportIdCounts: summarizeSupportIdCounts(acceptedReflections),
 		coverageTransitionsByRelevance: summarizeCoverageTransitionsByRelevance(
 			observations,
@@ -425,5 +580,6 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 		acceptedSupersessions,
 		proposedObservationDrops,
 		maxObservationDrops > 0 && !streamError,
+		acceptedWorkingContextEdits,
 	);
 }

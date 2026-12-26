@@ -76,7 +76,7 @@ It receives an oldest-first chunk of raw/source entries, validates source ids, a
 
 ### Reflector
 
-The reflector runs during background consolidation when its token clock reaches `reflectAfterTokens` and observation coverage exists. It reads a bounded slice of active observations and current reflections, then records durable conclusions and supersessions. Reflections must cite valid supporting observation ids.
+By default, the reflector runs before an Amnesia compaction when there are observations it has yet to review. A positive `reflectAfterTokens` keeps the legacy background cadence. It reads a bounded slice of active observations and current reflections, then records durable conclusions and supersessions. Reflections must cite valid supporting observation ids.
 
 If the active observation pool is above `observationsPoolTargetTokens`, the reflector can propose observation ids to prune as part of the same pass. The extension records new reflections and supersessions first, then accepts only active observations supported by a reflection that survives at the drop's coverage boundary. It caps the number of drops using the pool's token excess and average observation size. The model may propose fewer or none.
 
