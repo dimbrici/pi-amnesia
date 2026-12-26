@@ -1,7 +1,10 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { hasArchivePages, saveArchivePage } from "../src/archive/storage.js";
 import { applyWorkingContextToSections, registerWorkingContextHook } from "../src/hooks/working-context-hook.js";
 import {
 	AMNESIA_OBSERVATIONS_RECORDED,
@@ -11,6 +14,7 @@ import {
 } from "../src/session-ledger/types.js";
 import {
 	AMNESIA_WORKING_CONTEXT_UPDATED,
+	ARCHIVE_PRESENCE_LINE,
 	BLOCK_SECTION_NAMES,
 	lineIdForContent,
 	type WorkingContextEdit,
@@ -308,5 +312,72 @@ describe("working-context before_agent_start hook (D-51)", () => {
 		applyWorkingContextToSections(entries, sections);
 		expect(sections[BLOCK_SECTION_NAMES.project]).toContain("All deployments use signed_probe.");
 		expect(sections[BLOCK_SECTION_NAMES.project]).not.toContain("Stale paraphrase");
+	});
+});
+
+describe("working-context archive presence pointer", () => {
+	const created: string[] = [];
+
+	afterEach(() => {
+		for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true });
+	});
+
+	function workspace(): string {
+		const dir = mkdtempSync(path.join(tmpdir(), "amnesia-wc-hook-"));
+		created.push(dir);
+		return dir;
+	}
+
+	function beforeAgentStart(): (event: unknown, ctx: unknown) => void {
+		let handler: ((event: unknown, ctx: unknown) => void) | undefined;
+		const pi = {
+			on: vi.fn((event: string, fn: (event: unknown, ctx: unknown) => void) => {
+				if (event === "before_agent_start") handler = fn;
+			}),
+		};
+		registerWorkingContextHook(pi as never);
+		if (!handler) throw new Error("before_agent_start handler was not registered");
+		return handler;
+	}
+
+	it("surfaces the archive presence line for a fresh session and clears it when the page is removed", () => {
+		const cwd = workspace();
+		saveArchivePage(cwd, { id: "deploy-notes", title: "Deploy notes", content: "Use signed_probe." });
+		const handler = beforeAgentStart();
+		const ctx = { cwd, sessionManager: { getBranch: () => [] as Entry[] } };
+		const sections: Record<string, string> = {};
+
+		handler({ systemPromptOptions: { sections } }, ctx);
+		expect(sections[BLOCK_SECTION_NAMES.project]).toBe(ARCHIVE_PRESENCE_LINE);
+		expect(sections[BLOCK_SECTION_NAMES.project]).not.toContain("Deploy notes");
+
+		rmSync(path.join(cwd, ".pi/amnesia/archive/deploy-notes.md"));
+		handler({ systemPromptOptions: { sections } }, ctx);
+		expect(sections[BLOCK_SECTION_NAMES.project]).toBeUndefined();
+	});
+
+	it("keeps Pi 1.8's section diff empty after a second archive page is saved", async () => {
+		const systemPromptMod = (await import(
+			pathToFileURL(path.join(getPackageDir(), "dist/core/system-prompt.js")).href
+		)) as {
+			buildSystemPromptSections: (input: { cwd: string; sections?: Record<string, string> }) => Record<string, string>;
+			diffSystemPromptSections: (
+				previous: Record<string, string | null>,
+				current: Record<string, string>,
+			) => Record<string, string | null> | undefined;
+		};
+		const cwd = workspace();
+		saveArchivePage(cwd, { id: "deploy-notes", title: "Deploy notes", content: "Use signed_probe." });
+
+		const sections: Record<string, string> = {};
+		applyWorkingContextToSections([], sections, { hasArchivePages: hasArchivePages(cwd) });
+		const built = systemPromptMod.buildSystemPromptSections({ cwd, sections });
+		expect(built[BLOCK_SECTION_NAMES.project]).toMatch(/^<amnesia_project>\n[\s\S]+\n<\/amnesia_project>$/);
+
+		saveArchivePage(cwd, { id: "second-page", title: "Second page", content: "More notes." });
+		const nextSections: Record<string, string> = {};
+		applyWorkingContextToSections([], nextSections, { hasArchivePages: hasArchivePages(cwd) });
+		const rebuilt = systemPromptMod.buildSystemPromptSections({ cwd, sections: nextSections });
+		expect(systemPromptMod.diffSystemPromptSections(built, rebuilt)).toBeUndefined();
 	});
 });

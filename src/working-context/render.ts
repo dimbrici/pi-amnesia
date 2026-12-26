@@ -17,6 +17,9 @@ import {
 const DEFAULT_HISTORY_LIMIT = 20;
 const MAX_HISTORY_REASON_DISPLAY_CHARS = 200;
 
+export const ARCHIVE_PRESENCE_LINE =
+	"This project has saved archive notes from earlier sessions. Before implementing project-specific configuration, conventions, or integrations, check archive_search (list=true or query=...).";
+
 function sanitizeSectionText(text: string): string {
 	return text.replace(SECTION_XML_TAG_PATTERN, (match) => match.replace(/^</, "&lt;"));
 }
@@ -26,6 +29,8 @@ export type RenderWorkingContextOptions = {
 	activeReflectionIds?: ReadonlySet<string>;
 	/** Map of active reflection id -> live reflection content so pinned lines render the single source of truth. */
 	activeReflectionsById?: ReadonlyMap<string, string>;
+	/** Adds the constant archive presence note to the project block when saved pages exist. */
+	hasArchivePages?: boolean;
 };
 
 function resolveLineForRender(
@@ -54,17 +59,23 @@ function renderBlockSection(
 	folded: FoldedWorkingContext,
 	limits: Readonly<Record<BlockName, number>> = BLOCK_LIMITS_TOKENS,
 	resolution: { activeReflectionIds?: ReadonlySet<string>; activeReflectionsById?: ReadonlyMap<string, string> } = {},
+	hasArchivePages = false,
 ): string | undefined {
 	const lines: WorkingContextLine[] = [];
 	for (const line of folded.blocks[block]) {
 		const resolved = resolveLineForRender(line, resolution);
 		if (resolved) lines.push(resolved);
 	}
-	if (lines.length === 0) return undefined;
+	// The archive note is prompt guidance, not an editable line, so it stays outside the token budget.
+	const presence = block === "project" && hasArchivePages ? ARCHIVE_PRESENCE_LINE : undefined;
+	if (lines.length === 0) return presence;
 	const used = blockTokenCount(lines);
 	const limit = limits[block];
 	const header = `Purpose: ${BLOCK_DESCRIPTIONS[block]}\nUsage: ~${used} / ${limit} tokens`;
-	const body = lines.map((line) => `[${line.lineId}] ${sanitizeSectionText(line.content)}`).join("\n");
+	const body = [
+		...(presence ? [presence] : []),
+		...lines.map((line) => `[${line.lineId}] ${sanitizeSectionText(line.content)}`),
+	].join("\n");
 	return `${header}\n\n${body}`;
 }
 
@@ -90,9 +101,10 @@ export function renderWorkingContextSections(
 				activeReflectionIds: limitsOrOptions?.activeReflectionIds,
 				activeReflectionsById: limitsOrOptions?.activeReflectionsById,
 			};
+	const hasArchivePages = !isLimitsRecord(limitsOrOptions) && limitsOrOptions?.hasArchivePages === true;
 	const sections: Record<string, string> = {};
 	for (const block of WORKING_CONTEXT_BLOCKS) {
-		const rendered = renderBlockSection(block, folded, limits, resolution);
+		const rendered = renderBlockSection(block, folded, limits, resolution, hasArchivePages);
 		if (rendered) sections[BLOCK_SECTION_NAMES[block]] = rendered;
 	}
 	return sections;

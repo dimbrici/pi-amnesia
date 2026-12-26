@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+	hasArchivePages,
 	listArchivePages,
 	MAX_ARCHIVE_BYTES,
 	readArchivePage,
@@ -185,6 +186,48 @@ describe("project archive validation and path boundaries", () => {
 		expect(() => saveArchivePage(project, { ...page, id: "blocked" })).toThrow(/regular files/);
 		expect(existsSync(join(folder(), "blocked.md"))).toBe(false);
 		expect(readFileSync(outside, "utf8")).toBe("keep this");
+	});
+});
+
+describe("project archive presence", () => {
+	it("reports false when the archive directory is missing and never creates it", () => {
+		expect(hasArchivePages(project)).toBe(false);
+		expect(existsSync(join(project, ".pi"))).toBe(false);
+		expect(hasArchivePages(join(project, "missing-workdir"))).toBe(false);
+		expect(existsSync(join(project, ".pi"))).toBe(false);
+	});
+
+	it("reports false for an empty archive or one holding only INDEX.md", () => {
+		mkdirSync(folder(), { recursive: true });
+		expect(hasArchivePages(project)).toBe(false);
+		writeFileSync(join(folder(), "INDEX.md"), "# Project archive\n");
+		expect(hasArchivePages(project)).toBe(false);
+	});
+
+	it("ignores invalid filenames, subdirectories, and symlinks", () => {
+		saveArchivePage(project, page);
+		rmSync(join(folder(), `${page.id}.md`));
+		writeFileSync(join(folder(), "UPPER.md"), "# Invalid id\n\nbody");
+		writeFileSync(join(folder(), "notes.txt"), "not markdown");
+		mkdirSync(join(folder(), "directory.md"));
+		const outside = join(project, "outside.md");
+		writeFileSync(outside, "# External\n\nbody");
+		symlinkSync(outside, join(folder(), "linked.md"));
+		expect(hasArchivePages(project)).toBe(false);
+	});
+
+	it("returns true on the first valid saved Markdown page", () => {
+		saveArchivePage(project, page);
+		expect(hasArchivePages(project)).toBe(true);
+	});
+
+	it("returns false without throwing on a symlinked archive directory", () => {
+		const outside = join(project, "outside");
+		mkdirSync(outside);
+		writeFileSync(join(outside, "saved.md"), "# Saved\n\nbody");
+		mkdirSync(join(project, ".pi/amnesia"), { recursive: true });
+		symlinkSync(outside, join(project, ".pi/amnesia/archive"), "dir");
+		expect(hasArchivePages(project)).toBe(false);
 	});
 });
 

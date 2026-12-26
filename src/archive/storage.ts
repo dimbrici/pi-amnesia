@@ -243,6 +243,34 @@ export function listArchivePages(cwd: string): { pages: ArchivePageSummary[]; mo
 	return { pages, more: false };
 }
 
+/**
+ * Report whether the project archive holds at least one valid saved page.
+ * Reads only directory entries and file metadata so the check stays O(1) in
+ * page size and never creates the archive directory.
+ */
+export function hasArchivePages(cwd: string): boolean {
+	try {
+		const directory = archiveDirectory(cwd, false);
+		if (!directory) return false;
+		for (const name of readdirSync(directory)) {
+			if (!validPageEntryId(name)) continue;
+			const path = join(directory, name);
+			try {
+				const stats = lstatSync(path);
+				if (stats.isSymbolicLink() || !stats.isFile()) continue;
+			} catch {
+				// A file removed or unreadable after readdir is not a visible page.
+				continue;
+			}
+			return true;
+		}
+	} catch {
+		// Missing, symlinked, or inaccessible archive paths mean no visible pages.
+		return false;
+	}
+	return false;
+}
+
 export function searchArchive(cwd: string, query: string): { matches: ArchiveMatch[]; more: boolean } {
 	const pattern = queryPattern(query);
 	const directory = archiveDirectory(cwd, false);
