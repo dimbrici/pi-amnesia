@@ -9,12 +9,18 @@ import {
 	CURATOR_MANAGED_BLOCKS,
 	type FoldedWorkingContext,
 	formatWorkingContextForPrompt,
+	isBlockName,
+	isCuratorManagedBlock,
 	normalizeWorkingContextContent,
 	type WorkingContextEdit,
 	type WorkingContextLine,
 } from "../../working-context/index.js";
 
 export type ManagedBlockName = (typeof CURATOR_MANAGED_BLOCKS)[number];
+
+export function isManagedBlockName(value: unknown): value is ManagedBlockName {
+	return isBlockName(value) && isCuratorManagedBlock(value);
+}
 
 export type ReflectionPinRequest = {
 	reflectionId: string;
@@ -58,6 +64,7 @@ function collectDesiredPins(options: {
 	const desired = new Map<string, ManagedBlockName>();
 	for (const req of options.requestedPins) {
 		const id = req.reflectionId.trim();
+		if (!isManagedBlockName(req.block)) continue;
 		if (!options.activeReflectionsById.has(id) || options.unpinReflectionIds.has(id)) continue;
 		desired.set(id, req.block);
 	}
@@ -99,7 +106,7 @@ function collectRetirementsAndFollowUps(options: {
 						: "source reflection superseded or retracted",
 			});
 
-			if (isInactive) {
+			if (isInactive && !isUnpinned) {
 				const replacementId = replacedByMap.get(refId);
 				if (
 					replacementId &&

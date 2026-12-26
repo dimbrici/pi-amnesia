@@ -38,8 +38,6 @@ function captureHandler(
 		},
 		compactInFlight: args.compactInFlight ?? false,
 		sessionClosed: false,
-		observerPromise: new Promise(() => {}),
-		reflectDropPromise: new Promise(() => {}),
 	};
 	registerCompactionTrigger(pi as never, runtime as never);
 	if (!handler) throw new Error("agent_settled handler was not registered");
@@ -139,16 +137,6 @@ describe("V3 compaction trigger", () => {
 
 		expect(ctx.sessionManager.getBranch).not.toHaveBeenCalled();
 		expect(ctx.compact).not.toHaveBeenCalled();
-	});
-
-	it("does not await observer or reflect/drop promises before compacting", async () => {
-		const { handler } = captureHandler({ compactAfterTokens: 3 });
-		const ctx = fakeCtx([dueBranch]);
-
-		handler(agentSettled(), ctx);
-		await vi.runAllTimersAsync();
-
-		expect(ctx.compact).toHaveBeenCalledTimes(1);
 	});
 
 	it("defers compaction if context is no longer idle", async () => {

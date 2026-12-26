@@ -113,7 +113,6 @@ export function serializeConversation(messages: Message[]): string {
 				return `[User bash @ ${time}]: ${bashExecutionText(bash)}`;
 			}
 			if (msg.role === "user") {
-				if ((msg as { role?: unknown }).role === "system") return null;
 				const text = textOnly(msg.content);
 				return `[User @ ${time}]: ${text}`;
 			}

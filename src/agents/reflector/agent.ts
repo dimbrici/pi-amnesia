@@ -30,7 +30,7 @@ import {
 import {
 	compileReflectionPinEdits,
 	formatWorkingContextSection,
-	type ManagedBlockName,
+	isManagedBlockName,
 	REFLECTOR_CURATION_SYSTEM,
 	type ReflectionPinRequest,
 } from "./curation.js";
@@ -45,6 +45,12 @@ export class ReflectorStreamError extends WorkerStreamError {
 
 export interface RunReflectorArgs extends WorkerRunBaseArgs {
 	reflections: Reflection[];
+	/**
+	 * Full active reflection set at the branch tip (before worker memory bounding).
+	 * Used to validate existing working-context pins so active reflections omitted from the
+	 * bounded prompt are never falsely retired as superseded/retracted.
+	 */
+	allActiveReflections?: readonly Reflection[];
 	observations: Observation[];
 	maxObservationDrops?: number;
 	workingContext?: FoldedWorkingContext;
@@ -282,7 +288,7 @@ function recordReflectionBatch(options: {
 		const id = hashId(content);
 		if (existingReflectionIds.has(id) || accumulated.has(id)) {
 			duplicates++;
-			if (proposal.pin) requestedPins.push({ reflectionId: id, block: proposal.pin as ManagedBlockName });
+			if (isManagedBlockName(proposal.pin)) requestedPins.push({ reflectionId: id, block: proposal.pin });
 			continue;
 		}
 		const timestamp = deriveReflectionTimestamp(supportingObservationIds, observationsById);
@@ -295,7 +301,7 @@ function recordReflectionBatch(options: {
 		});
 		added++;
 		addedIds.push(id);
-		if (proposal.pin) requestedPins.push({ reflectionId: id, block: proposal.pin as ManagedBlockName });
+		if (isManagedBlockName(proposal.pin)) requestedPins.push({ reflectionId: id, block: proposal.pin });
 		const sup = recordReplacementSupersessions({
 			supersedeIds: proposal.supersedes,
 			replacedById: id,
@@ -361,8 +367,8 @@ function buildRecordReflectionsTool(options: {
 			}
 			for (const item of params.pinReflections ?? []) {
 				const id = item.reflectionId.trim();
-				if (existingReflectionIds.has(id) || accumulated.has(id)) {
-					requestedPins.push({ reflectionId: id, block: item.block as ManagedBlockName });
+				if (isManagedBlockName(item.block) && (existingReflectionIds.has(id) || accumulated.has(id))) {
+					requestedPins.push({ reflectionId: id, block: item.block });
 				}
 			}
 			for (const rawId of params.unpinReflectionIds ?? []) {
@@ -411,6 +417,7 @@ function formatReflectionLine(reflection: Reflection, recallCounts?: ReadonlyMap
 
 function buildReflectorUserPrompt(options: {
 	reflections: readonly Reflection[];
+	allActiveReflectionIds?: ReadonlySet<string>;
 	observations: readonly Observation[];
 	coverageById: ReadonlyMap<string, ReflectionCoverageTier>;
 	maxObservationDrops: number;
@@ -420,6 +427,7 @@ function buildReflectorUserPrompt(options: {
 }): string {
 	const {
 		reflections,
+		allActiveReflectionIds,
 		observations,
 		coverageById,
 		maxObservationDrops,
@@ -433,7 +441,7 @@ function buildReflectorUserPrompt(options: {
 			observationToReflectorLine(observation, coverageTierForObservation(observation, coverageById)),
 		),
 	);
-	const activeReflectionIds = new Set(reflections.map((reflection) => reflection.id));
+	const activeReflectionIds = allActiveReflectionIds ?? new Set(reflections.map((reflection) => reflection.id));
 	const workingContextBlock = workingContext
 		? `\n\nCURRENT WORKING CONTEXT:\n${formatWorkingContextSection(workingContext, workingContextLimits, activeReflectionIds)}`
 		: "";
@@ -473,6 +481,7 @@ function completedReflectorResult(
 export async function runReflector(args: RunReflectorArgs): Promise<ReflectorResult | undefined> {
 	const {
 		reflections,
+		allActiveReflections,
 		observations,
 		maxObservationDrops = 0,
 		workingContext,
@@ -481,6 +490,8 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 	} = args;
 	if (observations.length === 0) return undefined;
 
+	const fullActiveReflections = allActiveReflections ?? reflections;
+	const fullActiveReflectionIds = new Set(fullActiveReflections.map((reflection) => reflection.id));
 	const coverageById = reflectionCoverageMap(observations, reflections);
 	agentLog("reflector.agent_start", {
 		activeObservationCount: observations.length,
@@ -526,6 +537,7 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 		systemPrompt,
 		userText: buildReflectorUserPrompt({
 			reflections,
+			allActiveReflectionIds: fullActiveReflectionIds,
 			observations,
 			coverageById,
 			maxObservationDrops,
@@ -539,8 +551,11 @@ export async function runReflector(args: RunReflectorArgs): Promise<ReflectorRes
 	const acceptedReflections = Array.from(accumulated.values());
 	const acceptedSupersessions = Array.from(supersessionsById.values());
 	const survivingReflections = reflections.filter((reflection) => !supersessionsById.has(reflection.id));
+	const survivingFullActiveReflections = fullActiveReflections.filter(
+		(reflection) => !supersessionsById.has(reflection.id),
+	);
 	const activeReflectionsById = new Map<string, Reflection>(
-		[...survivingReflections, ...acceptedReflections].map((reflection) => [reflection.id, reflection]),
+		[...survivingFullActiveReflections, ...acceptedReflections].map((reflection) => [reflection.id, reflection]),
 	);
 	const allowPinEdits =
 		Boolean(workingContext) && (!streamError || acceptedReflections.length > 0 || acceptedSupersessions.length > 0);

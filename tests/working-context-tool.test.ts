@@ -169,4 +169,11 @@ describe("working_context tool (D-28)", () => {
 		expect(readded.details.lineId).not.toBe(origId);
 		expect(foldWorkingContext(branch).blocks.notes.map((l) => l.content)).toEqual(["Task B", "Task A"]);
 	});
+
+	it("reports single-writer ownership rejection before lineId validation on managed blocks", async () => {
+		const { exec } = setup();
+		const res = await exec({ action: "update", block: "project", content: "Updated rule" });
+		expect(res.details.status).toBe("rejected");
+		expect(res.details.reason).toContain("update is not allowed on project");
+	});
 });

@@ -81,8 +81,7 @@ function parseWriteInput(options: {
 }
 
 /**
- * Shared runtime boundary parser for both the main-model `working_context` tool
- * and the background curator's `edit_working_context` tool.
+ * Runtime boundary parser for `working_context` tool edit inputs.
  */
 export function parseWorkingContextEditInput(options: {
 	input: RawWorkingContextEditInput;

@@ -22,7 +22,7 @@ import { registerWorkingContextTool } from "./tools/working-context.js";
  *     plus recent turns and compressed tool output;
  *   - arrival compression: stores an outgoing view alongside the original tool output;
  *   - recall storage: the session file, searched and retrieved through `recall`;
- *   - consolidation: the observer, reflector with observation pruning, and background working-context curator;
+ *   - consolidation: the observer and reflector (observation pruning plus reflection-backed working-context pins);
  *   - compaction: drops old turns once the covered context reaches the configured threshold.
  */
 export default function piAmnesia(pi: ExtensionAPI) {

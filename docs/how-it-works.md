@@ -30,9 +30,8 @@ flowchart TD
     Observer[Observer model call<br/>append amnesia.observations.recorded]
 
     ReflectDue{reflection clock due and observation coverage exists?}
-    Reflector[Reflector worker<br/>propose reflections, supersessions, and optional drops]
-    Persist[Record reflections and supersessions,<br/>then append covered drops]
-    Curator[Curate working context]
+    Reflector[Reflector worker<br/>propose reflections, supersessions, pins, and optional drops]
+    Persist[Record reflections, supersessions,<br/>covered drops, and working-context pins]
 
     CompactDue{raw tokens since compaction<br/>≥ compactAfterTokens<br/>and idle?}
     CompactCall[ctx.compact]
@@ -44,7 +43,7 @@ flowchart TD
     TE --> ObsDue
     ObsDue -- yes --> Observer --> ReflectDue
     ObsDue -- no --> ReflectDue
-    ReflectDue -- yes --> Reflector --> Persist --> Curator
+    ReflectDue -- yes --> Reflector --> Persist
 
     AE --> CompactDue
     CompactDue -- yes --> CompactCall
@@ -197,7 +196,7 @@ ledger entries and compaction metadata contribute zero. The trigger uses this
 same raw metric before scheduling and in the deferred re-check, then calls
 `ctx.compact()` when all checks pass.
 
-The default reflection pass runs synchronously inside compaction. The curator runs in the background after Pi persists the compaction and becomes idle. Observer catch-up and safe cut handling protect source coverage when an observer is behind.
+The default reflection pass runs synchronously inside compaction and updates working-context pins in the same pass. Observer catch-up and safe cut handling protect source coverage when an observer is behind.
 
 ## Compaction hook
 
@@ -314,7 +313,7 @@ Recall ignores old V2 memory by construction because it indexes only V3 ledger e
 - No-output workers append no empty ledger entries.
 - Invalid source/support/drop ids are filtered or rejected by code.
 - Background worker errors are recorded on runtime state and surfaced in `/amnesia:status`.
-- Compaction does not wait for background workers; it folds whatever ledger state is already present.
+- Proactive compaction waits for any in-flight consolidation pass to finish before calling `ctx.compact()`; manual or Pi-native compaction folds whatever ledger state is already present after synchronous catch-up and pre-compaction reflection.
 - Historical or invalid coverage markers are tolerated by progress helpers instead of throwing.
 
 ## V2 behavior

@@ -374,4 +374,137 @@ describe("reflector reflection-backed working-context pins (Design B)", () => {
 			expect.objectContaining({ kind: "retire", block: "task", lineId: staleLineId }),
 		]);
 	});
+
+	it("keeps active pinned reflections when omitted from the bounded prompt slice via allActiveReflections", async () => {
+		const obs = observation("aaaaaaaaaaaa", { content: "Recent unrelated log." });
+		const pinnedRef = reflection("111111111111", [obs.id], { content: "Always use Postgres 16." });
+		const recentRef = reflection("222222222222", [obs.id], { content: "Recent build succeeded." });
+		const pinnedLineId = lineIdForContent("project", pinnedRef.content);
+		const wc = foldWorkingContext([
+			{
+				type: "custom",
+				id: "wc-1",
+				customType: AMNESIA_WORKING_CONTEXT_UPDATED,
+				data: {
+					author: "curator",
+					edits: [
+						{
+							kind: "add",
+							block: "project",
+							lineId: pinnedLineId,
+							content: pinnedRef.content,
+							sourceReflectionId: pinnedRef.id,
+							timestamp: "2026-12-17 12:00",
+						},
+					],
+				},
+			},
+		]);
+
+		let seenPrompt = "";
+		const result = await runReflector({
+			model: FAKE_MODEL,
+			apiKey: "k",
+			// Bounded prompt slice omits pinnedRef, while full branch still has it active.
+			reflections: [recentRef],
+			allActiveReflections: [pinnedRef, recentRef],
+			observations: [obs],
+			workingContext: wc,
+			timestamp: () => "2026-12-17 13:00",
+			agentLoop: fakeLoop(async (prompts) => {
+				seenPrompt = prompts[0].content[0].text;
+			}),
+		});
+
+		expect(seenPrompt).not.toContain("superseded");
+		expect(result).toBeUndefined();
+	});
+
+	it("does not auto-follow replacedById when the superseded reflection was explicitly unpinned", async () => {
+		const obs = observation("aaaaaaaaaaaa", { content: "Task switched." });
+		const oldRef = reflection("111111111111", [obs.id], { content: "Ship feature A." });
+		const oldLineId = lineIdForContent("task", oldRef.content);
+		const wc = foldWorkingContext([
+			{
+				type: "custom",
+				id: "wc-1",
+				customType: AMNESIA_WORKING_CONTEXT_UPDATED,
+				data: {
+					author: "curator",
+					edits: [
+						{
+							kind: "add",
+							block: "task",
+							lineId: oldLineId,
+							content: oldRef.content,
+							sourceReflectionId: oldRef.id,
+							timestamp: "2026-12-17 12:00",
+						},
+					],
+				},
+			},
+		]);
+
+		const result = await runReflector({
+			model: FAKE_MODEL,
+			apiKey: "k",
+			reflections: [oldRef],
+			observations: [obs],
+			workingContext: wc,
+			timestamp: () => "2026-12-17 13:00",
+			agentLoop: fakeLoop(async (_prompts, context) => {
+				const recordTool = context.tools.find((t: any) => t.name === "record_reflections");
+				await recordTool.execute("tc-1", {
+					reflections: [
+						{
+							content: "Feature A completed and archived.",
+							supportingObservationIds: [obs.id],
+							supersedes: [oldRef.id],
+						},
+					],
+					unpinReflectionIds: [oldRef.id],
+				});
+			}),
+		});
+
+		expect(result?.workingContextEdits).toEqual([
+			expect.objectContaining({
+				kind: "retire",
+				block: "task",
+				lineId: oldLineId,
+				reason: "unpinned by reflector",
+			}),
+		]);
+	});
+
+	it("ignores invalid managed block names at runtime without throwing", async () => {
+		const obs = observation("aaaaaaaaaaaa", { content: "Rule." });
+		const existing = reflection("111111111111", [obs.id], { content: "Existing rule." });
+		const wc = foldWorkingContext([]);
+
+		const result = await runReflector({
+			model: FAKE_MODEL,
+			apiKey: "k",
+			reflections: [existing],
+			observations: [obs],
+			workingContext: wc,
+			timestamp: () => "2026-12-17 13:00",
+			agentLoop: fakeLoop(async (_prompts, context) => {
+				const recordTool = context.tools.find((t: any) => t.name === "record_reflections");
+				await recordTool.execute("tc-1", {
+					reflections: [
+						{
+							content: "New rule with invalid block.",
+							supportingObservationIds: [obs.id],
+							pin: "notes",
+						},
+					],
+					pinReflections: [{ reflectionId: existing.id, block: "unknown_block" }],
+				});
+			}),
+		});
+
+		expect(result?.reflections).toHaveLength(1);
+		expect(result?.workingContextEdits).toBeUndefined();
+	});
 });

@@ -312,3 +312,52 @@ it("records runtime.lastReflectorError and flattens multi-line pre-compaction re
 	expect(warningCall?.[0]).toContain("Amnesia: pre-compaction reflector failed: gateway 502");
 	expect(warningCall?.[0]).not.toContain("\n");
 });
+
+it("refreshes the branch when a pre-compaction reflector emits only working-context edits so unpinned reflections appear in the summary", async () => {
+	const observed = observation("aaaaaaaaaaaa", { sourceEntryIds: ["u0"], content: "Rule A." });
+	const active = reflection("111111111111", [observed.id], { content: "Rule A stays active." });
+	const pinnedLine = {
+		kind: "add" as const,
+		block: "project" as const,
+		lineId: "a1b2c3d4",
+		content: active.content,
+		sourceReflectionId: active.id,
+		timestamp: "2026-12-17 12:00",
+	};
+	const { run, runtime } = setup({
+		entries: [
+			rawMessage("u0", "Rule A."),
+			observationsRecordedEntry("obs-0", { observations: [observed], coversUpToId: "u0" }),
+			reflectionsRecordedEntry("ref-0", { reflections: [active], coversUpToId: "u0" }),
+			{
+				type: "custom",
+				id: "wc-0",
+				customType: "amnesia.working_context.updated",
+				data: { author: "curator", edits: [pinnedLine] },
+			},
+			rawMessage("u1", "Unpin Rule A."),
+			observationsRecordedEntry("obs-1", {
+				observations: [observation("bbbbbbbbbbbb", { sourceEntryIds: ["u1"], content: "Unpin Rule A." })],
+				coversUpToId: "u1",
+			}),
+			rawMessage("u2", "Continue."),
+		],
+	});
+	Object.assign(runtime.config, { reflectAfterTokens: 0 });
+	mockAgents.runReflector.mockResolvedValueOnce({
+		reflections: [],
+		supersessions: [],
+		workingContextEdits: [
+			{
+				kind: "retire",
+				block: "project",
+				lineId: "a1b2c3d4",
+				timestamp: "2026-12-17 13:00",
+				reason: "unpinned by reflector",
+			},
+		],
+	});
+
+	const result = await run("u2");
+	expect(result.compaction?.summary).toContain("[111111111111] Rule A stays active.");
+});

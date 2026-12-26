@@ -60,7 +60,7 @@ export function stripPreCompactionPressureWarnings<T extends { role?: unknown; c
 
 function buildPressureMessage(activeTools: readonly string[]): string {
 	const guidance = activeTools.includes("working_context")
-		? "If needed, use working_context to keep active goals or unresolved decisions available after compaction."
+		? "If needed, use working_context on the `notes` block to keep scratch reminders available after compaction (project, user, and task blocks are updated automatically from reflections)."
 		: "Keep any unresolved goals or decisions clear in your reply before compaction.";
 	return `Amnesia: compaction is approaching. ${guidance} Continue the current task.`;
 }

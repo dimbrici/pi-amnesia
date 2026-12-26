@@ -734,7 +734,6 @@ describe("pi-amnesia black-box behavioral contract (dist/index.ts in real Pi Age
 	});
 
 	it("Journey 4: working_context persists across compaction, reflector owns managed blocks, and model writes stay in notes", async () => {
-		let curated = false;
 		const pinnedProjectLineId = lineIdForContent("project", "Deploy via canary pipeline");
 
 		const harness = await createRealHarness({
@@ -777,7 +776,6 @@ describe("pi-amnesia black-box behavioral contract (dist/index.ts in real Pi Age
 					if (recToolResult) return { kind: "text", text: "done" };
 					const userText = extractText(req.messages.at(-1)?.content);
 					const obsIds = extractObservationIdsFromPrompt(userText);
-					curated = true;
 					return {
 						kind: "toolCalls",
 						calls: [
@@ -791,21 +789,6 @@ describe("pi-amnesia black-box behavioral contract (dist/index.ts in real Pi Age
 											pin: "project",
 										},
 									],
-								},
-							},
-						],
-					};
-				}
-				if (req.kind === "curator") {
-					if (req.messages.some((m) => m.role === "toolResult") || curated) return { kind: "text", text: "done" };
-					curated = true;
-					return {
-						kind: "toolCalls",
-						calls: [
-							{
-								name: "edit_working_context",
-								arguments: {
-									edits: [{ action: "add", block: "project", content: "Deploy via canary pipeline" }],
 								},
 							},
 						],

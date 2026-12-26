@@ -17,7 +17,7 @@ Tests: `npm test` (vitest); typecheck: `npm run typecheck`.
 ## Fallback model (`fallbackModel`)
 
 `config.fallbackModel` is a second memory-worker model. It is tried in two places, both in
-`src/runtime.ts` + `src/hooks/consolidation-trigger.ts`:
+`src/runtime.ts` + `src/hooks/worker-runner.ts`:
 
 - Resolution (`Runtime.resolveModel` → `resolveFallbackModel`): used when the primary memory model
   (config `model`, else session model) is missing from the registry or has no usable auth.

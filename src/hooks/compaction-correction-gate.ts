@@ -101,8 +101,9 @@ export async function runCompactionCorrectionGate(args: CorrectionGateArgs): Pro
 		recordedReflections: persisted.recordedReflections.length,
 		supersededCount: persisted.supersededCount,
 		coversUpToId: persisted.coversUpToId,
+		workingContextUpdated: Boolean(persisted.workingContextUpdated),
 	});
-	const nextEntries = persisted.coversUpToId ? refreshBranch(ctx, entries) : entries;
+	const nextEntries = persisted.coversUpToId || persisted.workingContextUpdated ? refreshBranch(ctx, entries) : entries;
 	return {
 		ran: true,
 		recordedReflections: persisted.recordedReflections.length,

@@ -240,7 +240,7 @@ export async function catchUpObserver(args: CatchUpArgs): Promise<CatchUpResult>
 
 	// Same model resolution, fallback retry, worker headers and thinking level
 	// as the background observer stage.
-	const workerCtx = toConsolidationCtx(ctx);
+	const workerCtx = toConsolidationCtx(ctx, runtime);
 	const resolver = makeModelResolver(runtime, workerCtx);
 	const resolved = await resolver.resolve("observer");
 	if (!resolved) {

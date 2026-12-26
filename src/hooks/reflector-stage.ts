@@ -29,6 +29,7 @@ import {
 	AMNESIA_WORKING_CONTEXT_UPDATED,
 	applyWorkingContextEdits,
 	buildWorkingContextUpdatedData,
+	CURATOR_MANAGED_BLOCKS,
 	countRecallsByMemoryId,
 	type FoldedWorkingContext,
 	foldWorkingContext,
@@ -53,6 +54,7 @@ export type PersistedReflectionOutcome = {
 	recordedReflections: Reflection[];
 	supersededCount: number;
 	coversUpToId?: string;
+	workingContextUpdated?: boolean;
 };
 
 export function persistReflectorResult(
@@ -78,6 +80,7 @@ export function selectReflectorMemory(
 	folded: ReturnType<typeof foldLedger>,
 	contextWindow: number | undefined,
 	includePruningCandidates = false,
+	workingContext?: FoldedWorkingContext,
 ) {
 	const cited = reflectionSupportCounts(folded.activeReflections);
 	const unreflected = folded.activeObservations.filter((observation) => !cited.has(observation.id));
@@ -85,7 +88,15 @@ export function selectReflectorMemory(
 		folded.activeReflections,
 		unreflected.length > 0 ? unreflected : folded.activeObservations,
 	);
-	const priorityReflectionIds = related.map((reflection) => reflection.id);
+	const pinnedIds: string[] = [];
+	if (workingContext) {
+		for (const block of CURATOR_MANAGED_BLOCKS) {
+			for (const line of workingContext.blocks[block]) {
+				if (line.sourceReflectionId) pinnedIds.push(line.sourceReflectionId);
+			}
+		}
+	}
+	const priorityReflectionIds = [...new Set([...pinnedIds, ...related.map((reflection) => reflection.id)])];
 	return boundWorkerMemory(
 		folded.activeReflections,
 		folded.activeObservations,
@@ -116,6 +127,7 @@ function invokeReflectorWorker(
 				folded,
 				(worker.model as { contextWindow?: number }).contextWindow,
 				(maxObservationDrops ?? 0) > 0,
+				workingContext,
 			);
 			return runReflector({
 				model: worker.model as Model<Api>,
@@ -123,6 +135,7 @@ function invokeReflectorWorker(
 				headers: worker.headers,
 				env: worker.env,
 				reflections: reflectorMemory.reflections,
+				allActiveReflections: folded.activeReflections,
 				observations: reflectorMemory.observations,
 				...(maxObservationDrops !== undefined ? { maxObservationDrops } : {}),
 				workingContext,
@@ -222,7 +235,7 @@ function persistReflectorSideEffects(options: {
 	observationCoverageId: string;
 	targetTokens: number;
 	maxDropsAllowed: number | undefined;
-}): void {
+}): boolean {
 	const { pi, ctx, fallbackEntries, result, persisted, observationCoverageId, targetTokens, maxDropsAllowed } = options;
 	const proposedIds = result.proposedObservationDropIds;
 	if (maxDropsAllowed && persisted.recordedReflections.length > 0 && proposedIds?.length) {
@@ -236,13 +249,15 @@ function persistReflectorSideEffects(options: {
 		);
 	}
 	if (result.workingContextEdits?.length) {
-		persistCuratorEdits(
+		const accepted = persistCuratorEdits(
 			pi,
 			currentBranchOrFallback(ctx, fallbackEntries),
 			result.workingContextEdits,
 			observationCoverageId,
 		);
+		return accepted.length > 0;
 	}
+	return false;
 }
 
 /** Shared reflector execution + tip-checked persistence for background and pre-compaction passes. */
@@ -287,7 +302,7 @@ export async function runAndPersistReflector(options: {
 	}
 
 	const persisted = persistReflectorResult(pi, result, observationCoverageId);
-	persistReflectorSideEffects({
+	const workingContextUpdated = persistReflectorSideEffects({
 		pi,
 		ctx,
 		fallbackEntries: latestEntries,
@@ -297,7 +312,7 @@ export async function runAndPersistReflector(options: {
 		targetTokens,
 		maxDropsAllowed,
 	});
-	return persisted;
+	return workingContextUpdated ? { ...persisted, workingContextUpdated: true } : persisted;
 }
 
 export async function runReflectorStage(

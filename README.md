@@ -25,15 +25,16 @@ Old sessions can still contain `[amnesia …]` eviction markers. The old between
 
 Four bounded blocks ride inside pi 1.8's native `systemPromptOptions.sections` so durable session state stays in view across turns and compactions without shifting the prompt prefix unnecessarily:
 
-| Block     | Section name      | Budget     | Editors                               |
-| --------- | ----------------- | ---------- | ------------------------------------- |
-| `project` | `amnesia_project` | 500 tokens | reflector curation and main model     |
-| `user`    | `amnesia_user`    | 300 tokens | reflector curation and main model     |
-| `task`    | `amnesia_task`    | 500 tokens | reflector curation and main model     |
-| `notes`   | `amnesia_notes`   | 500 tokens | main model only (free-use scratchpad) |
+| Block     | Section name      | Budget     | Editors                                                            |
+| --------- | ----------------- | ---------- | ------------------------------------------------------------------ |
+| `project` | `amnesia_project` | 500 tokens | reflector pins (`add`/`update`/`retire`); main model `retire` only |
+| `user`    | `amnesia_user`    | 300 tokens | reflector pins (`add`/`update`/`retire`); main model `retire` only |
+| `task`    | `amnesia_task`    | 500 tokens | reflector pins (`add`/`update`/`retire`); main model `retire` only |
+| `notes`   | `amnesia_notes`   | 500 tokens | main model only (`add`, `update`, `retire` scratchpad)             |
 
-- **Model wins.** The main model edits blocks directly via the `working_context` tool (`add`, `update`, `retire`). Lines added, updated, or retired by the main model are never overwritten or re-added by the reflector, and `notes` is completely hidden from the reflector.
+- **Single-writer ownership.** The reflector owns `add`/`update` on `project`, `user`, and `task` so settled rules never duplicate or drift against foreground paraphrases. The main model can `retire` any incorrect pin on those managed blocks via `working_context` (retirements take precedence over the reflector) and has full `add`/`update`/`retire` ownership of `notes` (which is hidden from the reflector).
 - **Reflector-driven pins (pointers, not copies).** By default (`reflectAfterTokens: 0`), the reflector runs synchronously right before compaction (`session_before_compact`), recording durable reflections, superseding stale ones, pruning covered observations, and pinning high-value reflections into `project`, `user`, or `task` directly inside `record_reflections`. Pinned lines render the live reflection text from `fullProjection()` on `before_agent_start` (and are omitted from the rendered compaction summary to avoid duplication while freeing summary budget for observations and unpinned reflections): retracted or superseded reflections disappear immediately, replacements inherit the pin automatically, and per-block token limits are enforced deterministically. Setting a positive `reflectAfterTokens` runs that reflector pass in the background instead.
+- **O(1) archive presence pointer.** When project archive pages exist under `.pi/amnesia/archive/`, `<amnesia_project>` renders one fixed, cache-stable line pointing fresh sessions to `archive_search` without injecting page contents into the system prompt.
 
 ## One recall tool
 
