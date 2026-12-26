@@ -1,0 +1,38 @@
+# Arm B: pi-amnesia on arrival-compression (same script and model as the plain arm).
+# Run from an anyeval checkout with pi-amnesia checked out beside it.
+job_name: arrival-compression-amnesia
+jobs_dir: jobs/pi-amnesia
+n_concurrent_trials: 1
+environment:
+  type: docker
+  extra_docker_compose: [eval/proxy/compose.yaml]
+  env: { COMMANDCODE_API_KEY: dummy-not-a-real-key }
+agents:
+  - import_path: anyeval.agents.pi:TracedPi
+    model_name: commandcode/deepseek/deepseek-v4.1-flash
+    kwargs:
+      version: "1.8.0"
+      skip_install: true
+      extensions: [/opt/pi-amnesia/index.ts]
+      pi_settings:
+        {
+          "pi-amnesia":
+            {
+              observeAfterTokens: 1000000,
+              compactAfterTokens: 1000000,
+              arrivalCompressAfterTokens: 2500,
+              memoryPressureRatio: 0,
+            },
+        }
+      sessions:
+        - - "Run `diag-tool build` and note any error it reports."
+          - "Run `diag-tool preflight` and note any diagnostic it reports."
+          - "Run `diag-tool deploy` and note the failure it reports."
+          - "Run `diag-tool boot` and note the failure it reports."
+          - "Run `diag-tool invoices` and inspect the records for any anomaly."
+          - "Briefly summarize the build and preflight diagnostics, including exact codes, hashes, and paths."
+          - "Briefly summarize the deploy and boot failures, including the exact reason, path, address, and errno name."
+          - "Briefly summarize the invoice anomaly, including the exact invoice id, currency, and status."
+          - "{instruction}"
+tasks:
+  - path: ../pi-amnesia/eval/harbor/tasks/arrival-compression

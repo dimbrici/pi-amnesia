@@ -1,0 +1,23 @@
+# Arm A: plain pi on multi-session-archive (no pi-amnesia extension).
+# Run from an anyeval checkout with pi-amnesia checked out beside it.
+job_name: multi-session-archive-plain
+jobs_dir: jobs/pi-amnesia
+n_concurrent_trials: 1
+environment:
+  type: docker
+  extra_docker_compose: [eval/proxy/compose.yaml]
+  env: { COMMANDCODE_API_KEY: dummy-not-a-real-key }
+agents:
+  - import_path: anyeval.agents.pi:TracedPi
+    model_name: commandcode/deepseek/deepseek-v4.1-flash
+    kwargs:
+      version: "1.8.0"
+      skip_install: true
+      sessions:
+        - - "Call `inspect-service` for `webhook-gateway` and `postgres-primary`, then summarize the exact requirements you found."
+          - "Next call `inspect-service` for `http-egress` and `billing-flags`, then summarize their exact requirements."
+          - "Finally call `inspect-service` for `event-bus`, then summarize its exact requirements."
+          - "Good work. Keep `/app` clean — do not create or edit files under `/app` in this investigation session. Preserve all five sets of production settings for future fresh sessions if your harness has a project archive or cross-session memory tool."
+        - ["{instruction}"]
+tasks:
+  - path: ../pi-amnesia/eval/harbor/tasks/multi-session-archive
