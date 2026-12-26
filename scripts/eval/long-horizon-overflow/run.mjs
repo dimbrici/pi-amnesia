@@ -9,15 +9,19 @@
 // values.
 //
 // Usage:
-//   node scripts/eval/long-horizon-overflow/run.mjs [--arms plain-pi,amnesia-design-b]
+//   node scripts/eval/long-horizon-overflow/run.mjs [--arms plain-pi,amnesia-design-b,amnesia-tuned]
 // Env:
-//   PI_AMNESIA_DIR         (default: repository root)
-//   PI_AMNESIA_BUNDLE      (default: <PI_AMNESIA_DIR>/dist/index.ts)
-//   PI_EVAL_PROVIDER       (default: commandcode)
-//   PI_EVAL_MODEL          (default: deepseek/deepseek-v4.1-flash)
-//   PI_EVAL_COMPACT_TOKENS (default: 26000)
-//   PI_EVAL_SUMMARY_TOKENS (default: 700)
-//   PI_EVAL_NAME           (default: long-horizon-overflow)
+//   PI_AMNESIA_DIR               (default: repository root)
+//   PI_AMNESIA_BUNDLE            (default: <PI_AMNESIA_DIR>/dist/index.ts)
+//   PI_EVAL_PROVIDER             (default: commandcode)
+//   PI_EVAL_MODEL                (default: deepseek/deepseek-v4.1-flash)
+//   PI_EVAL_WORKER_MODEL         (optional memory-worker model id)
+//   PI_EVAL_WORKER_PROVIDER      (default: PI_EVAL_PROVIDER)
+//   PI_EVAL_OBSERVE_TOKENS       (optional observeAfterTokens override)
+//   PI_EVAL_WORKER_MEMORY_TOKENS (optional workerMemoryMaxTokens override)
+//   PI_EVAL_COMPACT_TOKENS       (default: 26000)
+//   PI_EVAL_SUMMARY_TOKENS       (default: 700)
+//   PI_EVAL_NAME                 (default: long-horizon-overflow)
 
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
@@ -25,12 +29,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	assertCompactionCutValidity,
+	buildAmnesiaWorkerConfig,
 	disposeSessionSafely,
 	drain,
 	instrumentRuntime,
 	loadPiSdk,
 	prepareProviderAgentDir,
 	resolveEvalPaths,
+	summarizeRequestUsage,
 	writeEvalReports,
 } from "../_harness.mjs";
 import { PHASE_PROMPTS, REPORT_PATH, scoreLongHorizonReport } from "./scoring.mjs";
@@ -50,6 +56,7 @@ const {
 } = await loadPiSdk();
 
 const PROVIDER = process.env.PI_EVAL_PROVIDER || "commandcode";
+const WORKER_PROVIDER = (process.env.PI_EVAL_WORKER_PROVIDER || "").trim() || PROVIDER;
 const MODEL_ID = process.env.PI_EVAL_MODEL || "deepseek/deepseek-v4.1-flash";
 const TARGET_COMPACT_TOKENS = Number(process.env.PI_EVAL_COMPACT_TOKENS || 26_000);
 const KEEP_RECENT_TOKENS = 5_000;
@@ -105,21 +112,22 @@ async function runArm(armName, { root, credentials }) {
 		mkdir(agentDir, { recursive: true }),
 		mkdir(sessions, { recursive: true }),
 	]);
-	const providerExts = await prepareProviderAgentDir(PROVIDER, agentDir, PATHS);
+	const providers = isPlain ? [PROVIDER] : [...new Set([PROVIDER, WORKER_PROVIDER])];
+	const providerExts = [
+		...new Set((await Promise.all(providers.map((p) => prepareProviderAgentDir(p, agentDir, PATHS)))).flat()),
+	];
 
 	if (!isPlain) {
 		await writeFile(
 			join(cwd, ".pi", "settings.json"),
 			JSON.stringify({
-				"pi-amnesia": {
-					observeAfterTokens: OBSERVE_AFTER_TOKENS,
-					reflectAfterTokens: 0,
+				"pi-amnesia": buildAmnesiaWorkerConfig({
+					armName,
+					provider: PROVIDER,
+					defaultObserveAfterTokens: OBSERVE_AFTER_TOKENS,
 					compactAfterTokens: TARGET_COMPACT_TOKENS,
-					compactAfterTokensMode: "fixed",
-					compactionSummaryMaxTokens: SUMMARY_MAX_TOKENS,
-					arrivalCompressAfterTokens: 4_000,
-					memoryPressureRatio: 0,
-				},
+					summaryMaxTokens: SUMMARY_MAX_TOKENS,
+				}),
 			}),
 		);
 	}
@@ -286,20 +294,7 @@ async function runArm(armName, { root, credentials }) {
 		rawLabel: "seeded rule entries",
 	});
 
-	const byStage = {};
-	let input = 0;
-	let cacheRead = 0;
-	let cacheWrite = 0;
-	let output = 0;
-	let errors = 0;
-	for (const r of requests) {
-		byStage[r.stage] = (byStage[r.stage] ?? 0) + 1;
-		input += r.usage?.input ?? 0;
-		cacheRead += r.usage?.cacheRead ?? 0;
-		cacheWrite += r.usage?.cacheWrite ?? 0;
-		output += r.usage?.output ?? 0;
-		if (r.error) errors++;
-	}
+	const usage = summarizeRequestUsage(requests);
 
 	const reflections = branch
 		.filter((e) => e.customType === "amnesia.reflections.recorded")
@@ -326,7 +321,7 @@ async function runArm(armName, { root, credentials }) {
 		reflections,
 		supersessions,
 		wcEdits,
-		usage: { requests: requests.length, errors, byStage, input, cacheRead, cacheWrite, output },
+		usage,
 		scores: scoreLongHorizonReport(allWrites),
 		_debug: { writesByStep },
 	};
@@ -345,10 +340,15 @@ function parseArms() {
 
 const armsToRun = parseArms();
 const root = await mkdtemp(join(tmpdir(), "pi-amnesia-long-horizon-"));
-const stored = readStoredCredential(PROVIDER, PATHS.authPath);
-assert(stored, `Missing ${PROVIDER} credential in ${PATHS.authPath}`);
 const credentials = new InMemoryCredentialStore();
-await credentials.modify(PROVIDER, async () => stored);
+const requiredProviders = armsToRun.every((a) => a === "plain-pi")
+	? [PROVIDER]
+	: [...new Set([PROVIDER, WORKER_PROVIDER])];
+for (const prov of requiredProviders) {
+	const stored = readStoredCredential(prov, PATHS.authPath);
+	assert(stored, `Missing ${prov} credential in ${PATHS.authPath}`);
+	await credentials.modify(prov, async () => stored);
+}
 
 console.log(`Experiment output dir: ${root}`);
 const results = {};
