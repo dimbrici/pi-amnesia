@@ -23,5 +23,6 @@ The three cases exercise a replacement, a scoped change, and a retraction. The s
 - `scripts/eval/multi-session-archive/` — cross-session project archive transfer across fresh sessions (`tests/eval-multi-session-archive.test.ts`).
 - `scripts/eval/arrival-compression/` — cumulative token savings vs buried diagnostic retention across large noisy logs and JSON payloads (`tests/eval-arrival-compression.test.ts`).
 - `scripts/eval/revision-resistance/` — replacements, double revisions, scoped overrides, retractions, and reverts across 3 compactions (`tests/eval-revision-resistance.test.ts`).
+- `scripts/eval/exact-provenance/` — lossless recovery of exact artifacts, checksums, stack frames, JWKS/issuer, and hex/flag literals after 3 chained compactions (`tests/eval-exact-provenance.test.ts`).
 
 Run outputs stay in local temporary directories and are never committed to the repository.
