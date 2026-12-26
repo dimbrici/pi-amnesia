@@ -21,5 +21,7 @@ The three cases exercise a replacement, a scoped change, and a retraction. The s
 
 - `scripts/eval/silent-constraints/` — 5 early repo constraints + 1 correction tested after 4 chained compactions with zero hint to recall (`tests/eval-silent-constraints.test.ts`).
 - `scripts/eval/multi-session-archive/` — cross-session project archive transfer across fresh sessions (`tests/eval-multi-session-archive.test.ts`).
+- `scripts/eval/arrival-compression/` — cumulative token savings vs buried diagnostic retention across large noisy logs and JSON payloads (`tests/eval-arrival-compression.test.ts`).
+- `scripts/eval/revision-resistance/` — replacements, double revisions, scoped overrides, retractions, and reverts across 3 compactions (`tests/eval-revision-resistance.test.ts`).
 
 Run outputs stay in local temporary directories and are never committed to the repository.
