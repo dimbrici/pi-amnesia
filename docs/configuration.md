@@ -30,7 +30,6 @@ The extension loads config once for its runtime. After changing settings, restar
 {
 	"observational-memory": {
 		"observeAfterTokens": 10000,
-		"reflectAfterTokens": 20000,
 		"observerChunkMaxTokens": 60000,
 		"compactAfterTokens": 81000,
 		"observationsPoolMaxTokens": 20000,
@@ -60,28 +59,28 @@ You can omit everything. Defaults work for ordinary sessions, and if `model` is 
 | Setting                        |                       Type |                             Default | What it controls                                                                                                                                                                                                                      |
 | ------------------------------ | -------------------------: | ----------------------------------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `observeAfterTokens`           |           positive integer |                             `10000` | Raw/source token threshold for observer runs.                                                                                                                                                                                         |
-| `reflectAfterTokens`           |           positive integer |                             `20000` | Raw/source token threshold for reflector runs. The reflector can propose drops when the active pool is over target.                                                                                                                   |
+| `reflectAfterTokens`           |       non-negative integer |                                 `0` | Zero reflects at compaction. A positive threshold keeps the legacy background cadence.                                                                                                                                                |
 | `observerChunkMaxTokens`       |           positive integer |              derived; minimum `256` | Maximum estimated tokens sent to one observer run. Unset: 20% of the resolved memory model's context window, or `60000` when unknown.                                                                                                 |
 | `compactAfterTokens`           |           positive integer |                             `81000` | Estimated source-entry threshold for proactive auto-compaction, counted after the latest compaction boundary and only up to the observation frontier.                                                                                 |
 | `compactionMaxRetainedTokens`  |           positive integer |                             derived | Maximum estimated source tokens the compaction hook may keep in context when it retains entries the observer has not reached yet. Unset: half of the active session model's context window, or `60000` when unknown.                  |
 | `observationsPoolMaxTokens`    |           positive integer |                             `20000` | Visible observation pool reference budget and the basis for the default active pool target.                                                                                                                                           |
 | `observationsPoolTargetTokens` | positive integer below max | half of `observationsPoolMaxTokens` | Folded active observation target used by reflector pruning.                                                                                                                                                                           |
-| `agentMaxTurns`                |           positive integer |                                `16` | Shared nested-agent turn cap for observer, reflector, and curator.                                                                                                                                                                    |
+| `agentMaxTurns`                |           positive integer |                                `16` | Shared nested-agent turn cap for observer and reflector.                                                                                                                                                                              |
 | `agentMaxTokens`               |           positive integer |                             `32000` | Maximum output tokens requested for memory-agent loops. Clamped to the model's own `maxTokens` when available. Lower it for local servers with a modest context window.                                                               |
-| `model`                        |                     object |                               unset | Optional model override for observer, reflector, and curator.                                                                                                                                                                         |
+| `model`                        |                     object |                               unset | Optional model override for observer and reflector.                                                                                                                                                                                   |
 | `model.provider`               |                     string |                               unset | Provider name in Pi's model registry. Required when `model` is set.                                                                                                                                                                   |
 | `model.id`                     |                     string |                               unset | Model id in Pi's model registry. Required when `model` is set.                                                                                                                                                                        |
 | `model.thinking`               |                       enum |   unset; workers fall back to `low` | Optional reasoning/thinking level for memory workers.                                                                                                                                                                                 |
 | `compactionSummaryMaxTokens`   |           positive integer |                             derived | Estimated token budget for the memory summary the compaction hook renders. Unset: one eighth of the session model's context window, or `8000` when unknown. Observations get at least half (newest first); reflections take the rest. |
 | `compactionCatchUpMaxChunks`   |       non-negative integer |                                 `2` | Observer chunks the compaction hook may run synchronously to cover source entries the background observer has not reached before Pi's cut. `0` disables.                                                                              |
-| `workerMemoryMaxTokens`        |           positive integer |                             derived | Estimated token budget for the prior memory each observer, reflector, and curator request carries. Unset: a quarter of the memory model's context window, or `16000` when unknown.                                                    |
+| `workerMemoryMaxTokens`        |           positive integer |                             derived | Estimated token budget for the prior memory each observer and reflector request carries. Unset: a quarter of the memory model's context window, or `16000` when unknown.                                                              |
 | `consolidateWhenIdle`          |                    boolean |                             `false` | Run memory workers only while the agent is idle (launch from `agent_settled`, abort when a new agent run starts). For hosts where the session model and the memory model share one context budget.                                    |
 
 | `fallbackModel` | object | unset | Optional model the memory workers fall back to when the primary memory model fails to resolve or a worker call errors. |
 | `fallbackModel.provider` | string | unset | Provider name in Pi's model registry. Required when `fallbackModel` is set. |
 | `fallbackModel.id` | string | unset | Model id in Pi's model registry. Required when `fallbackModel` is set. |
 | `fallbackModel.thinking` | enum | unset; falls back to `model.thinking` then `low` | Optional reasoning/thinking level used when the fallback is active. |
-| `showWorkerNotifications` | boolean | `true` | Shows routine observer, reflector, and curator progress notifications. |
+| `showWorkerNotifications` | boolean | `true` | Shows routine observer and reflector progress notifications. |
 | `passive` | boolean | `false` | Disables proactive background memory and auto-compaction triggers. |
 | `debugLog` | boolean | `false` | Writes best-effort per-session extension debug events to Pi's agent directory. |
 
@@ -109,7 +108,7 @@ Set an explicit value when a provider exposes a context window that differs from
 
 ## `reflectAfterTokens`
 
-Default: `20000`.
+Default: `0`. Reflect when Pi compacts, after observation catch-up and before rendering the summary. Positive values keep the legacy background cadence described below. An explicit zero overrides a positive global threshold.
 
 The reflector uses this source-token threshold. Reflector progress counts source entries between the latest `amnesia.reflections.recorded.data.coversUpToId` marker and the latest observation coverage marker — material the observer has already turned into observations. Source the observer has not reached yet does not count, so an observer draining a large backlog in small chunks does not trigger a reflector pass after every chunk. When Pi reports provider context usage, real context growth of `reflectAfterTokens` since the marker also makes the reflector due.
 
@@ -125,7 +124,7 @@ Source entries the observer has not reached yet never count toward this threshol
 
 That backstop only exists while Pi's own automatic compaction is on. When Pi's `compaction.enabled` is `false` (read from the same `settings.json` files), the trigger counts raw source tokens after the boundary instead, as before this change, so a stalled observer cannot leave context growing unchecked. The compaction hook still protects the unobserved entries (catch-up, retention, or delegation to Pi's native summarizer). `/amnesia:status` labels the metric accordingly: "observed" or "estimated" source tokens.
 
-This trigger does not wait for observer, reflector, or curator work. Actual compaction summary creation happens later in `session_before_compact`. A non-empty V3 projection is rendered deterministically and model-free; an empty projection delegates to Pi's native summarizer so prior context is not replaced by an empty summary.
+When background consolidation is already in flight, proactive compaction waits for that pass to settle and re-evaluates the threshold before calling `ctx.compact()`. Actual compaction summary creation happens later in `session_before_compact`. A non-empty V3 projection is rendered deterministically and model-free; an empty projection delegates to Pi's native summarizer so prior context is not replaced by an empty summary.
 
 Pi's own window-pressure compaction and manual compaction can still happen independently of this proactive trigger. See [`compactionMaxRetainedTokens`](#compactionmaxretainedtokens) for how the hook protects unobserved context in those cases.
 
@@ -158,7 +157,7 @@ The extension writes drops only after recording new reflections and supersession
 
 Default: `16`.
 
-This is the shared nested-agent turn cap for the observer, reflector, and curator. A turn is one assistant/model response cycle inside Pi's agent loop. The cap is not a token budget and not a literal tool-call counter.
+This is the shared nested-agent turn cap for the observer and reflector. A turn is one assistant/model response cycle inside Pi's agent loop. The cap is not a token budget and not a literal tool-call counter.
 
 Use lower values to bound background memory-worker cost. Too low can reduce observation coverage or reflection/drop quality.
 
@@ -166,7 +165,7 @@ Use lower values to bound background memory-worker cost. Too low can reduce obse
 
 Default: `32000`.
 
-This is the maximum number of output tokens the extension requests for each memory-agent loop (observer, reflector, curator). It is always clamped to the model's own `maxTokens` when the model advertises one.
+This is the maximum number of output tokens the extension requests for each memory-agent loop (observer and reflector). It is always clamped to the model's own `maxTokens` when the model advertises one.
 
 Lower it when the memory model is a local server with a modest context window (for example, a llama.cpp server with a 64K slot). Slot KV is shared between the main session's retained cache and concurrent sub-agent requests, so a request whose combined input and response budget exceeds the window fails with `500 "Context size has been exceeded."` and the affected memory run aborts. Pairing a smaller `agentMaxTokens` (e.g. `8192`) with a low `observerChunkMaxTokens` keeps sub-agent requests inside the window.
 
@@ -174,7 +173,7 @@ Lower it when the memory model is a local server with a modest context window (f
 
 Default: unset, meaning memory workers use the session model.
 
-Set `model` when you want the observer, reflector, and curator to use a cheaper or faster model than the main coding agent:
+Set `model` when you want the observer and reflector to use a cheaper or faster model than the main coding agent:
 
 ```json
 {
@@ -216,7 +215,7 @@ Workers receive a bounded slice of prior memory. Observations get at least half 
 
 Default: `false`.
 
-By default the observer, reflector, and curator launch from Pi's `agent_start` and `turn_end` hooks, so they run concurrently with the session's own model calls. That is fine when the memory model has its own capacity. It breaks down when both share one context budget, such as a single local llama.cpp server whose slots draw from one KV pool: a worker request carrying the whole memory plus its output reservation, arriving while the session's request is in flight, exceeds the pool and one side fails with a context-size error — sometimes the session's turn.
+By default the observer and reflector launch from Pi's `agent_start` and `turn_end` hooks, so they run concurrently with the session's own model calls. That is fine when the memory model has its own capacity. It breaks down when both share one context budget, such as a single local llama.cpp server whose slots draw from one KV pool: a worker request carrying the whole memory plus its output reservation, arriving while the session's request is in flight, exceeds the pool and one side fails with a context-size error — sometimes the session's turn.
 
 With `consolidateWhenIdle: true`:
 
@@ -252,7 +251,7 @@ Set `fallbackModel` to give the memory workers a second model when the primary o
 The fallback is tried in two places:
 
 1. **Resolution.** When the primary memory model cannot be resolved — not in Pi's registry, or carrying no usable API key/auth headers — the fallback is resolved and used. The notification names both the primary failure and the fallback that took over.
-2. **Runtime.** When a worker stage (observer, reflector, or curator) errors during its model call, that one stage is retried once with the fallback model. The retry is per-stage and per-pass; a successful retry is logged and notified.
+2. **Runtime.** When a worker stage (observer or reflector) errors during its model call, that one stage is retried once with the fallback model. The retry is per-stage and per-pass; a successful retry is logged and notified.
 
 Once the fallback resolves, it is reused for the rest of the consolidation pass, so later stages do not re-pay a known-broken primary. If the primary model itself resolved through the fallback, no further runtime retry is attempted for that pass.
 
@@ -264,7 +263,19 @@ If the fallback advertises a smaller context window than the primary, the observ
 
 Default: `true`.
 
-When `false`, the extension hides routine observer, reflector, and curator progress notifications (including deliberate-empty observer info messages). Model fallback/unavailability, worker failures (including observer stream errors), compaction notifications, and explicit `/amnesia:*` command output remain visible.
+When `false`, the extension hides routine observer and reflector progress notifications (including deliberate-empty observer info messages). Model fallback/unavailability, worker failures (including observer stream errors), compaction notifications, and explicit `/amnesia:*` command output remain visible.
+
+## `arrivalCompressAfterTokens`
+
+Defaults to `10000` estimated text tokens per new tool result. Set `0` to stop recording new compression plans. Passive mode also skips new plans. Previously recorded plans continue to replay so changing the setting leaves existing prompt bytes stable.
+
+Fresh file reads, recall results, and Codemode output from an incomplete nested trace or a nested read are exempt. Existing `evict*` settings no longer schedule new between-run edits. Existing session edits and their recall markers remain readable.
+
+## `memoryPressureRatio`
+
+Defaults to `0.75`. Once estimated progress reaches this fraction of the proactive compaction threshold, the next run gets a short note to preserve any active goals or unresolved decisions in `working_context`. This uses the same progress estimate and model-specific threshold as the proactive compaction trigger. Set `0` to disable the note. Passive mode disables it too.
+
+Amnesia appends the note to the current branch once per compaction cycle. It uses the next run you already start. A large result or Pi's native compaction can cross its limit between runs before the warning has a chance to appear.
 
 ## `passive`
 
@@ -300,7 +311,7 @@ Contexts without a usable session id fall back to the legacy global file:
 pi-amnesia/debug.ndjson
 ```
 
-Each row includes event metadata such as `sessionId`, `sessionFile`, `runId`, `cwd`, and event-specific `data`. `runId` identifies one consolidation pipeline inside a session file, so you can filter a session log to a single observer/reflector/curator pass.
+Each row includes event metadata such as `sessionId`, `sessionFile`, `runId`, `cwd`, and event-specific `data`. `runId` identifies one consolidation pipeline inside a session file, so you can filter a session log to a single observer/reflector pass.
 
 Use the reflector events to see whether a pass wrote any new reflections or appended observation drops:
 

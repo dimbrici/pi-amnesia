@@ -33,6 +33,7 @@ function runHook(
 		compactHookInFlight: false,
 		consolidationInFlight: false,
 		ensureConfig: vi.fn(),
+		resolveModel: vi.fn(async () => ({ ok: false, reason: "no memory model configured" })),
 	};
 	registerCompactionHook(pi as never, runtime as never);
 	const ctx = { cwd: "/tmp", hasUI: false, ui: { notify: vi.fn() }, sessionManager: { getBranch: () => entries } };

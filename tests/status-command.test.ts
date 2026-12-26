@@ -46,7 +46,6 @@ function setup(args: {
 		compactHookInFlight: false,
 		lastObserverError: undefined,
 		lastReflectorError: undefined,
-		lastCuratorError: undefined,
 		...args.runtime,
 	};
 	registerStatusCommand(pi as never, runtime as never);
@@ -210,7 +209,6 @@ describe("V3 /amnesia:status", () => {
 				compactHookInFlight: true,
 				lastObserverError: "observer failed",
 				lastReflectorError: "reflect failed",
-				lastCuratorError: "curation failed",
 			},
 		}).run();
 
@@ -222,10 +220,9 @@ describe("V3 /amnesia:status", () => {
 		expect(output).toContain("Compaction hook: running");
 		expect(output).toContain("Observer: observer failed");
 		expect(output).toContain("Reflector: reflect failed");
-		expect(output).toContain("Curator: curation failed");
 	});
 
-	it("reports working-context line count, block token usage, and curator errors", async () => {
+	it("reports working-context line count and block token usage", async () => {
 		const lineId = lineIdForContent("project", "Run npm test.");
 		const noteId = lineIdForContent("notes", "Check cache key.");
 		const output = await setup({
@@ -249,12 +246,10 @@ describe("V3 /amnesia:status", () => {
 					},
 				},
 			],
-			runtime: { lastCuratorError: "curator timeout" },
 		}).run();
 
 		expect(output).toContain("Working context: 2 lines (project ~");
 		expect(output).toContain("/500, notes ~");
-		expect(output).toContain("Curator: curator timeout");
 	});
 
 	it("shows consolidation in flight without phase when phase is unavailable", async () => {

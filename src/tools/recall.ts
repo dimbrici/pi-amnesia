@@ -16,17 +16,29 @@ import {
 } from "../session-ledger/recall.js";
 import { estimateEntryTokens } from "../tokens.js";
 import { MAX_RECALL_QUERY_LENGTH, RECALL_TOOL_NAME, recallText, searchRecallText } from "./recall-text.js";
+import {
+	formatRecallCallForTui,
+	formatRecallHeaderForTui,
+	formatRecallRenderedResultForTui,
+	formatRecallResultForTui,
+} from "./recall-tui.js";
 
-export { RECALL_TOOL_NAME };
+export {
+	formatRecallCallForTui,
+	formatRecallHeaderForTui,
+	formatRecallRenderedResultForTui,
+	formatRecallResultForTui,
+	RECALL_TOOL_NAME,
+};
 
 const MEMORY_ID_PATTERN = /^[a-f0-9]{12}$/;
 
-type RecallToolStatus = "ok" | "partial" | "invalid_id" | "not_found" | "no_source" | "source_unavailable";
+export type RecallToolStatus = "ok" | "partial" | "invalid_id" | "not_found" | "no_source" | "source_unavailable";
 
-type ObservationDetails = Pick<Observation, "id" | "content" | "timestamp" | "relevance"> & {
+export type ObservationDetails = Pick<Observation, "id" | "content" | "timestamp" | "relevance"> & {
 	status?: "active" | "dropped";
 };
-type ReflectionDetails = Pick<Reflection, "id" | "content" | "supportingObservationIds"> & {
+export type ReflectionDetails = Pick<Reflection, "id" | "content" | "supportingObservationIds"> & {
 	reflectionIndex: number;
 	status?: "active" | "superseded";
 	replacedById?: string;
@@ -347,9 +359,7 @@ function resultDetails(
 		reflectionDetails(match.reflection, match.reflectionRecordIndex, match),
 	);
 	const observations = result.observations.map((match) => observationMatchDetails(match, includeSourceContent));
-	const directMatches = directObservationMatches(result).map((match) =>
-		observationMatchDetails(match, includeSourceContent),
-	);
+	const directMatches = observations.filter((match) => match.observation.id === result.memoryId);
 	const sourceEntries = result.sourceEntries.map((entry) => sourceEntryDetails(entry, includeSourceContent));
 	const detailWithoutStatus = {
 		memoryId: result.memoryId,
@@ -371,221 +381,10 @@ function resultDetails(
 	return { status: aggregateStatus(detailWithoutStatus), ...detailWithoutStatus };
 }
 
-function isObservationOnly(details: RecallToolDetails): boolean {
-	return details.reflections.length === 0 && details.unavailableSupportingObservations.length === 0;
-}
-
 function renderFoundResult(result: Extract<RecallResult, { status: "found" }>): ReturnType<typeof textResult> {
 	const details = resultDetails(result);
 	const text = result.kind === "observation" ? renderObservationOnlyTextFromResult(result) : renderMemoryText(result);
 	return textResult(text, details);
-}
-
-function plural(n: number, singular: string, pluralForm = `${singular}s`): string {
-	return `${n.toLocaleString()} ${n === 1 ? singular : pluralForm}`;
-}
-
-function sourceEntriesFromDetails(details: RecallToolDetails): RecallSourceEntryDetails[] {
-	if (!isObservationOnly(details)) return details.sourceEntries;
-	return details.matches.flatMap((match) => match.sourceEntries ?? []);
-}
-
-function tokenSummary(tokens: number): string {
-	return `~${tokens.toLocaleString()} ${tokens === 1 ? "token" : "tokens"}`;
-}
-
-function isFailureStatus(status: RecallToolStatus): boolean {
-	return status === "invalid_id" || status === "not_found";
-}
-
-function observationCountForHeader(details: RecallToolDetails): number {
-	return isObservationOnly(details) ? details.matches.length : details.observations.length;
-}
-
-export function formatRecallHeaderForTui(details: RecallToolDetails): string {
-	if (isFailureStatus(details.status)) return "× failure";
-	const parts = ["✓ success"];
-	if (details.reflections.length > 0) parts.push(plural(details.reflections.length, "reflection"));
-	const observations = observationCountForHeader(details);
-	if (observations > 0) parts.push(plural(observations, "observation"));
-	const sources = sourceEntriesFromDetails(details);
-	if (sources.length > 0) parts.push(plural(sources.length, "source"));
-	const tokens = sources.reduce((sum, source) => sum + source.tokens, 0);
-	if (tokens > 0) parts.push(tokenSummary(tokens));
-	if (details.partial && details.status !== "ok") parts.push(details.status.replace(/_/g, " "));
-	return parts.join(" · ");
-}
-
-const TUI_TYPE_WIDTH = 15;
-const TUI_META_WIDTH = 31;
-
-function alignedRow(type: string, meta: string, text: string): string {
-	return `${type.padEnd(TUI_TYPE_WIDTH)} ${meta.padEnd(TUI_META_WIDTH)} ${text}`.trimEnd();
-}
-
-function sourceTag(source: RecallSourceEntryDetails): string {
-	const origin = source.origin.trim().toLowerCase();
-	if (origin === "user") return "user";
-	if (origin === "assistant") return "assistant";
-	if (origin.startsWith("tool result")) return "tool";
-	if (origin.startsWith("custom message")) return "custom";
-	if (origin.startsWith("branch summary")) return "summary";
-	return origin.split(/[^a-z0-9]+/).find(Boolean) ?? "entry";
-}
-
-function sourceMetadataLine(source: RecallSourceEntryDetails): string {
-	return alignedRow("✓ source", `${source.timestamp} [${sourceTag(source)}]`, tokenSummary(source.tokens));
-}
-
-function observationLine(observation: ObservationDetails): string {
-	const status = observation.status === "dropped" ? " dropped" : "";
-	return alignedRow(
-		"✓ observation",
-		`${observation.timestamp} [${observation.relevance}]${status}`,
-		observation.content,
-	);
-}
-
-function reflectionLine(reflection: ReflectionDetails): string {
-	const meta = reflection.status === "superseded" ? "[superseded]" : "";
-	return alignedRow("✓ reflection", meta, reflection.content);
-}
-
-function noteLine(kind: string, text: string): string {
-	return alignedRow("• note", `[${kind}]`, text);
-}
-
-function indentContent(content: string): string {
-	return content
-		.split("\n")
-		.map((line) => `    ${line}`)
-		.join("\n");
-}
-
-function unavailableEvidenceMessage(_details: RecallToolDetails): string {
-	return "no source entries are available for this memory id";
-}
-
-function pushSourceLines(lines: string[], sources: RecallSourceEntryDetails[], expanded: boolean): void {
-	for (const source of sources) {
-		lines.push(sourceMetadataLine(source));
-		if (expanded && source.content) {
-			lines.push(indentContent(source.content));
-			lines.push("");
-		}
-	}
-}
-
-function memoryRows(details: RecallToolDetails): string[] {
-	if (isObservationOnly(details)) return details.matches.map((match) => observationLine(match.observation));
-	return [
-		...details.reflections.map((reflection) => reflectionLine(reflection)),
-		...details.observations.map((observation) => observationLine(observation.observation)),
-	];
-}
-
-function failureNoteLine(details: RecallToolDetails): string | undefined {
-	if (details.status === "invalid_id") {
-		return noteLine("invalid id", `memory ids must be 12 lowercase hex characters; received ${details.memoryId}`);
-	}
-	if (details.status === "not_found") {
-		return noteLine(
-			"not found",
-			`no observation or reflection with id ${details.memoryId} was found on the current branch`,
-		);
-	}
-	return undefined;
-}
-
-function hasAnyMemoryMatch(details: RecallToolDetails): boolean {
-	return details.reflections.length > 0 || details.observations.length > 0 || details.matches.length > 0;
-}
-
-function missingEvidenceNotes(details: RecallToolDetails, sources: RecallSourceEntryDetails[]): string[] {
-	const notes: string[] = [];
-	if (details.unavailableSupportingObservations.length > 0) {
-		notes.push(
-			noteLine(
-				"missing support",
-				details.unavailableSupportingObservations.map((item) => item.observationId).join(", "),
-			),
-		);
-	}
-	if (details.missingSourceEntryIds.length > 0) {
-		notes.push(noteLine("missing source", details.missingSourceEntryIds.join(", ")));
-	}
-	if (details.nonSourceEntryIds.length > 0) notes.push(noteLine("non-source", details.nonSourceEntryIds.join(", ")));
-	if (sources.length === 0 && hasAnyMemoryMatch(details)) {
-		notes.push(noteLine("unavailable evidence", unavailableEvidenceMessage(details)));
-	}
-	return notes;
-}
-
-function supersededNoteRows(details: RecallToolDetails): string[] {
-	const superseded = details.reflections.filter((reflection) => reflection.status === "superseded");
-	if (superseded.length === 0) return [];
-	const described = superseded.map((reflection) =>
-		reflection.replacedById ? `replaced by ${reflection.replacedById}` : "retracted",
-	);
-	return [noteLine("superseded", described.join(", "))];
-}
-
-function noteRows(details: RecallToolDetails, sources: RecallSourceEntryDetails[]): string[] {
-	const failure = failureNoteLine(details);
-	if (failure) return [failure];
-	const notes: string[] = [];
-	if (details.collision) notes.push(noteLine("id collision", `multiple memory items share ${details.memoryId}`));
-	if (details.observations.some((match) => match.observation.status === "dropped")) {
-		notes.push(noteLine("dropped", "one or more observations are dropped from active memory but remain recallable"));
-	}
-	notes.push(...supersededNoteRows(details));
-	notes.push(...missingEvidenceNotes(details, sources));
-	return notes;
-}
-
-function fallbackResultText(content: AgentToolResult<RecallToolDetails>["content"]): string {
-	const text = content
-		.filter((part): part is { type: "text"; text: string } => part.type === "text" && typeof part.text === "string")
-		.map((part) => part.text)
-		.join("\n");
-	return text || "recall";
-}
-
-function appendSection(lines: string[], section: string[]): void {
-	if (section.length === 0) return;
-	if (lines.length > 0) lines.push("");
-	lines.push(...section);
-}
-
-export function formatRecallResultForTui(
-	result: AgentToolResult<RecallToolDetails | undefined>,
-	expanded: boolean,
-): string {
-	const details = result.details;
-	if (!details) return fallbackResultText(result.content);
-	const sources = sourceEntriesFromDetails(details);
-	const lines: string[] = [];
-	appendSection(lines, memoryRows(details));
-	appendSection(lines, noteRows(details, sources));
-	if (lines.length > 0 && sources.length > 0) lines.push("");
-	pushSourceLines(lines, sources, expanded);
-	if (!expanded && sources.some((source) => source.content)) lines.push("", "(Ctrl+O to expand)");
-	return lines.join("\n").trimEnd();
-}
-
-export function formatRecallCallForTui(id: string | undefined, query?: string): string {
-	return `recall ${query === undefined ? (id ?? "...") : JSON.stringify(query)}`;
-}
-
-export function formatRecallRenderedResultForTui(
-	result: AgentToolResult<RecallToolDetails | undefined>,
-	expanded: boolean,
-): string {
-	const body = formatRecallResultForTui(result, expanded);
-	const header = result.details ? formatRecallHeaderForTui(result.details) : undefined;
-	if (header && body) return `\n${header}\n\n${body}`;
-	if (header) return `\n${header}`;
-	return body ? `\n${body}` : "";
 }
 
 /**
@@ -601,7 +400,7 @@ export function createRecallTool(store: Store) {
 		label: "Recall memory evidence",
 		description:
 			"Recover evidence by id or search original session text with query. Search takes a literal, case-insensitive phrase and returns up to ten matching entry ids and line numbers. " +
-			"A 12-character memory id returns an observation or reflection with its evidence. An 8-character session entry id returns original text. A 10-character context-guard id returns text that was hidden. " +
+			"A 12-character memory id returns an observation or reflection with its evidence. An 8-character session entry id returns original text. A 10-character text id returns the full output behind a [compressed …] arrival marker or a context-guard cut. " +
 			'For 8- and 10-character ids, use lines ("120-200", "120-") or grep to select text. Continue a paged result by repeating the call with its offset.',
 		promptSnippet:
 			"Use recall with an id to recover exact evidence, or query to find original text on this session branch.",
@@ -610,7 +409,7 @@ export function createRecallTool(store: Store) {
 			"Use recall when you need exact wording, rationale, file paths, commands, errors, commits, user constraints, or provenance behind a remembered claim.",
 			"Use recall when a broad reflection is relevant but you need its supporting observations or raw sources to continue safely.",
 			"Use recall when the user asks why you believe something, what supports a memory, or what was decided earlier.",
-			"An [amnesia …] marker already lists what the evicted output showed; recall its id only when you need the exact output, and prefer grep or lines over the whole text.",
+			"A [compressed …] or legacy [amnesia …] marker summarizes hidden output; recall its id only when you need exact lines, and prefer grep or lines over the whole text.",
 			"If a summary or marker says text is hidden and the user asks about something you don't see, search it with recall (grep) before answering that you don't know.",
 			"When you lack an id, use query with a distinctive literal phrase, path, command, or error. Search hits are historical evidence. Check their context before acting.",
 		],
@@ -618,7 +417,7 @@ export function createRecallTool(store: Store) {
 			id: Type.Optional(
 				Type.String({
 					description:
-						"An id from memory, an eviction or guard marker, or a previous recall result. Supply either id or query.",
+						"An id from memory, a [compressed …] or guard marker, a legacy eviction marker, or a previous recall result. Supply either id or query.",
 				}),
 			),
 			query: Type.Optional(

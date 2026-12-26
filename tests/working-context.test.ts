@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { Entry } from "../src/session-ledger/types.js";
 import {
 	AMNESIA_WORKING_CONTEXT_UPDATED,
+	ARCHIVE_PRESENCE_LINE,
 	allocateLineId,
 	applyWorkingContextEdits,
+	BLOCK_DESCRIPTIONS,
 	BLOCK_LIMITS_TOKENS,
 	BLOCK_SECTION_NAMES,
 	buildWorkingContextUpdatedData,
@@ -519,6 +521,39 @@ describe("working-context rendering and recall counts (D-17, D-29, D-51)", () =>
 		expect(inspection).toContain("### user (~0 / 300 tokens)");
 		expect(inspection).toContain("(empty)");
 		expect(inspection).toContain("Recent working-context edit history");
+	});
+
+	it("renders the constant archive presence line in the project block only when saved pages exist", () => {
+		const empty = foldWorkingContext([]);
+
+		expect(renderWorkingContextSections(empty)).toEqual({});
+		expect(renderWorkingContextSections(empty, { hasArchivePages: false })).toEqual({});
+		expect(renderWorkingContextSections(empty, { hasArchivePages: true })).toEqual({
+			[BLOCK_SECTION_NAMES.project]: ARCHIVE_PRESENCE_LINE,
+		});
+
+		const id = lineIdForContent("project", "Run npm test before commits.");
+		const folded = foldWorkingContext([
+			wcEntry("wc-1", "model", [
+				{
+					kind: "add",
+					block: "project",
+					lineId: id,
+					content: "Run npm test before commits.",
+					timestamp: "2026-12-12 13:00",
+				},
+			]),
+		]);
+		const withoutArchive = renderWorkingContextSections(folded)[BLOCK_SECTION_NAMES.project];
+		const withArchive = renderWorkingContextSections(folded, { hasArchivePages: true })[BLOCK_SECTION_NAMES.project];
+		const usage = withoutArchive?.match(/Usage: ~\d+ \/ \d+ tokens/)?.[0];
+		expect(usage).toBeDefined();
+		expect(withArchive).toBe(
+			`Purpose: ${BLOCK_DESCRIPTIONS.project}\n${usage}\n\n${ARCHIVE_PRESENCE_LINE}\n[${id}] Run npm test before commits.`,
+		);
+		// The presence line carries no editable [lineId] and is not counted in the budget.
+		expect(ARCHIVE_PRESENCE_LINE).not.toMatch(/\[[a-f0-9]{8}\]/);
+		expect(withArchive).toContain(usage);
 	});
 
 	it("counts successful memory recalls from branch toolResult entries", () => {

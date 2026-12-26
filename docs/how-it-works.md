@@ -30,9 +30,8 @@ flowchart TD
     Observer[Observer model call<br/>append amnesia.observations.recorded]
 
     ReflectDue{reflection clock due and observation coverage exists?}
-    Reflector[Reflector worker<br/>propose reflections, supersessions, and optional drops]
-    Persist[Record reflections and supersessions,<br/>then append covered drops]
-    Curator[Curate working context]
+    Reflector[Reflector worker<br/>propose reflections, supersessions, pins, and optional drops]
+    Persist[Record reflections, supersessions,<br/>covered drops, and working-context pins]
 
     CompactDue{raw tokens since compaction<br/>≥ compactAfterTokens<br/>and idle?}
     CompactCall[ctx.compact]
@@ -44,7 +43,7 @@ flowchart TD
     TE --> ObsDue
     ObsDue -- yes --> Observer --> ReflectDue
     ObsDue -- no --> ReflectDue
-    ReflectDue -- yes --> Reflector --> Persist --> Curator
+    ReflectDue -- yes --> Reflector --> Persist
 
     AE --> CompactDue
     CompactDue -- yes --> CompactCall
@@ -172,13 +171,13 @@ If no observations are generated, the worker writes no entry and does not advanc
 
 ## Reflection and pruning
 
-1. After any due observer work, check the reflector clock against `reflectAfterTokens` and require observation coverage on the active branch.
+1. Before rendering a compaction, check for observations after the last reflection coverage marker. With a positive `reflectAfterTokens`, keep the background threshold and use the pre-compaction pass only for pending corrections.
 2. Give the reflector a bounded slice of reflections and observations. Each observation shows its current coverage tier. When the folded active observation pool is above `observationsPoolTargetTokens`, include an approximate maximum drop count and reserve some prompt space for older covered observations.
 3. After the worker returns, check that its branch snapshot still belongs to the active branch. Append new reflections and supersessions using the observation coverage marker.
 4. When at least one new reflection was recorded, check proposed drops against the updated ledger. Only active observations with surviving coverage through that same marker can be tombstoned. Proposals are deduplicated and capped, preferring stronger coverage, lower relevance, and older timestamps.
 5. Curate the working context after a recorded reflection or supersession.
 
-A partial worker stream can preserve valid reflections. Its drop proposals are discarded. The synchronous correction gate before compaction runs reflection without pruning.
+A partial worker stream can preserve valid reflections. Its drop proposals are discarded. The correction-only pass for the legacy background cadence runs without pruning. Under the default compaction cadence, eligible pruning follows successful reflection and supersession.
 
 ## Auto-compaction trigger
 
@@ -197,7 +196,7 @@ ledger entries and compaction metadata contribute zero. The trigger uses this
 same raw metric before scheduling and in the deferred re-check, then calls
 `ctx.compact()` when all checks pass.
 
-This trigger does not wait for observer, reflector, or curator promises. That is intentional: background memory work should never make compaction feel stuck.
+The default reflection pass runs synchronously inside compaction and updates working-context pins in the same pass. Observer catch-up and safe cut handling protect source coverage when an observer is behind.
 
 ## Compaction hook
 
@@ -314,7 +313,7 @@ Recall ignores old V2 memory by construction because it indexes only V3 ledger e
 - No-output workers append no empty ledger entries.
 - Invalid source/support/drop ids are filtered or rejected by code.
 - Background worker errors are recorded on runtime state and surfaced in `/amnesia:status`.
-- Compaction does not wait for background workers; it folds whatever ledger state is already present.
+- Proactive compaction waits for any in-flight consolidation pass to finish before calling `ctx.compact()`; manual or Pi-native compaction folds whatever ledger state is already present after synchronous catch-up and pre-compaction reflection.
 - Historical or invalid coverage markers are tolerated by progress helpers instead of throwing.
 
 ## V2 behavior

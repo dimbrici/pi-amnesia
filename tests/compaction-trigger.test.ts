@@ -38,8 +38,6 @@ function captureHandler(
 		},
 		compactInFlight: args.compactInFlight ?? false,
 		sessionClosed: false,
-		observerPromise: new Promise(() => {}),
-		reflectDropPromise: new Promise(() => {}),
 	};
 	registerCompactionTrigger(pi as never, runtime as never);
 	if (!handler) throw new Error("agent_settled handler was not registered");
@@ -139,16 +137,6 @@ describe("V3 compaction trigger", () => {
 
 		expect(ctx.sessionManager.getBranch).not.toHaveBeenCalled();
 		expect(ctx.compact).not.toHaveBeenCalled();
-	});
-
-	it("does not await observer or reflect/drop promises before compacting", async () => {
-		const { handler } = captureHandler({ compactAfterTokens: 3 });
-		const ctx = fakeCtx([dueBranch]);
-
-		handler(agentSettled(), ctx);
-		await vi.runAllTimersAsync();
-
-		expect(ctx.compact).toHaveBeenCalledTimes(1);
 	});
 
 	it("defers compaction if context is no longer idle", async () => {
@@ -545,6 +533,72 @@ describe("V3 compaction trigger", () => {
 			});
 
 			handler(agentSettled(), ctx);
+			await vi.runAllTimersAsync();
+
+			expect(ctx.compact).not.toHaveBeenCalled();
+			expect(runtime.compactInFlight).toBe(false);
+		});
+	});
+
+	describe("consolidation serialization", () => {
+		function startFakeConsolidation(runtime: any) {
+			let finish!: () => void;
+			const done = new Promise<void>((resolve) => {
+				finish = () => {
+					runtime.consolidationInFlight = false;
+					runtime.consolidationPromise = null;
+					resolve();
+				};
+			});
+			runtime.consolidationInFlight = true;
+			runtime.consolidationPromise = done;
+			return { finish, done };
+		}
+
+		it("waits for an in-flight consolidation to finish before triggering proactive compaction", async () => {
+			const { handler, runtime } = captureHandler({ compactAfterTokens: 3 });
+			const ctx = fakeCtx([dueBranch]);
+			const { finish, done } = startFakeConsolidation(runtime);
+
+			handler(agentSettled(), ctx);
+			handler(agentSettled(), ctx);
+			await vi.runAllTimersAsync();
+
+			expect(ctx.compact).not.toHaveBeenCalled();
+			expect(runtime.compactInFlight).toBe(false);
+
+			finish();
+			await done;
+			await vi.runAllTimersAsync();
+
+			expect(ctx.compact).toHaveBeenCalledTimes(1);
+		});
+
+		it("does not compact after consolidation finishes if the agent became busy", async () => {
+			const { handler, runtime } = captureHandler({ compactAfterTokens: 3 });
+			let idle = true;
+			const ctx = fakeCtx([dueBranch], { isIdle: vi.fn(() => idle) });
+			const { finish, done } = startFakeConsolidation(runtime);
+
+			handler(agentSettled(), ctx);
+			idle = false;
+			finish();
+			await done;
+			await vi.runAllTimersAsync();
+
+			expect(ctx.compact).not.toHaveBeenCalled();
+			expect(runtime.compactInFlight).toBe(false);
+		});
+
+		it("does not compact after consolidation finishes if the session shut down", async () => {
+			const { handler, runtime } = captureHandler({ compactAfterTokens: 3 });
+			const ctx = fakeCtx([dueBranch]);
+			const { finish, done } = startFakeConsolidation(runtime);
+
+			handler(agentSettled(), ctx);
+			runtime.sessionClosed = true;
+			finish();
+			await done;
 			await vi.runAllTimersAsync();
 
 			expect(ctx.compact).not.toHaveBeenCalled();
