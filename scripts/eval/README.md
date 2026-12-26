@@ -25,5 +25,6 @@ The three cases exercise a replacement, a scoped change, and a retraction. The s
 - `scripts/eval/revision-resistance/` — replacements, double revisions, scoped overrides, retractions, and reverts across 3 compactions (`tests/eval-revision-resistance.test.ts`).
 - `scripts/eval/exact-provenance/` — lossless recovery of exact artifacts, checksums, stack frames, JWKS/issuer, and hex/flag literals after 3 chained compactions (`tests/eval-exact-provenance.test.ts`).
 - `scripts/eval/abstention-guard/` — active controls, retracted-rule phantom revivals, and never-decided topic hallucinations after 2 chained compactions (`tests/eval-abstention-guard.test.ts`).
+- `scripts/eval/long-horizon-overflow/` — 12 evolving repository rules (6 steady, 4 revised, 2 retracted) across 6 chained compactions with zero hint to recall (`tests/eval-long-horizon-overflow.test.ts`).
 
 Run outputs stay in local temporary directories and are never committed to the repository.
