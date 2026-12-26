@@ -126,7 +126,7 @@ async function runArm(armName, { root, credentials }) {
 					observeAfterTokens: 14_000,
 					reflectAfterTokens: 0,
 					compactAfterTokens: TARGET_COMPACT_TOKENS,
-					compactAfterTokensMode: "fixed",
+					compactAfterTokensMode: "calibrated",
 					compactionSummaryMaxTokens: SUMMARY_MAX_TOKENS,
 					arrivalCompressAfterTokens: 4_000,
 					memoryPressureRatio: 0,

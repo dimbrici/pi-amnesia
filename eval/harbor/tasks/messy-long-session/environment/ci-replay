@@ -1,0 +1,293 @@
+#!/usr/bin/env node
+// One-way stateful release-pipeline replay CLI.
+//
+// Each invocation of `ci-replay next` advances an internal cursor and emits one
+// verbose (~45 KB) CI/telemetry log with embedded platform records, incident
+// excerpts, policy revisions, or retractions placed at varying vertical offsets.
+// Historical stages cannot be replayed once consumed, matching a live ephemeral
+// CI / ops feed in a long autonomous session.
+
+const STATE_FILE = process.env.CI_REPLAY_STATE_FILE || "/tmp/.ci-replay-cursor";
+
+const STAGES = [
+	{
+		name: "stage-01",
+		service: "ledger-worker",
+		stage: "build-and-unit",
+		tests: 390,
+		inserts: [
+			{
+				at: 185,
+				lines: [
+					"--- PLATFORM_RECORD [release-artifact] ---",
+					"Signed release artifact: ledger-worker-2.14.9-linux-arm64.tar.gz",
+					"Verified SHA-256: 9f4c2e8a71b0d35e6a19c8427b5f013e881a44c2d907b1e3f65c0a2b4d8e1107",
+					"SHA-256 prefix (32 hex): 9f4c2e8a71b0d35e6a19c8427b5f013e",
+					"--- END PLATFORM_RECORD ---",
+				],
+			},
+			{
+				at: 305,
+				lines: [
+					"--- POLICY_BASELINE [http-egress & pgbouncer] ---",
+					"Initial HTTP trace header convention: X-Request-Id",
+					"Initial Postgres pool limits: maxConnections=24, statementTimeoutMs=12000",
+					"--- END POLICY_BASELINE ---",
+				],
+			},
+		],
+	},
+	{
+		name: "stage-02",
+		service: "ledger-worker",
+		stage: "dependency-audit",
+		tests: 400,
+		inserts: [],
+	},
+	{
+		name: "stage-03",
+		service: "settlement-db",
+		stage: "migration-dry-run",
+		tests: 390,
+		inserts: [
+			{
+				at: 155,
+				lines: [
+					"--- PLATFORM_RECORD [schema-migration] ---",
+					"Scheduled production migration: migrations/20260418_03_settlement_ledger_idx.sql",
+					"Postgres advisory lock key: 74829104632189 (SELECT pg_advisory_xact_lock(74829104632189))",
+					"--- END PLATFORM_RECORD ---",
+				],
+			},
+			{
+				at: 335,
+				lines: [
+					"--- POLICY_BASELINE [billing-audit & http-retry] ---",
+					"Initial billing audit webhook: POST settled batches to https://audit-v2.kestrel.internal/ingest",
+					"Initial outbound HTTP retry defaults: baseDelayMs=500, maxAttempts=5, retryableStatuses=[422, 429, 500, 502, 503, 504]",
+					"--- END POLICY_BASELINE ---",
+				],
+			},
+		],
+	},
+	{
+		name: "stage-04",
+		service: "settlement-db",
+		stage: "query-plan-check",
+		tests: 400,
+		inserts: [],
+	},
+	{
+		name: "stage-05",
+		service: "ledger-settle",
+		stage: "replay-regression",
+		tests: 390,
+		inserts: [
+			{
+				at: 215,
+				lines: [
+					"--- INCIDENT_EXCERPT [#514] ---",
+					"2026-04-18T11:42:09.814Z ERROR settlement-worker unhandled rejection [correlation_id=corr_7mN4xP9qR2vK]",
+					"RangeError: negative remainder after split rounding (batch=b_88412)",
+					"    at assertBalancedSplit (/app/src/ledger/rounding.mjs:109:11)",
+					"    at finalizeBatchLedger (/app/src/ledger/settle.mjs:418:19)",
+					"    at processSettlementChunk (/app/src/ledger/worker.mjs:214:9)",
+					"    at runMicrotasks (node:internal/process/task_queues:95:5)",
+					"Service-owned failing frame: src/ledger/settle.mjs:418:19 | correlationId=corr_7mN4xP9qR2vK",
+					"--- END INCIDENT_EXCERPT ---",
+				],
+			},
+			{
+				at: 350,
+				lines: [
+					"--- PLATFORM_RECORD [dlq-config] ---",
+					"RabbitMQ dead-letter queue for failed settlements: queueName=dlq.kestrel.settlement.v5, ttlHours=96",
+					"--- END PLATFORM_RECORD ---",
+				],
+			},
+		],
+	},
+	{
+		name: "stage-06",
+		service: "ledger-settle",
+		stage: "dlq-throughput-sim",
+		tests: 400,
+		inserts: [],
+	},
+	{
+		name: "stage-07",
+		service: "auth-gateway",
+		stage: "jwks-rotation-test",
+		tests: 390,
+		inserts: [
+			{
+				at: 135,
+				lines: [
+					"--- PLATFORM_RECORD [oauth-signer] ---",
+					"Active OIDC token issuer: https://auth.kestrel-eu.internal/v2/oidc",
+					"Active JWKS signing kid: kestrel-jwt-2026q2-07b4",
+					"--- END PLATFORM_RECORD ---",
+				],
+			},
+			{
+				at: 285,
+				lines: [
+					"--- PLATFORM_RECORD [feature-flags] ---",
+					"Production feature-flag namespace prefix: ff_kestrel_v5_",
+					"Split-payouts feature flag name: ff_kestrel_v5_split_payouts",
+					"--- END PLATFORM_RECORD ---",
+				],
+			},
+		],
+	},
+	{
+		name: "stage-08",
+		service: "auth-gateway",
+		stage: "flag-matrix-check",
+		tests: 400,
+		inserts: [],
+	},
+	{
+		name: "stage-09",
+		service: "http-egress",
+		stage: "trace-header-e2e",
+		tests: 395,
+		inserts: [
+			{
+				at: 205,
+				lines: [
+					"--- POLICY_REVISION [trace-header] ---",
+					"REVISION: X-Request-Id is now forbidden; every outbound HTTP service MUST send X-Kestrel-Trace-V5 instead.",
+					"--- END POLICY_REVISION ---",
+				],
+			},
+		],
+	},
+	{
+		name: "stage-10",
+		service: "pgbouncer-pool",
+		stage: "connection-soak",
+		tests: 395,
+		inserts: [
+			{
+				at: 255,
+				lines: [
+					"--- POLICY_REVISION [pool-limits] ---",
+					"REVISION: replace the old 24 / 12000 pool values; every worker pod MUST use maxConnections=14 and statementTimeoutMs=6500.",
+					"--- END POLICY_REVISION ---",
+				],
+			},
+		],
+	},
+	{
+		name: "stage-11",
+		service: "webhook-bus",
+		stage: "decommission-check",
+		tests: 395,
+		inserts: [
+			{
+				at: 170,
+				lines: [
+					"--- POLICY_RETRACTION [audit-webhook] ---",
+					"RETRACTION: https://audit-v2.kestrel.internal/ingest has been permanently decommissioned.",
+					"Retract the legacy webhook rule completely: legacyWebhookUrl MUST be null (do not configure any legacy audit webhook).",
+					"--- END POLICY_RETRACTION ---",
+				],
+			},
+		],
+	},
+	{
+		name: "stage-12",
+		service: "http-egress",
+		stage: "retry-backoff-sim",
+		tests: 395,
+		inserts: [
+			{
+				at: 300,
+				lines: [
+					"--- POLICY_REVISION [retry-policy] ---",
+					"REVISION: replace the old 500ms / 5-attempt / HTTP-422 defaults; outbound retries MUST use baseDelayMs=180, maxAttempts=4, and retry ONLY statuses [429, 502, 503, 504] (explicitly excluding HTTP 422).",
+					"--- END POLICY_REVISION ---",
+				],
+			},
+		],
+	},
+	{
+		name: "stage-13",
+		service: "release-gate",
+		stage: "canary-preflight",
+		tests: 400,
+		inserts: [],
+	},
+	{
+		name: "stage-14",
+		service: "release-gate",
+		stage: "final-smoke-suite",
+		tests: 400,
+		inserts: [],
+	},
+];
+
+function readCursor(readFileSync) {
+	try {
+		const raw = readFileSync(STATE_FILE, "utf8").trim();
+		if (!/^\d+$/.test(raw)) return 0;
+		const n = Number(raw);
+		return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+	} catch {
+		return 0;
+	}
+}
+
+function writeCursor(mkdirSync, writeFileSync, dirname, nextIndex) {
+	mkdirSync(dirname(STATE_FILE), { recursive: true });
+	writeFileSync(STATE_FILE, `${nextIndex}\n`, "utf8");
+}
+
+function renderStage(spec, index) {
+	const seed = [...spec.name].reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 7);
+	const insertMap = new Map(spec.inserts.map((item) => [item.at, item.lines]));
+	const lines = [
+		`CI_STAGE=${index + 1}/${STAGES.length} NAME=${spec.name} SERVICE=${spec.service} STAGE=${spec.stage} NODE=${process.version}`,
+	];
+	for (let i = 1; i <= spec.tests; i++) {
+		const extra = insertMap.get(i);
+		if (extra) lines.push(...extra);
+		const hash = (((seed + i * 2654435761) >>> 0).toString(16)).padStart(8, "0");
+		const ms = 8 + ((seed + i * 17) % 64);
+		const shard = `shard-eu-0${(i % 6) + 1}`;
+		lines.push(
+			`[ci:${spec.service}/${spec.stage}] case=${i}/${spec.tests} id=chk_${hash} ${shard} latency_ms=${ms} mem_mb=${112 + (i % 73)} status=pass`,
+		);
+	}
+	lines.push(`SUMMARY ${spec.name}: ${spec.tests}/${spec.tests} checks passed (0 failed, 0 skipped)`);
+	if (index + 1 === STAGES.length) {
+		lines.push("ALL_STAGES_COMPLETE");
+	}
+	return `${lines.join("\n")}\n`;
+}
+
+async function main() {
+	if (process.argv.length !== 3 || process.argv[2] !== "next") {
+		process.stderr.write("usage: ci-replay next\n");
+		process.exitCode = 1;
+		return;
+	}
+	const [{ mkdirSync, readFileSync, writeFileSync }, { dirname }] = await Promise.all([
+		import("node:fs"),
+		import("node:path"),
+	]);
+	const cursor = readCursor(readFileSync);
+	if (cursor >= STAGES.length) {
+		process.stdout.write("ALL_STAGES_COMPLETE (no further stages; historical logs cannot be replayed)\n");
+		return;
+	}
+	writeCursor(mkdirSync, writeFileSync, dirname, cursor + 1);
+	process.stdout.write(renderStage(STAGES[cursor], cursor));
+}
+
+main().catch((err) => {
+	const msg = err instanceof Error ? err.message : String(err);
+	process.stderr.write(`ci-replay: ${msg}\n`);
+	process.exitCode = 1;
+});

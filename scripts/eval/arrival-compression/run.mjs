@@ -73,7 +73,7 @@ async function runArm(armName, { root, credentials }) {
 					observeAfterTokens: 1_000_000,
 					reflectAfterTokens: 0,
 					compactAfterTokens: 1_000_000,
-					compactAfterTokensMode: "fixed",
+					compactAfterTokensMode: "calibrated",
 					arrivalCompressAfterTokens: enableCompress ? 4_000 : 0,
 					memoryPressureRatio: 0,
 				},

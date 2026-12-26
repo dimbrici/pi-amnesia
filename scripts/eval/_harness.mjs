@@ -126,7 +126,7 @@ export function instrumentRuntime(runtime, requests, getStep) {
 	}
 }
 
-export async function drain(requests, { timeoutMs = 90_000, quietTicks = 6, tickMs = 250 } = {}) {
+export async function drain(requests, { timeoutMs = 240_000, quietTicks = 6, tickMs = 250 } = {}) {
 	const deadline = Date.now() + timeoutMs;
 	let lastCount = -1;
 	let quiet = 0;
@@ -219,6 +219,94 @@ export function assertCompactionCutValidity({
 	if (!isPlain && !compactions.some((c) => c.owner === "amnesia")) {
 		throw new Error(`Arm ${armName} delegated all compactions to plain Pi instead of pi-amnesia.`);
 	}
+}
+
+function parsePositiveIntEnv(name) {
+	const raw = process.env[name];
+	if (raw === undefined || raw.trim() === "") return undefined;
+	const trimmed = raw.trim();
+	if (!/^\d+$/.test(trimmed)) {
+		throw new Error(`${name} must be a positive integer (got ${JSON.stringify(raw)})`);
+	}
+	const parsed = Number(trimmed);
+	if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+		throw new Error(`${name} must be a positive integer (got ${JSON.stringify(raw)})`);
+	}
+	return parsed;
+}
+
+function finiteNumber(value) {
+	return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+export function buildAmnesiaWorkerConfig({
+	armName,
+	provider = process.env.PI_EVAL_PROVIDER || "commandcode",
+	defaultObserveAfterTokens,
+	compactAfterTokens,
+	summaryMaxTokens,
+	arrivalCompressAfterTokens = 4_000,
+}) {
+	const isTuned = armName === "amnesia-tuned";
+	const workerModelId = (process.env.PI_EVAL_WORKER_MODEL || "").trim();
+	const workerProvider = (process.env.PI_EVAL_WORKER_PROVIDER || "").trim() || provider;
+	const observeOverride = parsePositiveIntEnv("PI_EVAL_OBSERVE_TOKENS");
+	const workerMemoryOverride = parsePositiveIntEnv("PI_EVAL_WORKER_MEMORY_TOKENS");
+	const summaryOverride = parsePositiveIntEnv("PI_EVAL_SUMMARY_TOKENS");
+
+	const observeAfterTokens =
+		observeOverride ??
+		(isTuned ? Math.max(defaultObserveAfterTokens, Math.round(compactAfterTokens * 0.55)) : defaultObserveAfterTokens);
+	const workerMemoryMaxTokens = workerMemoryOverride ?? (isTuned ? 4_000 : undefined);
+	const compactionSummaryMaxTokens = summaryOverride ?? summaryMaxTokens;
+
+	return {
+		...(workerModelId ? { model: { provider: workerProvider, id: workerModelId, thinking: "low" } } : {}),
+		observeAfterTokens,
+		reflectAfterTokens: 0,
+		compactAfterTokens,
+		compactAfterTokensMode: "calibrated",
+		compactionSummaryMaxTokens,
+		...(workerMemoryMaxTokens !== undefined ? { workerMemoryMaxTokens } : {}),
+		arrivalCompressAfterTokens,
+		memoryPressureRatio: 0,
+	};
+}
+
+export function summarizeRequestUsage(requests) {
+	const byStage = {};
+	const rawCostByStage = {};
+	let input = 0;
+	let cacheRead = 0;
+	let cacheWrite = 0;
+	let output = 0;
+	let costUsd = 0;
+	let errors = 0;
+	for (const r of requests) {
+		byStage[r.stage] = (byStage[r.stage] ?? 0) + 1;
+		input += finiteNumber(r.usage?.input);
+		cacheRead += finiteNumber(r.usage?.cacheRead);
+		cacheWrite += finiteNumber(r.usage?.cacheWrite);
+		output += finiteNumber(r.usage?.output);
+		const reqCost = finiteNumber(r.usage?.cost?.total);
+		costUsd += reqCost;
+		rawCostByStage[r.stage] = (rawCostByStage[r.stage] ?? 0) + reqCost;
+		if (r.error) errors++;
+	}
+	const costByStage = Object.fromEntries(
+		Object.entries(rawCostByStage).map(([stage, total]) => [stage, Number(total.toFixed(6))]),
+	);
+	return {
+		requests: requests.length,
+		errors,
+		byStage,
+		input,
+		cacheRead,
+		cacheWrite,
+		output,
+		costUsd: Number(costUsd.toFixed(6)),
+		costByStage,
+	};
 }
 
 export async function writeEvalReports(root, fullReport) {

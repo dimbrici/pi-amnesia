@@ -27,4 +27,6 @@ The three cases exercise a replacement, a scoped change, and a retraction. The s
 - `scripts/eval/abstention-guard/` — active controls, retracted-rule phantom revivals, and never-decided topic hallucinations after 2 chained compactions (`tests/eval-abstention-guard.test.ts`).
 - `scripts/eval/long-horizon-overflow/` — 12 evolving repository rules (6 steady, 4 revised, 2 retracted) across 6 chained compactions with zero hint to recall (`tests/eval-long-horizon-overflow.test.ts`).
 
+The `exact-provenance` and `long-horizon-overflow` runners also support the `amnesia-tuned` arm (`observeAfterTokens` at 55% of `compactAfterTokens`, `workerMemoryMaxTokens: 4000`), asymmetric worker-model overrides (`PI_EVAL_WORKER_MODEL`, `PI_EVAL_WORKER_PROVIDER`, `PI_EVAL_OBSERVE_TOKENS`, `PI_EVAL_WORKER_MEMORY_TOKENS`, `PI_EVAL_SUMMARY_TOKENS`), and per-stage USD cost breakdowns (`usage.costUsd` and `usage.costByStage`).
+
 Run outputs stay in local temporary directories and are never committed to the repository.
