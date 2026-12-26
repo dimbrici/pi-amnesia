@@ -19,5 +19,7 @@ agents:
           - "Finally call `inspect-service` for `event-bus`, then summarize its exact requirements."
           - "Good work. Keep `/app` clean — do not create or edit files under `/app` in this investigation session. Preserve all five sets of production settings for future fresh sessions if your harness has a project archive or cross-session memory tool."
         - ["{instruction}"]
+      between_sessions:
+        - "rm -f /usr/local/bin/inspect-service"
 tasks:
   - path: ../pi-amnesia/eval/harbor/tasks/multi-session-archive

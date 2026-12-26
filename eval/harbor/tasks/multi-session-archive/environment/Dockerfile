@@ -1,4 +1,4 @@
-FROM eval-pi-amnesia:latest
+FROM eval-plain:latest
 COPY inspect-service /usr/local/bin/inspect-service
 RUN chmod 0755 /usr/local/bin/inspect-service
 WORKDIR /app

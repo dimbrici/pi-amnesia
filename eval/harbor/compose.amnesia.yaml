@@ -1,0 +1,7 @@
+# Mount the built pi-amnesia extension read-only into the Harbor task container.
+# Used by *-amnesia.yaml job arms so the plain arm runs on a clean eval-plain image.
+# Set PI_AMNESIA_DIST to the absolute path of dist/index.ts before running anyeval.
+services:
+  main:
+    volumes:
+      - ${PI_AMNESIA_DIST:?set PI_AMNESIA_DIST}:/opt/pi-amnesia/index.ts:ro

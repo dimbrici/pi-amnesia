@@ -1,4 +1,4 @@
-FROM eval-pi-amnesia:latest
+FROM eval-plain:latest
 COPY diag-tool /usr/local/bin/diag-tool
 RUN chmod 0755 /usr/local/bin/diag-tool
 WORKDIR /app

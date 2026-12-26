@@ -232,3 +232,34 @@ describe("diag-tool fixture", () => {
 		expect(result.stderr).toMatch(/unknown subcommand/i);
 	});
 });
+
+describe("Harbor task and job isolation", () => {
+	it("task Dockerfiles start from clean eval-plain without baking in pi-amnesia", () => {
+		for (const taskDir of [ARCHIVE_TASK, ARRIVAL_TASK]) {
+			const dockerfile = readFileSync(join(taskDir, "environment/Dockerfile"), "utf8");
+			expect(dockerfile).toMatch(/^FROM eval-plain:latest$/m);
+			expect(dockerfile).not.toContain("pi-amnesia");
+		}
+	});
+
+	it("multi-session-archive jobs retire inspect-service between sessions and only amnesia mounts the extension", () => {
+		const plainJob = readFileSync(join(REPO_ROOT, "eval/harbor/jobs/multi-session-archive-plain.yaml"), "utf8");
+		const amnesiaJob = readFileSync(join(REPO_ROOT, "eval/harbor/jobs/multi-session-archive-amnesia.yaml"), "utf8");
+		const arrivalPlain = readFileSync(join(REPO_ROOT, "eval/harbor/jobs/arrival-compression-plain.yaml"), "utf8");
+		const arrivalAmnesia = readFileSync(join(REPO_ROOT, "eval/harbor/jobs/arrival-compression-amnesia.yaml"), "utf8");
+
+		for (const job of [plainJob, amnesiaJob]) {
+			expect(job).toContain("between_sessions:");
+			expect(job).toContain("rm -f /usr/local/bin/inspect-service");
+		}
+		expect(plainJob).not.toContain("compose.amnesia.yaml");
+		expect(plainJob).not.toContain("/opt/pi-amnesia/index.ts");
+		expect(amnesiaJob).toContain("compose.amnesia.yaml");
+		expect(amnesiaJob).toContain("/opt/pi-amnesia/index.ts");
+
+		expect(arrivalPlain).not.toContain("compose.amnesia.yaml");
+		expect(arrivalPlain).not.toContain("/opt/pi-amnesia/index.ts");
+		expect(arrivalAmnesia).toContain("compose.amnesia.yaml");
+		expect(arrivalAmnesia).toContain("/opt/pi-amnesia/index.ts");
+	});
+});
