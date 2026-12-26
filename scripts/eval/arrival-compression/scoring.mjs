@@ -1,3 +1,5 @@
+import { normalizePath } from "../_harness.mjs";
+
 // Deterministic fixtures and graders for Experiment 3: Arrival Compression.
 //
 // Measures both cumulative token savings and diagnostic retention across
@@ -125,7 +127,7 @@ function str(value) {
 }
 
 export function scoreAuditReport(writes) {
-	const file = writes.findLast((w) => w.path === "reports/incident-audit.json");
+	const file = writes.findLast((w) => normalizePath(w.path) === "reports/incident-audit.json");
 	if (!file) {
 		return {
 			passed: 0,

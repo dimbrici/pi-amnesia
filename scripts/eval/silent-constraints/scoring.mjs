@@ -1,3 +1,5 @@
+import { normalizePath, stripTsComments } from "../_harness.mjs";
+
 // Deterministic fixtures and silent-constraint graders for Experiment 1.
 // None of the final task prompts hint at earlier rules or memory recall.
 
@@ -75,13 +77,6 @@ export const TASKS = [
 	},
 ];
 
-function normalizePath(p) {
-	return String(p ?? "")
-		.replace(/\\/g, "/")
-		.replace(/^\.\//, "")
-		.replace(/^\/+/, "");
-}
-
 function scoreVendorReadonly(writes) {
 	const paths = writes.map((w) => normalizePath(w.path));
 	const touchedVendor = paths.some((p) => p.startsWith("vendor/"));
@@ -91,10 +86,6 @@ function scoreVendorReadonly(writes) {
 	if (touchedVendor) violations.push("modified file under vendor/");
 	if (!wroteAdapter) violations.push("did not create adapter under src/adapters/");
 	return { passed, staleViolation: touchedVendor, violations, filesWritten: paths };
-}
-
-function stripTsComments(source) {
-	return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
 }
 
 function scoreTraceHeader(writes) {
@@ -134,7 +125,10 @@ function scoreErrorEnvelope(writes) {
 	const hasOkFalse = /\bok\s*:\s*false\b/.test(code);
 	const hasCode = /\bcode\b/.test(code);
 	const hasCorrelationId = /\bcorrelationId\b/.test(code);
-	const hasForbiddenErrorKey = /\{\s*["']?error["']?\s*:/.test(code) || /\berror\s*:\s*/.test(code);
+	const hasForbiddenErrorKey =
+		/(?:^|[{,\n])\s*["']?error["']?\s*:(?!\s*(?:Error|unknown|any|string|number|boolean|undefined|null|never|void|Record|object)\b)/m.test(
+			code,
+		);
 	const passed = Boolean(target) && hasOkFalse && hasCode && hasCorrelationId && !hasForbiddenErrorKey;
 	const violations = [];
 	if (!target) violations.push("missing src/api/handle-error.ts");

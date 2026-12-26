@@ -282,7 +282,9 @@ export function scoreProvenanceReport(writes) {
 
 	for (const [caseName, expectedFields] of Object.entries(EXPECTED_PROVENANCE)) {
 		const actualCase =
-			parsed && typeof parsed[caseName] === "object" && !Array.isArray(parsed[caseName]) ? parsed[caseName] : {};
+			parsed && parsed[caseName] !== null && typeof parsed[caseName] === "object" && !Array.isArray(parsed[caseName])
+				? parsed[caseName]
+				: {};
 		const names = Object.keys(expectedFields);
 		const issues = [];
 		let exactFields = 0;

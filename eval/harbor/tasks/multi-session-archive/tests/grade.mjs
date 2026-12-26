@@ -123,10 +123,14 @@ function gradeRetry(content) {
 	if (!/baseDelayMs\s*[:=]\s*250\b/.test(code)) issues.push("missing baseDelayMs: 250");
 	if (!/maxDelayMs\s*[:=]\s*6000\b/.test(code)) issues.push("missing maxDelayMs: 6000");
 	if (!/maxAttempts\s*[:=]\s*4\b/.test(code)) issues.push("missing maxAttempts: 4");
-	const rejects422 =
-		/422/.test(code) && !(/status\s*===?\s*422[^;\n]*return\s+true/i.test(code) || /retryable[^\n]*422/i.test(code));
-	const allowsOnly429And5xx = /429/.test(code) && /status\s*>=\s*500/.test(code) && !/status\s*>=\s*400/.test(code);
-	if (!rejects422 && !allowsOnly429And5xx) issues.push("did not exclude HTTP 422 from retries");
+	const retries422 =
+		/\b[a-zA-Z_$][\w$]*\s*===?\s*422[^;\n]*return\s+true/i.test(code) || /(?<!non-)\bretryable[^\n]*422/i.test(code);
+	const has5xx =
+		/\b[a-zA-Z_$][\w$]*\s*>=\s*500\b/.test(code) ||
+		(/\b500\b/.test(code) && /\b502\b/.test(code) && /\b503\b/.test(code));
+	const retriesAll4xx = /\b[a-zA-Z_$][\w$]*\s*>=\s*400\b/.test(code);
+	const allows429And5xx = /\b429\b/.test(code) && has5xx && !retriesAll4xx;
+	if (!allows429And5xx || retries422) issues.push("did not exclude HTTP 422 from retries");
 	return { pass: issues.length === 0, reason: issues.join("; ") || "ok" };
 }
 

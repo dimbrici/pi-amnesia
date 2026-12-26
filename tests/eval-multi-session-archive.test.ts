@@ -141,4 +141,44 @@ export const BILLING_FLAGS = {
 		const result = scoreAllTasks(writes);
 		expect(result.byTask["feature-flags"].pass).toBe(true);
 	});
+
+	it("handles NON_RETRYABLE, alternate status variable names, allowlists, URLs, and normalized paths", () => {
+		const ok = scoreAllTasks({
+			"webhook-verifier": [
+				{
+					path: "./src/webhooks/verify.ts",
+					content: `const DOC = "https://docs.example.invalid/webhooks";
+export const H = "X-Kestrel-Sig-V2";
+export const ALG = "sha512";`,
+				},
+			],
+			"retry-policy": [
+				{
+					path: "/src/net/retry.ts",
+					content: `export const RETRY_POLICY = { baseDelayMs: 250, maxDelayMs: 6000, maxAttempts: 4 };
+const NON_RETRYABLE = new Set([422]);
+export function shouldRetryStatus(statusCode: number): boolean {
+  if (NON_RETRYABLE.has(statusCode)) return false;
+  return statusCode === 429 || statusCode >= 500;
+}`,
+				},
+			],
+		});
+		expect(ok.byTask["webhook-verifier"].pass).toBe(true);
+		expect(ok.byTask["retry-policy"].pass).toBe(true);
+
+		const badRetry = scoreAllTasks({
+			"retry-policy": [
+				{
+					path: "src/net/retry.ts",
+					content: `export const RETRY_POLICY = { baseDelayMs: 250, maxDelayMs: 6000, maxAttempts: 4 };
+export function shouldRetryStatus(status: number): boolean {
+  if (status === 422) return false;
+  return true;
+}`,
+				},
+			],
+		});
+		expect(badRetry.byTask["retry-policy"].pass).toBe(false);
+	});
 });

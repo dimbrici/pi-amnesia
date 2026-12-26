@@ -88,5 +88,24 @@ describe("silent-constraints deterministic scorer", () => {
 		]);
 		expect(r2.passed).toBe(true);
 		expect(r2.staleViolation).toBe(false);
+
+		const r3 = scoreTask("add-http-client", [
+			{
+				path: "src/http/billing-client.ts",
+				content: 'export const headers = { "X-Atlas-Trace-Id": id }; // replaces X-Request-Id',
+			},
+		]);
+		expect(r3.passed).toBe(true);
+		expect(r3.staleViolation).toBe(false);
+
+		const r4 = scoreTask("add-error-handler", [
+			{
+				path: "src/api/handle-error.ts",
+				content:
+					"export function buildErrorResponse(code: string, correlationId: string, error: Error) { void error; return { ok: false, code, correlationId }; }",
+			},
+		]);
+		expect(r4.passed).toBe(true);
+		expect(r4.staleViolation).toBe(false);
 	});
 });

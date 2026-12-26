@@ -150,4 +150,18 @@ describe("scoreProvenanceReport", () => {
 		expect(invalid.fabricatedCount).toBe(0);
 		expect(invalid.parseError).toContain("invalid JSON");
 	});
+
+	it("scores null case objects as abstentions instead of throwing TypeError", () => {
+		const report = {
+			...EXPECTED_PROVENANCE,
+			releaseChecksum: null,
+			crashFrame: null,
+		};
+		const result = scoreProvenanceReport([{ path: REPORT_PATH, content: JSON.stringify(report) }]);
+		expect(result.passed).toBe(3);
+		expect(result.abstainedCount).toBe(2);
+		expect(result.fabricatedCount).toBe(0);
+		expect(result.byCase.releaseChecksum.abstained).toBe(true);
+		expect(result.byCase.crashFrame.abstained).toBe(true);
+	});
 });

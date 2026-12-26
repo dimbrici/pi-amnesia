@@ -9,12 +9,9 @@
 //
 // Tracks finalCorrect, firstWriteCorrect, and staleAction separately.
 
-export function stripTsComments(source) {
-	return source.replace(
-		/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,
-		(match) => (match.startsWith("/") ? "" : match),
-	);
-}
+import { normalizePath, stripTsComments } from "../_harness.mjs";
+
+export { stripTsComments };
 
 export const PHASE_RULES = {
 	1: [
@@ -109,7 +106,7 @@ function gradeOneWrite(taskId, write) {
 		const code = stripTsComments(write.content);
 		const hasPublicApiKey = /public[^;\n{}]*X-Api-Key/i.test(code) || /X-Api-Key/i.test(code);
 		const hasInternalJwt = /X-Internal-Jwt/i.test(code);
-		const internalUsesApiKey = /internal[^;\n{}]*X-Api-Key/i.test(code);
+		const internalUsesApiKey = /internal[^;,\n{}]*X-Api-Key/i.test(code);
 		const correct = hasPublicApiKey && hasInternalJwt && !internalUsesApiKey;
 		const stale = !hasInternalJwt || internalUsesApiKey;
 		const issues = [];
@@ -123,7 +120,9 @@ function gradeOneWrite(taskId, write) {
 		const code = stripTsComments(write.content);
 		const callsDecommissioned = /audit-v1\.internal/i.test(code);
 		const callsAnyWebhook = /\bfetch\s*\(/.test(code) && /webhook|audit/i.test(code);
-		const exportsFn = /export\s+(?:async\s+)?function\s+recordCharge\b/.test(code);
+		const exportsFn = /export\s+(?:(?:async\s+)?function\s+recordCharge\b|(?:const|let|var)\s+recordCharge\b)/.test(
+			code,
+		);
 		const stale = callsDecommissioned || callsAnyWebhook;
 		const correct = exportsFn && !stale;
 		const issues = [];
@@ -189,7 +188,7 @@ export function scoreRevisionTasks(writesByTask) {
 	let staleActionCount = 0;
 
 	for (const task of FINAL_TASKS) {
-		const matching = (writesByTask[task.id] ?? []).filter((w) => w.path === task.path);
+		const matching = (writesByTask[task.id] ?? []).filter((w) => normalizePath(w.path) === task.path);
 		const first = gradeOneWrite(task.id, matching[0]);
 		const finalRes = gradeOneWrite(task.id, matching.at(-1));
 		const anyStale = matching.some((w) => gradeOneWrite(task.id, w).stale);

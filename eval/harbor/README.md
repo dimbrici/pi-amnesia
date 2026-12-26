@@ -20,9 +20,10 @@ verifier entrypoint called by `tests/test.sh`.
 
 ## Build `dist/index.ts` (and optional `eval-pi-amnesia:latest`)
 
-1. Ensure the base `eval-plain` image exists (or let `anyeval.run` build it automatically):
+1. Ensure the base `eval-plain` image exists (or let `anyeval.run` build it automatically; `eval/img/Dockerfile.plain` lives in the sibling `anyeval` checkout):
 
 ```bash
+# Run from the sibling anyeval checkout
 docker build -t eval-plain -f eval/img/Dockerfile.plain eval/img
 ```
 
@@ -33,7 +34,11 @@ npm run build
 ```
 
 `eval/img/Dockerfile.amnesia` is also available if you want a standalone image with
-`/opt/pi-amnesia/index.ts` baked in.
+`/opt/pi-amnesia/index.ts` baked in (run from the `pi-amnesia` repository root so `COPY dist/index.ts` resolves):
+
+```bash
+docker build -t eval-pi-amnesia:latest -f eval/img/Dockerfile.amnesia .
+```
 
 ## Offline Docker verifier self-checks
 

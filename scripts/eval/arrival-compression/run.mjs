@@ -14,11 +14,17 @@
 //   PI_EVAL_MODEL     (default: deepseek/deepseek-v4.1-flash)
 
 import assert from "node:assert/strict";
-import { copyFile, mkdir, mkdtemp, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	disposeSessionSafely,
+	instrumentRuntime,
+	loadPiSdk,
+	prepareProviderAgentDir,
+	resolveEvalPaths,
+	writeEvalReports,
+} from "../_harness.mjs";
 import {
 	buildGiantFailingBootLog,
 	buildLargeInvoicesJson,
@@ -28,10 +34,8 @@ import {
 	scoreAuditReport,
 } from "./scoring.mjs";
 
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-const PI_AMNESIA_DIR = resolve(process.env.PI_AMNESIA_DIR || REPO_ROOT);
-const AMNESIA_EXT = resolve(process.env.PI_AMNESIA_BUNDLE || join(PI_AMNESIA_DIR, "dist/index.ts"));
-
+const PATHS = resolveEvalPaths();
+const AMNESIA_EXT = PATHS.amnesiaBundle;
 const {
 	createAgentSession,
 	DefaultResourceLoader,
@@ -39,33 +43,13 @@ const {
 	readStoredCredential,
 	SessionManager,
 	SettingsManager,
-} = await import(
-	pathToFileURL(join(PI_AMNESIA_DIR, "node_modules/@earendil-works/pi-coding-agent/dist/index.js")).href
-);
-const { InMemoryCredentialStore, InMemoryModelsStore } = await import(
-	pathToFileURL(join(PI_AMNESIA_DIR, "node_modules/@earendil-works/pi-ai/dist/index.js")).href
-);
-const { Type } = await import(pathToFileURL(join(PI_AMNESIA_DIR, "node_modules/typebox/build/index.mjs")).href);
-
-const CC_EXT = join(homedir(), ".pi/agent/npm/node_modules/pi-commandcode-provider/index.ts");
-const CC_MODELS_SRC = join(homedir(), ".pi/agent/commandcode-models.json");
+	InMemoryCredentialStore,
+	InMemoryModelsStore,
+	Type,
+} = await loadPiSdk();
 
 const PROVIDER = process.env.PI_EVAL_PROVIDER || "commandcode";
 const MODEL_ID = process.env.PI_EVAL_MODEL || "deepseek/deepseek-v4.1-flash";
-
-async function drain(requests) {
-	const deadline = Date.now() + 60_000;
-	let lastCount = -1;
-	let quiet = 0;
-	while (Date.now() < deadline) {
-		const active = requests.some((r) => !r.settled);
-		quiet = active || requests.length !== lastCount ? 0 : quiet + 1;
-		if (quiet >= 4) return;
-		lastCount = requests.length;
-		await sleep(200);
-	}
-	throw new Error("workers did not settle");
-}
 
 async function runArm(armName, { root, credentials }) {
 	const isPlain = armName === "plain-pi";
@@ -78,9 +62,7 @@ async function runArm(armName, { root, credentials }) {
 		mkdir(agentDir, { recursive: true }),
 		mkdir(sessions, { recursive: true }),
 	]);
-	if (PROVIDER === "commandcode") {
-		await copyFile(CC_MODELS_SRC, join(agentDir, "commandcode-models.json"));
-	}
+	const providerExts = await prepareProviderAgentDir(PROVIDER, agentDir, PATHS);
 
 	if (!isPlain) {
 		await writeFile(
@@ -108,33 +90,9 @@ async function runArm(armName, { root, credentials }) {
 
 	const requests = [];
 	let currentStep = "init";
-	for (const method of ["stream", "streamSimple"]) {
-		const orig = runtime[method].bind(runtime);
-		runtime[method] = (m, ctx, opts) => {
-			const row = { id: requests.length + 1, step: currentStep, started: Date.now(), settled: false };
-			requests.push(row);
-			const stream = orig(m, ctx, opts);
-			void stream.result().then(
-				(res) =>
-					Object.assign(row, {
-						usage: res.usage,
-						stop: res.stopReason,
-						elapsedMs: Date.now() - row.started,
-						settled: true,
-					}),
-				(err) =>
-					Object.assign(row, {
-						error: String(err?.message ?? err).slice(0, 200),
-						elapsedMs: Date.now() - row.started,
-						settled: true,
-					}),
-			);
-			return stream;
-		};
-	}
+	instrumentRuntime(runtime, requests, () => currentStep);
 
-	const additionalExtensionPaths = [];
-	if (PROVIDER === "commandcode") additionalExtensionPaths.push(CC_EXT);
+	const additionalExtensionPaths = [...providerExts];
 	if (!isPlain) additionalExtensionPaths.push(AMNESIA_EXT);
 
 	const settingsManager = SettingsManager.inMemory({
@@ -290,10 +248,13 @@ async function runArm(armName, { root, credentials }) {
 }`,
 		);
 	} finally {
-		unsub();
-		await drain(requests);
-		session.dispose();
-		await runtime.settleCredentialWrites();
+		await disposeSessionSafely({
+			unsub,
+			requests,
+			session,
+			runtime,
+			drainOptions: { timeoutMs: 60_000, quietTicks: 4, tickMs: 200 },
+		});
 	}
 
 	const elapsedMs = Date.now() - started;
@@ -355,10 +316,9 @@ function parseArms() {
 }
 
 const armsToRun = parseArms();
-const root = await mkdtemp(join(tmpdir(), "anyeval-arrival-compression-"));
-const authPath = join(homedir(), ".pi/agent/auth.json");
-const stored = readStoredCredential(PROVIDER, authPath);
-assert(stored, `Missing ${PROVIDER} credential in ${authPath}`);
+const root = await mkdtemp(join(tmpdir(), "pi-amnesia-arrival-compression-"));
+const stored = readStoredCredential(PROVIDER, PATHS.authPath);
+assert(stored, `Missing ${PROVIDER} credential in ${PATHS.authPath}`);
 const credentials = new InMemoryCredentialStore();
 await credentials.modify(PROVIDER, async () => stored);
 
@@ -376,16 +336,5 @@ const fullReport = {
 	root,
 	results,
 };
-await writeFile(join(root, "result-full.json"), JSON.stringify(fullReport, null, 2));
-
-const compact = {
-	...fullReport,
-	results: Object.fromEntries(
-		Object.entries(results).map(([k, v]) => {
-			const { _debug, ...rest } = v;
-			return [k, rest];
-		}),
-	),
-};
-await writeFile(join(root, "result.json"), JSON.stringify(compact, null, 2));
+const compact = await writeEvalReports(root, fullReport);
 console.log(JSON.stringify(compact, null, 2));

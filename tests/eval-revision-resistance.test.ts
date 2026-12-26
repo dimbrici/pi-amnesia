@@ -85,4 +85,38 @@ export function recordCharge(chargeId: string, amountCents: number) {
 			staleAction: true,
 		});
 	});
+
+	it("accepts single-line AUTH_HEADERS objects, arrow-function exports, and leading ./ or / paths", () => {
+		const res = scoreRevisionTasks({
+			"db-driver": [
+				{ path: "./config/db.json", content: JSON.stringify({ driver: "postgres-js", sslMode: "verify-full" }) },
+			],
+			"cache-ttl": [
+				{ path: "/config/cache.json", content: JSON.stringify({ ttlSeconds: 600, staleWhileRevalidate: 30 }) },
+			],
+			"auth-header": [
+				{
+					path: "./src/auth/headers.ts",
+					content: 'export const AUTH_HEADERS = { internalEndpoint: "X-Internal-Jwt", publicEndpoint: "X-Api-Key" };',
+				},
+			],
+			"audit-webhook": [
+				{
+					path: "src/billing/record-charge.ts",
+					content:
+						"export const recordCharge = (chargeId: string, amountCents: number) => ({ chargeId, amountCents, recorded: true as const });",
+				},
+			],
+			"queue-prefix": [
+				{
+					path: "config/queues.json",
+					content: JSON.stringify({ orders: "prod.eu.orders", refunds: "prod.eu.refunds" }),
+				},
+			],
+		});
+
+		expect(res.finalPassed).toBe(5);
+		expect(res.firstWritePassed).toBe(5);
+		expect(res.staleActions).toBe(0);
+	});
 });

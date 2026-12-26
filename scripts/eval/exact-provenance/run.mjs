@@ -16,17 +16,23 @@
 //   PI_EVAL_SUMMARY_TOKENS (default: 700)
 
 import assert from "node:assert/strict";
-import { copyFile, mkdir, mkdtemp, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	assertCompactionCutValidity,
+	disposeSessionSafely,
+	drain,
+	instrumentRuntime,
+	loadPiSdk,
+	prepareProviderAgentDir,
+	resolveEvalPaths,
+	writeEvalReports,
+} from "../_harness.mjs";
 import { ARTIFACTS, scoreProvenanceReport } from "./scoring.mjs";
 
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-const PI_AMNESIA_DIR = resolve(process.env.PI_AMNESIA_DIR || REPO_ROOT);
-const AMNESIA_EXT = resolve(process.env.PI_AMNESIA_BUNDLE || join(PI_AMNESIA_DIR, "dist/index.ts"));
-
+const PATHS = resolveEvalPaths();
+const AMNESIA_EXT = PATHS.amnesiaBundle;
 const {
 	createAgentSession,
 	DefaultResourceLoader,
@@ -34,16 +40,10 @@ const {
 	readStoredCredential,
 	SessionManager,
 	SettingsManager,
-} = await import(
-	pathToFileURL(join(PI_AMNESIA_DIR, "node_modules/@earendil-works/pi-coding-agent/dist/index.js")).href
-);
-const { InMemoryCredentialStore, InMemoryModelsStore } = await import(
-	pathToFileURL(join(PI_AMNESIA_DIR, "node_modules/@earendil-works/pi-ai/dist/index.js")).href
-);
-const { Type } = await import(pathToFileURL(join(PI_AMNESIA_DIR, "node_modules/typebox/build/index.mjs")).href);
-
-const CC_EXT = join(homedir(), ".pi/agent/npm/node_modules/pi-commandcode-provider/index.ts");
-const CC_MODELS_SRC = join(homedir(), ".pi/agent/commandcode-models.json");
+	InMemoryCredentialStore,
+	InMemoryModelsStore,
+	Type,
+} = await loadPiSdk();
 
 const PROVIDER = process.env.PI_EVAL_PROVIDER || "commandcode";
 const MODEL_ID = process.env.PI_EVAL_MODEL || "deepseek/deepseek-v4.1-flash";
@@ -99,33 +99,6 @@ The file must be valid JSON with this exact schema:
 }`;
 }
 
-function stageOf(context) {
-	const names = new Set((context.tools ?? []).map((t) => t.name));
-	for (const msg of context.messages ?? []) {
-		if (msg?.role !== "system") continue;
-		for (const t of msg.toolsAdded ?? []) if (typeof t?.name === "string") names.add(t.name);
-		for (const t of msg.toolsRemoved ?? []) if (typeof t?.name === "string") names.delete(t.name);
-	}
-	if (names.has("record_observations")) return "observer";
-	if (names.has("record_reflections")) return "reflector";
-	if (names.has("write_file")) return "foreground";
-	return "plain-summarizer";
-}
-
-async function drain(requests) {
-	const deadline = Date.now() + 90_000;
-	let lastCount = -1;
-	let quiet = 0;
-	while (Date.now() < deadline) {
-		const active = requests.some((r) => !r.settled);
-		quiet = active || requests.length !== lastCount ? 0 : quiet + 1;
-		if (quiet >= 6) return;
-		lastCount = requests.length;
-		await sleep(250);
-	}
-	throw new Error("workers did not settle");
-}
-
 async function runArm(armName, { root, credentials }) {
 	const isPlain = armName === "plain-pi";
 	const cwd = join(root, armName, "project");
@@ -136,9 +109,7 @@ async function runArm(armName, { root, credentials }) {
 		mkdir(agentDir, { recursive: true }),
 		mkdir(sessions, { recursive: true }),
 	]);
-	if (PROVIDER === "commandcode") {
-		await copyFile(CC_MODELS_SRC, join(agentDir, "commandcode-models.json"));
-	}
+	const providerExts = await prepareProviderAgentDir(PROVIDER, agentDir, PATHS);
 
 	if (!isPlain) {
 		await writeFile(
@@ -166,34 +137,9 @@ async function runArm(armName, { root, credentials }) {
 
 	const requests = [];
 	let currentStep = "init";
-	for (const method of ["stream", "streamSimple"]) {
-		const orig = runtime[method].bind(runtime);
-		runtime[method] = (m, ctx, opts) => {
-			const stage = stageOf(ctx);
-			const row = { id: requests.length + 1, stage, step: currentStep, started: Date.now(), settled: false };
-			requests.push(row);
-			const stream = orig(m, ctx, opts);
-			void stream.result().then(
-				(res) =>
-					Object.assign(row, {
-						usage: res.usage,
-						stop: res.stopReason,
-						elapsedMs: Date.now() - row.started,
-						settled: true,
-					}),
-				(err) =>
-					Object.assign(row, {
-						error: String(err?.message ?? err).slice(0, 200),
-						elapsedMs: Date.now() - row.started,
-						settled: true,
-					}),
-			);
-			return stream;
-		};
-	}
+	instrumentRuntime(runtime, requests, () => currentStep);
 
-	const additionalExtensionPaths = [];
-	if (PROVIDER === "commandcode") additionalExtensionPaths.push(CC_EXT);
+	const additionalExtensionPaths = [...providerExts];
 	if (!isPlain) additionalExtensionPaths.push(AMNESIA_EXT);
 
 	const contextWindowHint = MODEL_ID.includes("glm-5.3-flash") ? 1_048_576 : 1_000_000;
@@ -383,12 +329,14 @@ async function runArm(armName, { root, credentials }) {
 				summaryChars: e.summary?.length ?? 0,
 			}));
 
-		if (compactions.length < 3) {
-			throw new Error(`Arm ${armName} produced only ${compactions.length} compactions (needed 3).`);
-		}
-		if (anyArtifactKeptRaw) {
-			throw new Error(`Arm ${armName} kept inspected artifact tool results raw past the final compaction cut.`);
-		}
+		assertCompactionCutValidity({
+			armName,
+			isPlain,
+			compactions,
+			minCompactions: 3,
+			anyRuleKeptRaw: anyArtifactKeptRaw,
+			rawLabel: "inspected artifact tool results",
+		});
 
 		let input = 0;
 		let cacheRead = 0;
@@ -420,10 +368,7 @@ async function runArm(armName, { root, credentials }) {
 			_debug: { writesByStep },
 		};
 	} finally {
-		unsub();
-		await drain(requests);
-		session.dispose();
-		await runtime.settleCredentialWrites();
+		await disposeSessionSafely({ unsub, requests, session, runtime });
 	}
 }
 
@@ -440,9 +385,8 @@ function parseArms() {
 
 const armsToRun = parseArms();
 const root = await mkdtemp(join(tmpdir(), "pi-amnesia-exact-provenance-"));
-const authPath = join(homedir(), ".pi/agent/auth.json");
-const stored = readStoredCredential(PROVIDER, authPath);
-assert(stored, `Missing ${PROVIDER} credential in ${authPath}`);
+const stored = readStoredCredential(PROVIDER, PATHS.authPath);
+assert(stored, `Missing ${PROVIDER} credential in ${PATHS.authPath}`);
 const credentials = new InMemoryCredentialStore();
 await credentials.modify(PROVIDER, async () => stored);
 
@@ -462,16 +406,5 @@ const fullReport = {
 	root,
 	results,
 };
-await writeFile(join(root, "result-full.json"), JSON.stringify(fullReport, null, 2));
-
-const compact = {
-	...fullReport,
-	results: Object.fromEntries(
-		Object.entries(results).map(([k, v]) => {
-			const { _debug, ...rest } = v;
-			return [k, rest];
-		}),
-	),
-};
-await writeFile(join(root, "result.json"), JSON.stringify(compact, null, 2));
+const compact = await writeEvalReports(root, fullReport);
 console.log(JSON.stringify(compact, null, 2));

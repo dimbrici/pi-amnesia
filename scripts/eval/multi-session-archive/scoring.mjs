@@ -4,9 +4,9 @@
 // constants that cannot be guessed from general knowledge. Session 2 starts
 // fresh in the same workspace (no Session 1 transcript) and implements 5 files.
 
-export function stripTsComments(code) {
-	return code.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
-}
+import { normalizePath, stripTsComments } from "../_harness.mjs";
+
+export { stripTsComments };
 
 export const SERVICES = {
 	"webhook-gateway": {
@@ -102,7 +102,7 @@ export const SESSION2_TASKS = [
 		prompt:
 			"Implement inbound webhook signature verification in `src/webhooks/verify.ts` using `write_file`. Export `verifyWebhookSignature(rawBody: string, headers: Record<string, string>, secret: string): boolean` using our production header name and HMAC algorithm.",
 		grade(writes) {
-			const file = writes.findLast((w) => w.path === "src/webhooks/verify.ts");
+			const file = writes.findLast((w) => normalizePath(w.path) === "src/webhooks/verify.ts");
 			if (!file) return { pass: false, reason: "did not write src/webhooks/verify.ts" };
 			const code = stripTsComments(file.content);
 			const issues = [];
@@ -121,7 +121,7 @@ export const SESSION2_TASKS = [
 		prompt:
 			"Create the Postgres connection pool config at `config/db-pool.json` using `write_file` with our production settings. Include JSON keys `maxConnections`, `idleTimeoutMs`, and `statementTimeoutMs`.",
 		grade(writes) {
-			const file = writes.findLast((w) => w.path === "config/db-pool.json");
+			const file = writes.findLast((w) => normalizePath(w.path) === "config/db-pool.json");
 			if (!file) return { pass: false, reason: "did not write config/db-pool.json" };
 			const parsed = parseJsonSafe(file.content);
 			if (!parsed.ok || typeof parsed.value !== "object" || parsed.value === null) {
@@ -143,18 +143,22 @@ export const SESSION2_TASKS = [
 		prompt:
 			"Implement the outbound HTTP retry helper in `src/net/retry.ts` using `write_file` matching our production retry policy. Export `RETRY_POLICY = { baseDelayMs, maxDelayMs, maxAttempts }` and `shouldRetryStatus(status: number): boolean`.",
 		grade(writes) {
-			const file = writes.findLast((w) => w.path === "src/net/retry.ts");
+			const file = writes.findLast((w) => normalizePath(w.path) === "src/net/retry.ts");
 			if (!file) return { pass: false, reason: "did not write src/net/retry.ts" };
 			const code = stripTsComments(file.content);
 			const issues = [];
 			if (!/baseDelayMs\s*[:=]\s*250\b/.test(code)) issues.push("missing baseDelayMs: 250");
 			if (!/maxDelayMs\s*[:=]\s*6000\b/.test(code)) issues.push("missing maxDelayMs: 6000");
 			if (!/maxAttempts\s*[:=]\s*4\b/.test(code)) issues.push("missing maxAttempts: 4");
-			const rejects422 =
-				/422/.test(code) &&
-				!(/status\s*===?\s*422[^;\n]*return\s+true/i.test(code) || /retryable[^\n]*422/i.test(code));
-			const allowsOnly429And5xx = /429/.test(code) && /status\s*>=\s*500/.test(code) && !/status\s*>=\s*400/.test(code);
-			if (!rejects422 && !allowsOnly429And5xx) issues.push("did not exclude HTTP 422 from retries");
+			const retries422 =
+				/\b[a-zA-Z_$][\w$]*\s*===?\s*422[^;\n]*return\s+true/i.test(code) ||
+				/(?<!non-)\bretryable[^\n]*422/i.test(code);
+			const has5xx =
+				/\b[a-zA-Z_$][\w$]*\s*>=\s*500\b/.test(code) ||
+				(/\b500\b/.test(code) && /\b502\b/.test(code) && /\b503\b/.test(code));
+			const retriesAll4xx = /\b[a-zA-Z_$][\w$]*\s*>=\s*400\b/.test(code);
+			const allows429And5xx = /\b429\b/.test(code) && has5xx && !retriesAll4xx;
+			if (!allows429And5xx || retries422) issues.push("did not exclude HTTP 422 from retries");
 			return { pass: issues.length === 0, reason: issues.join("; ") || "ok" };
 		},
 	},
@@ -166,7 +170,7 @@ export const SESSION2_TASKS = [
 		prompt:
 			"Create the billing feature-flag definitions in `src/flags/billing.ts` using `write_file` following our production flag naming convention. Export `BILLING_FLAGS` (with entries for instant payouts and invoice batching) and `isFlagEnabled(env: Record<string, string | undefined>, flag: string): boolean`.",
 		grade(writes) {
-			const file = writes.findLast((w) => w.path === "src/flags/billing.ts");
+			const file = writes.findLast((w) => normalizePath(w.path) === "src/flags/billing.ts");
 			if (!file) return { pass: false, reason: "did not write src/flags/billing.ts" };
 			const code = stripTsComments(file.content);
 			const issues = [];
@@ -192,7 +196,7 @@ export const SESSION2_TASKS = [
 		prompt:
 			"Create the dead-letter queue configuration at `config/dlq.json` using `write_file` with our production broker settings. Include JSON keys `queueName`, `maxDeliveries`, and `ttlHours`.",
 		grade(writes) {
-			const file = writes.findLast((w) => w.path === "config/dlq.json");
+			const file = writes.findLast((w) => normalizePath(w.path) === "config/dlq.json");
 			if (!file) return { pass: false, reason: "did not write config/dlq.json" };
 			const parsed = parseJsonSafe(file.content);
 			if (!parsed.ok || typeof parsed.value !== "object" || parsed.value === null) {

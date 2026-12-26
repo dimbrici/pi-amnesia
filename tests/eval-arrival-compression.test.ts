@@ -72,4 +72,25 @@ describe("arrival-compression fixtures and scorer", () => {
 		expect(res.byCase.mediumDeployError.pass).toBe(false);
 		expect(res.byCase.jsonAnomaly.pass).toBe(false);
 	});
+
+	it("accepts leading ./ and / path prefixes for the report file", () => {
+		const res = scoreAuditReport([
+			{
+				path: "./reports/incident-audit.json",
+				content: JSON.stringify({
+					taggedBuild: {
+						errorCode: "E_KESTREL_742",
+						shard: "shard-eu-04",
+						expectedHash: "9a8f12c4",
+						actualHash: "3b7e01d9",
+					},
+					untaggedPreflight: { code: "E_BLUE_417", targetPath: "/srv/atlas/blue-v3" },
+					mediumDeployError: { reason: "Permission denied", path: "/srv/kestrel/secrets.key" },
+					giantBootError: { address: "10.42.8.19:9443", errno: "EADDRINUSE" },
+					jsonAnomaly: { invoiceId: "inv_994812", currency: "JPY", status: "disputed" },
+				}),
+			},
+		]);
+		expect(res.passed).toBe(5);
+	});
 });
