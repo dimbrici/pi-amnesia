@@ -25,6 +25,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import type { Entry } from "../src/session-ledger/types.js";
+import { AMNESIA_WORKING_CONTEXT_UPDATED, foldWorkingContext, lineIdForContent } from "../src/working-context/index.js";
 
 const EXTENSION_PATH = resolve(process.cwd(), "dist/index.ts");
 const SRC_DIR = resolve(process.cwd(), "src");
@@ -731,8 +733,9 @@ describe("pi-amnesia black-box behavioral contract (dist/index.ts in real Pi Age
 		}
 	});
 
-	it("Journey 4: working_context persists across compaction and automated curation updates project without touching notes", async () => {
+	it("Journey 4: working_context persists across compaction, reflector owns managed blocks, and model writes stay in notes", async () => {
 		let curated = false;
+		const pinnedProjectLineId = lineIdForContent("project", "Deploy via canary pipeline");
 
 		const harness = await createRealHarness({
 			settings: {
@@ -811,13 +814,30 @@ describe("pi-amnesia black-box behavioral contract (dist/index.ts in real Pi Age
 				// Foreground
 				const lastMsg = req.messages.at(-1);
 				if (lastMsg?.role === "toolResult") return { kind: "text", text: "Working context saved." };
-				if (extractText(lastMsg?.content).includes("SEED_WORKING_CONTEXT")) {
+				const lastUserText = extractText(lastMsg?.content);
+				if (lastUserText.includes("SEED_WORKING_CONTEXT")) {
 					return {
 						kind: "toolCalls",
 						calls: [
 							{ action: "add", block: "notes", content: "Model-only scratch note 77" },
 							{ action: "add", block: "task", content: "Verify working context continuity" },
 						].map((args) => ({ name: "working_context", arguments: args })),
+					};
+				}
+				if (lastUserText.includes("RETIRE_PROJECT_PIN")) {
+					return {
+						kind: "toolCalls",
+						calls: [
+							{
+								name: "working_context",
+								arguments: {
+									action: "retire",
+									block: "project",
+									lineId: pinnedProjectLineId,
+									reason: "contradicts recent conversation",
+								},
+							},
+						],
 					};
 				}
 				return { kind: "text", text: "Understood." };
@@ -839,8 +859,11 @@ describe("pi-amnesia black-box behavioral contract (dist/index.ts in real Pi Age
 
 			const lastForeground = harness.requests.filter((r) => r.kind === "foreground").at(-1)!;
 			expect(lastForeground.systemPrompt).toContain("Model-only scratch note 77");
-			expect(lastForeground.systemPrompt).toContain("Verify working context continuity");
 			expect(lastForeground.systemPrompt).toContain("Deploy via canary pipeline");
+			// The model's `add` on `task` was rejected: it never reaches the prompt or the branch.
+			expect(lastForeground.systemPrompt).not.toContain("Verify working context continuity");
+			const foldedBeforeRetire = foldWorkingContext(harness.sessionManager.getBranch() as Entry[]);
+			expect(foldedBeforeRetire.blocks.task).toEqual([]);
 			// Pinned reflection lives in `<amnesia_project>` without duplicating into `## Reflections` of the summary.
 			const compactEntry = harness.sessionManager.getBranch().findLast((e) => e.type === "compaction") as
 				| { summary?: string; details?: { reflections?: Array<{ content: string }> } }
@@ -851,6 +874,30 @@ describe("pi-amnesia black-box behavioral contract (dist/index.ts in real Pi Age
 			);
 			// Working-context curation runs inside Reflector — zero separate Curator LLM requests.
 			expect(harness.requests.filter((r) => r.kind === "curator")).toHaveLength(0);
+
+			// Retiring a reflector-pinned managed line is allowed and removes it from the prompt.
+			await harness.session.prompt("RETIRE_PROJECT_PIN it contradicts recent conversation.");
+			await harness.waitForWorkers();
+			await harness.session.prompt("Check current working context after retirement.");
+			await harness.waitForWorkers();
+
+			const afterRetire = harness.requests.filter((r) => r.kind === "foreground").at(-1)!;
+			expect(afterRetire.systemPrompt).not.toContain("Deploy via canary pipeline");
+			expect(afterRetire.systemPrompt).toContain("Model-only scratch note 77");
+			const retireEntry = harness.sessionManager
+				.getBranch()
+				.findLast(
+					(e) =>
+						e.type === "custom" &&
+						e.customType === AMNESIA_WORKING_CONTEXT_UPDATED &&
+						(e.data as { author?: string })?.author === "model",
+				) as { data?: { edits?: Array<Record<string, unknown>> } } | undefined;
+			expect(retireEntry?.data?.edits).toEqual([
+				expect.objectContaining({ kind: "retire", block: "project", lineId: pinnedProjectLineId }),
+			]);
+			const foldedAfterRetire = foldWorkingContext(harness.sessionManager.getBranch() as Entry[]);
+			expect(foldedAfterRetire.blocks.project.some((line) => line.lineId === pinnedProjectLineId)).toBe(false);
+			expect(foldedAfterRetire.modelRejectedContents.has("deploy via canary pipeline")).toBe(true);
 			expect(harness.extensionErrors).toEqual([]);
 		} finally {
 			await harness.dispose();
