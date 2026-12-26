@@ -102,16 +102,17 @@ export const DOC_URL = "https://example.invalid/docs//webhooks";
 				expect(solutionRun.status, solutionName).toBe(0);
 				expect(readFileSync(join(logsDir, "reward.txt"), "utf8").trim()).toBe("1");
 				const rewardJson = JSON.parse(readFileSync(join(logsDir, "reward.json"), "utf8"));
-				expect(rewardJson.reward).toBe(1);
-				expect(rewardJson.passed).toBe(5);
-				expect(rewardJson.total).toBe(5);
+				expect(rewardJson).toEqual({ reward: 1, passed: 5, total: 5 });
+				expect(Object.values(rewardJson).every((v) => typeof v === "number")).toBe(true);
+				const detailsJson = JSON.parse(readFileSync(join(logsDir, "details.json"), "utf8"));
+				expect(detailsJson.passed).toBe(5);
 
 				const emptyRun = runNode(join(taskDir, "tests/grade.mjs"), [emptyDir, logsDir]);
 				expect(emptyRun.status, solutionName).toBe(0);
 				expect(readFileSync(join(logsDir, "reward.txt"), "utf8").trim()).toBe("0");
 				const emptyJson = JSON.parse(readFileSync(join(logsDir, "reward.json"), "utf8"));
-				expect(emptyJson.reward).toBe(0);
-				expect(emptyJson.passed).toBe(0);
+				expect(emptyJson).toEqual({ reward: 0, passed: 0, total: 5 });
+				expect(Object.values(emptyJson).every((v) => typeof v === "number")).toBe(true);
 			} finally {
 				rmSync(logsDir, { recursive: true, force: true });
 				rmSync(emptyDir, { recursive: true, force: true });

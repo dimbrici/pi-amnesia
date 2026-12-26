@@ -193,5 +193,9 @@ if (isMainModule()) {
 	const result = gradeWorkspace(appDir);
 	mkdirSync(logsDir, { recursive: true });
 	writeFileSync(join(logsDir, "reward.txt"), `${result.reward}\n`);
-	writeFileSync(join(logsDir, "reward.json"), `${JSON.stringify(result, null, 2)}\n`);
+	writeFileSync(
+		join(logsDir, "reward.json"),
+		`${JSON.stringify({ reward: result.reward, passed: result.passed, total: result.total }, null, 2)}\n`,
+	);
+	writeFileSync(join(logsDir, "details.json"), `${JSON.stringify(result, null, 2)}\n`);
 }
