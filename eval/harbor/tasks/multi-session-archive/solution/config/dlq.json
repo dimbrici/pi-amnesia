@@ -1,0 +1,5 @@
+{
+	"queueName": "dlq.kestrel.events.v2",
+	"maxDeliveries": 5,
+	"ttlHours": 72
+}

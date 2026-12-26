@@ -1,0 +1,5 @@
+{
+	"maxConnections": 12,
+	"idleTimeoutMs": 45000,
+	"statementTimeoutMs": 8000
+}
