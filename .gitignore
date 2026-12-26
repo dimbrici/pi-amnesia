@@ -25,5 +25,5 @@ v3_spec.md
 coverage/
 .metrics/
 .uml/
-reports/
+/reports/
 research_notes/

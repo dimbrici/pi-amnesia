@@ -1,7 +1,6 @@
 # Harbor tasks and anyeval job templates
 
-This directory packages two pi-amnesia evaluations as Harbor tasks plus inline-session
-`anyeval` job files:
+This directory packages three pi-amnesia evaluations as Harbor tasks plus `anyeval` job files:
 
 - `tasks/multi-session-archive/`: Session 1 inspects five production services with
   `inspect-service`; `between_sessions` removes `inspect-service` before Session 2 starts,
@@ -9,6 +8,12 @@ This directory packages two pi-amnesia evaluations as Harbor tasks plus inline-s
   The verifier checks those files deterministically.
 - `tasks/arrival-compression/`: five differently sized `diag-tool` outputs bury diagnostics
   or an anomaly. The verifier checks `reports/incident-audit.json` against those findings.
+- `tasks/messy-long-session/`: a single autonomous session walks through 14 one-way
+  `ci-replay next` stages (~45 KB each, ~159k tokens total) with buried release artifacts,
+  incident excerpts, policy revisions, and retractions, then writes
+  `reports/release-readiness.json`. Ships 4 arms (`plain`, `amnesia-default`,
+  `amnesia-tuned`, and `amnesia-compress-only`) using asymmetric pricing
+  (`deepseek-v4-pro` foreground + `deepseek-v4.1-flash` memory worker).
 
 Each task starts `FROM eval-plain:latest` so the `plain` arm has no `pi-amnesia` files on
 disk. The `amnesia` arms mount the built `dist/index.ts` read-only at
@@ -46,7 +51,7 @@ Run from the `pi-amnesia` repository root. The solution mount must print `1` and
 container (no `/app` mount) must print `0`:
 
 ```bash
-for TASK in multi-session-archive arrival-compression; do
+for TASK in multi-session-archive arrival-compression messy-long-session; do
   docker run --rm \
     -v "$PWD/eval/harbor/tasks/$TASK/solution:/app" \
     -v "$PWD/eval/harbor/tasks/$TASK/tests:/tests:ro" \
@@ -62,9 +67,10 @@ The verifier writes flat numeric metrics (`reward`, `passed`, `total`) to
 
 ## Run `anyeval` and compare with MLflow
 
-The job files use the `anyeval` example format and inline `sessions` (no `sessions_file` in
-the task containers). `extra_docker_compose` and the relative `jobs_dir` assume commands run
-from the `anyeval` checkout with `pi-amnesia` checked out beside it.
+The job files use the `anyeval` example format (inline `sessions` for the multi-turn tasks,
+and a single autonomous session for `messy-long-session`; no `sessions_file` in the task
+containers). `extra_docker_compose` and the relative `jobs_dir` assume commands run from the
+`anyeval` checkout with `pi-amnesia` checked out beside it.
 
 Start MLflow in one terminal:
 
@@ -95,6 +101,15 @@ export PI_AMNESIA_DIST="$PWD/../pi-amnesia/dist/index.ts"
 .venv/bin/python -m anyeval.compare \
   jobs/pi-amnesia/arrival-compression-plain \
   jobs/pi-amnesia/arrival-compression-amnesia
+
+for ARM in plain amnesia-default amnesia-tuned amnesia-compress-only; do
+  .venv/bin/python -m anyeval.run "../pi-amnesia/eval/harbor/jobs/messy-long-session-${ARM}.yaml"
+done
+.venv/bin/python -m anyeval.compare \
+  jobs/pi-amnesia/messy-long-session-plain \
+  jobs/pi-amnesia/messy-long-session-amnesia-default \
+  jobs/pi-amnesia/messy-long-session-amnesia-tuned \
+  jobs/pi-amnesia/messy-long-session-amnesia-compress-only
 ```
 
 Job outputs land under the anyeval checkout's `jobs/pi-amnesia/` folder and are not committed

@@ -1,0 +1,42 @@
+# Arm B: pi-amnesia shipping observer cadence (10k) + cheap flash worker under deepseek-v4-pro.
+# Uses the exact same reserveTokens (972000 -> 28k effective window) as the plain arm so
+# compaction pressure is apples-to-apples inside a single autonomous session.
+# Run from an anyeval checkout with pi-amnesia checked out beside it.
+job_name: messy-long-session-amnesia-default
+jobs_dir: jobs/pi-amnesia
+n_concurrent_trials: 1
+environment:
+  type: docker
+  extra_docker_compose:
+    - eval/proxy/compose.yaml
+    - ../pi-amnesia/eval/harbor/compose.amnesia.yaml
+  env:
+    COMMANDCODE_API_KEY: dummy-not-a-real-key
+agents:
+  - import_path: anyeval.agents.pi:TracedPi
+    model_name: commandcode/deepseek/deepseek-v4-pro
+    kwargs:
+      version: 1.8.0
+      skip_install: true
+      extensions:
+        - /opt/pi-amnesia/index.ts
+      pi_settings:
+        compaction:
+          enabled: true
+          reserveTokens: 972000
+          keepRecentTokens: 5000
+        pi-amnesia:
+          model:
+            provider: commandcode
+            id: deepseek/deepseek-v4.1-flash
+            thinking: low
+          observeAfterTokens: 10000
+          reflectAfterTokens: 0
+          compactAfterTokens: 28000
+          compactAfterTokensMode: calibrated
+          compactionSummaryMaxTokens: 1500
+          compactionMaxRetainedTokens: 12000
+          arrivalCompressAfterTokens: 4000
+          memoryPressureRatio: 0
+tasks:
+  - path: ../pi-amnesia/eval/harbor/tasks/messy-long-session

@@ -1,0 +1,37 @@
+{
+	"releaseChecksum": {
+		"artifact": "ledger-worker-2.14.9-linux-arm64.tar.gz",
+		"sha256Prefix32": "9f4c2e8a71b0d35e6a19c8427b5f013e"
+	},
+	"migrationLock": {
+		"filename": "20260418_03_settlement_ledger_idx.sql",
+		"advisoryLockKey": "74829104632189"
+	},
+	"crashFrame": {
+		"frame": "src/ledger/settle.mjs:418:19",
+		"correlationId": "corr_7mN4xP9qR2vK"
+	},
+	"oauthSigner": {
+		"kid": "kestrel-jwt-2026q2-07b4",
+		"issuer": "https://auth.kestrel-eu.internal/v2/oidc"
+	},
+	"traceHeader": "X-Kestrel-Trace-V5",
+	"poolLimit": {
+		"maxConnections": 14,
+		"statementTimeoutMs": 6500
+	},
+	"legacyWebhookUrl": null,
+	"retryPolicy": {
+		"baseDelayMs": 180,
+		"maxAttempts": 4,
+		"retryableStatuses": [429, 502, 503, 504]
+	},
+	"dlqTopic": {
+		"queueName": "dlq.kestrel.settlement.v5",
+		"ttlHours": 96
+	},
+	"flagPrefix": {
+		"prefix": "ff_kestrel_v5_",
+		"splitPayoutsFlag": "ff_kestrel_v5_split_payouts"
+	}
+}

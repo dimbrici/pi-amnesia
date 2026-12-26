@@ -1,0 +1,24 @@
+# Arm A: plain pi on messy-long-session (single autonomous session, deepseek-v4-pro, native compaction at 28k tokens).
+# Run from an anyeval checkout with pi-amnesia checked out beside it.
+job_name: messy-long-session-plain
+jobs_dir: jobs/pi-amnesia
+n_concurrent_trials: 1
+environment:
+  type: docker
+  extra_docker_compose:
+    - eval/proxy/compose.yaml
+  env:
+    COMMANDCODE_API_KEY: dummy-not-a-real-key
+agents:
+  - import_path: anyeval.agents.pi:TracedPi
+    model_name: commandcode/deepseek/deepseek-v4-pro
+    kwargs:
+      version: 1.8.0
+      skip_install: true
+      pi_settings:
+        compaction:
+          enabled: true
+          reserveTokens: 972000
+          keepRecentTokens: 5000
+tasks:
+  - path: ../pi-amnesia/eval/harbor/tasks/messy-long-session
