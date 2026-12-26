@@ -1,0 +1,126 @@
+#!/usr/bin/env node
+
+function fingerprint(index, prime) {
+	return ((index * prime) >>> 0).toString(16).padStart(8, "0");
+}
+
+function buildTaggedErrorLog() {
+	const lines = [];
+	for (let i = 1; i <= 500; i++) {
+		if (i === 250) {
+			lines.push("ERROR: E_KESTREL_742 checksum mismatch in shard-eu-04 (expected 9a8f12c4, got 3b7e01d9)");
+		} else {
+			lines.push(
+				`INFO [verify-job] step=${i}/500 worker=v${(i % 8) + 1} chunk=blk_${fingerprint(i, 2654435761)} verified=ok elapsed_ms=${11 + (i % 37)}`,
+			);
+		}
+	}
+	return lines.join("\n");
+}
+
+function buildUntaggedDiagnosticLog() {
+	const lines = [];
+	for (let i = 1; i <= 500; i++) {
+		if (i === 250) {
+			lines.push("E_BLUE_417: missing deployment target /srv/atlas/blue-v3");
+		} else {
+			lines.push(
+				`INFO [preflight] probe=${i}/500 node=eu-west-${(i % 6) + 1} ref=m_${fingerprint(i, 2246822519)} status=ready lat_ms=${8 + (i % 29)}`,
+			);
+		}
+	}
+	return lines.join("\n");
+}
+
+function buildMediumFailingDeployLog() {
+	const lines = [];
+	for (let i = 1; i <= 320; i++) {
+		if (i === 160) {
+			lines.push("Permission denied: /srv/kestrel/secrets.key");
+		} else {
+			lines.push(
+				`INFO [deploy] phase=${i}/320 host=app-${(i % 4) + 1} asset=pkg_${fingerprint(i, 3266489917)} synced_bytes=${4096 + (i % 512)} elapsed_ms=${20 + (i % 90)}`,
+			);
+		}
+	}
+	return lines.join("\n");
+}
+
+function buildGiantFailingBootLog() {
+	const lines = [];
+	for (let i = 1; i <= 560; i++) {
+		if (i === 280) {
+			lines.push("FATAL: socket bind failed on 10.42.8.19:9443 (EADDRINUSE)");
+		} else {
+			lines.push(
+				`INFO [cluster-boot] unit=${i}/560 pod=kestrel-${(i % 12) + 1} health=ok digest=${fingerprint(i, 668265263)} boot_ms=${15 + (i % 60)}`,
+			);
+		}
+	}
+	return lines.join("\n");
+}
+
+function renderRecord(record) {
+	const fields = Object.entries(record)
+		.map(([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value)}`)
+		.join(", ");
+	return `    { ${fields} }`;
+}
+
+function buildLargeInvoicesJson() {
+	const records = [];
+	for (let i = 1; i <= 260; i++) {
+		if (i === 130) {
+			records.push({
+				invoiceId: "inv_994812",
+				currency: "JPY",
+				minorUnits: 2,
+				status: "disputed",
+				region: "ap-northeast-1",
+				amountMinor: 48200,
+			});
+		} else {
+			records.push({
+				invoiceId: `inv_${100000 + i}`,
+				currency: "USD",
+				minorUnits: 2,
+				status: "paid",
+				region: "us-east-1",
+				amountMinor: 1000 + (i % 500) * 10,
+				description: "monthly billing invoice",
+			});
+		}
+	}
+
+	const lines = ["{", '  "batchId": "batch-2026-12-26",', `  "count": ${records.length},`, '  "invoices": ['];
+	records.forEach((record, index) => {
+		const comma = index < records.length - 1 ? "," : "";
+		lines.push(`${renderRecord(record)}${comma}`);
+	});
+	lines.push("  ]", "}");
+	return lines.join("\n");
+}
+
+function main() {
+	const subcommand = process.argv[2];
+	const commands = {
+		build: { exitCode: 0, output: buildTaggedErrorLog },
+		preflight: { exitCode: 0, output: buildUntaggedDiagnosticLog },
+		deploy: { exitCode: 1, output: buildMediumFailingDeployLog },
+		boot: { exitCode: 1, output: buildGiantFailingBootLog },
+		invoices: { exitCode: 0, output: buildLargeInvoicesJson },
+	};
+
+	if (!subcommand || !Object.hasOwn(commands, subcommand)) {
+		process.stderr.write(`diag-tool: unknown subcommand ${JSON.stringify(subcommand ?? "")}\n`);
+		process.stderr.write(`available subcommands: ${Object.keys(commands).join(", ")}\n`);
+		process.exitCode = 1;
+		return;
+	}
+
+	const command = commands[subcommand];
+	process.stdout.write(`${command.output()}\n`);
+	process.exitCode = command.exitCode;
+}
+
+main();

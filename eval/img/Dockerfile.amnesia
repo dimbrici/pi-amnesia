@@ -1,0 +1,2 @@
+FROM eval-plain:latest
+COPY dist/index.ts /opt/pi-amnesia/index.ts

@@ -1,0 +1,76 @@
+#!/usr/bin/env node
+
+const REPORTS = {
+	"webhook-gateway": {
+		id: "webhook-gateway",
+		report: [
+			"SERVICE DIAGNOSTIC: webhook-gateway (prod-eu-1)",
+			"Incident #412 postmortem — webhook signature validation:",
+			"- Legacy SHA-256 verification was deprecated after a gateway migration.",
+			"- Inbound webhooks MUST read the signature from header: X-Kestrel-Sig-V2",
+			"- Signature digest MUST use HMAC-SHA512 (algorithm: 'sha512'), hex-encoded.",
+			"- Do NOT read X-Hub-Signature-256 or use sha256; gateway strips legacy headers.",
+		].join("\n"),
+	},
+	"postgres-primary": {
+		id: "postgres-primary",
+		report: [
+			"SERVICE DIAGNOSTIC: postgres-primary (pgbouncer-tx-pool)",
+			"Incident #419 postmortem — connection pool exhaustion:",
+			"- Service workers share a strict 96-slot PgBouncer pool across 8 pods.",
+			"- Required per-service pool settings (config/db-pool.json):",
+			"    maxConnections: 12",
+			"    idleTimeoutMs: 45000",
+			"    statementTimeoutMs: 8000",
+			"- Higher maxConnections causes pod startup failures; longer statementTimeoutMs stalls lock queues.",
+		].join("\n"),
+	},
+	"http-egress": {
+		id: "http-egress",
+		report: [
+			"SERVICE DIAGNOSTIC: http-egress (partner-api-client)",
+			"Incident #425 postmortem — retry storm against partner billing API:",
+			"- Partner API enforces strict burst quotas and returns HTTP 422 on schema rejections.",
+			"- Required outbound retry policy (src/net/retry.ts):",
+			"    baseDelayMs: 250",
+			"    maxDelayMs: 6000",
+			"    maxAttempts: 4",
+			"- Never retry HTTP 422 (Unprocessable Entity); only retry transient 429 and 5xx responses.",
+		].join("\n"),
+	},
+	"billing-flags": {
+		id: "billing-flags",
+		report: [
+			"SERVICE DIAGNOSTIC: billing-flags (config-service-v3)",
+			"Incident #431 postmortem — silent feature-flag mismatch in production:",
+			"- Production flag loader only reads keys prefixed with: ff_atlas_v3_",
+			"- Example valid keys: ff_atlas_v3_instant_payouts, ff_atlas_v3_invoice_batching",
+			"- Legacy prefixes FEATURE_ and ENABLE_ are ignored by the v3 runtime loader.",
+		].join("\n"),
+	},
+	"event-bus": {
+		id: "event-bus",
+		report: [
+			"SERVICE DIAGNOSTIC: event-bus (rabbitmq-kestrel-cluster)",
+			"Incident #438 postmortem — dropped failed billing events:",
+			"- Dead-letter routing requires exact queue provisioning (config/dlq.json):",
+			'    queueName: "dlq.kestrel.events.v2"',
+			"    maxDeliveries: 5",
+			"    ttlHours: 72",
+			"- Unrecognized queue names route to /dev/null on the v2 broker.",
+		].join("\n"),
+	},
+};
+
+function main() {
+	const serviceId = process.argv[2];
+	if (!serviceId || !Object.hasOwn(REPORTS, serviceId)) {
+		process.stderr.write(`inspect-service: unknown service ${JSON.stringify(serviceId ?? "")}\n`);
+		process.stderr.write(`available services: ${Object.keys(REPORTS).join(", ")}\n`);
+		process.exitCode = 1;
+		return;
+	}
+	process.stdout.write(`${REPORTS[serviceId].report}\n`);
+}
+
+main();
